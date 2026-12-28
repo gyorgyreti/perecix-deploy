@@ -1,7 +1,32 @@
+import re
 import time
 
 from .base import OWNER, api, clean, run, version
 from .engine import finish
+
+
+def diagnosis(raw):
+    # Buffered stdout can arrive after the traceback. Prioritize error context.
+    rows = raw.splitlines()
+    hits = [
+        i
+        for i, line in enumerate(rows)
+        if re.search(
+            r"(?i)(?:\w*error:|exception:|panic[k]?ed at|failed assertion|^error\[)",
+            line,
+        )
+        and "Process completed with exit code" not in line
+    ]
+    if not hits:
+        return clean(raw)[-1750:]
+    index = hits[-1]
+    return clean("\n".join(rows[max(0, index - 7) : index + 1]))[-1750:]
+
+
+def failure_log(repo, remote):
+    return diagnosis(
+        run("gh", "run", "view", str(remote), "-R", OWNER + "/" + repo, "--log-failed")
+    )
 
 
 def no_runner(jobs):
@@ -172,17 +197,7 @@ def reconcile(engine, r, s):
                     ]
     elif state == "failed":
         try:
-            extra = clean(
-                run(
-                    "gh",
-                    "run",
-                    "view",
-                    str(s["remote"]),
-                    "-R",
-                    OWNER + "/" + repo,
-                    "--log-failed",
-                )
-            )[-1800:]
+            extra = failure_log(repo, s["remote"])
         except Exception:
             extra = "See GitHub checks"
     if not publish:

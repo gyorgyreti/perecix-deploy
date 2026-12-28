@@ -167,6 +167,16 @@ class Tests(unittest.TestCase):
         self.assertFalse(no_runner([dict(lost, runner_name="host")]))
         self.assertFalse(no_runner([]))
 
+    def test_buffered_failure(self):
+        from deploy.github import diagnosis
+
+        log = (
+            "TOKEN=placeholder\nAssertionError: never happened: the cutter\n"
+            + "ok\n" * 2000
+        )
+        self.assertIn("the cutter", diagnosis(log))
+        self.assertNotIn("placeholder", diagnosis(log))
+
     def test_secret(self):
         for s in [
             "Authorization: Bearer abc123",
