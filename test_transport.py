@@ -22,7 +22,9 @@ class Wire(unittest.TestCase):
             env = dict(os.environ, DEPLOY_HOME=tmp, DEPLOY_MAC="", TEST_PORT=str(port))
             code = """
 import os,sys,subprocess
-from deploy import cli
+from deploy import cli,github
+github.api=lambda repo,path:dict(ref="refs/heads/topic",object=dict(type="commit",sha="b"*40)) if path.startswith("git/ref/") else dict(tree=[dict(path=".github",type="tree",sha="c"*40)])
+github.version=lambda repo,sha:"1.0.2"
 from deploy.engine import Engine
 cli.PORT=int(os.environ["TEST_PORT"])
 cli.issue("controller","127.0.0.1")
@@ -67,11 +69,12 @@ cli.controller("127.0.0.1")
                     time.sleep(0.1)
                 time.sleep(0.3)
                 args = rpc(
-                    "start_deploy",
+                    "verify_candidate",
                     dict(
                         repo="perecix-capture",
-                        commit_sha="a" * 40,
-                        configuration=dict(dry=True, local_only=True),
+                        branch="topic",
+                        commit_sha="b" * 40,
+                        configuration=dict(mode="local"),
                     ),
                 )
                 self.assertEqual(
@@ -89,6 +92,16 @@ cli.controller("127.0.0.1")
                         timeout=3,
                     )
                 self.assertEqual(err.exception.code, 403)
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(
+                        urllib.request.Request(
+                            f"http://127.0.0.1:{port}/",
+                            headers={"Sec-Fetch-Site": "cross-site"},
+                        ),
+                        timeout=3,
+                    )
+                self.assertEqual(err.exception.code, 403)
+                self.assertIn(b"address bar", err.exception.read())
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)

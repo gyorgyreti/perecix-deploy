@@ -15,14 +15,31 @@ def stdio(ops):
             name=name,
             description=name.replace("_", " ")
             + (
-                ". Defaults to rehearsal. Publication requires independent browser approval."
+                ". Defaults to trial. Set configuration.mode=release and configuration.version to the exact main version to authorize automatic signing and publication after success."
                 if name == "start_deploy"
+                else ". Only same-repository branch tips. Never publishes or merges."
+                if name == "verify_candidate"
                 else ""
             ),
             inputSchema=dict(
                 type="object",
                 properties={
                     f: {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "mode": {
+                                "type": "string",
+                                "enum": ["local", "trial"]
+                                + ([] if name == "verify_candidate" else ["release"]),
+                            },
+                            "version": {"type": "string"},
+                            "windows": {"enum": ["windows", "github"]},
+                            "mac": {"enum": ["mac", "github"]},
+                        },
+                    }
+                    if f == "configuration"
+                    else {
                         "type": {"timeout": "integer", "configuration": "object"}.get(
                             f, "string"
                         )

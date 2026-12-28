@@ -10,12 +10,23 @@ nav{gap:4px}nav button{border:0;font-size:13px;color:var(--muted)}nav .on{backgr
 @media(max-width:780px){.hosts{grid-template-columns:1fr;gap:6px}.host{padding:10px}.host small{margin-top:4px}.ico{width:23px;height:23px}header>div{padding-block:10px}.timeline{grid-template-columns:95px 1fr 58px}.hero{padding:15px 0}main{padding-inline:10px}.panel{padding:12px}.tools{padding:9px}.brand{font-size:18px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 [data-worker=mac] .ico{color:#9555da}[data-worker=github] .ico{color:var(--accent)}.node{overflow:hidden}.node.running:after{content:'';position:absolute;bottom:0;left:0;height:3px;background:linear-gradient(90deg,transparent,var(--sky),transparent);width:60%;animation:slide 2.3s infinite linear}@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(180%)}}.node:hover{box-shadow:0 6px 18px #20496226}.node b{font-size:15px}.node .dim{font-size:12px}.node em{font-size:12px}.node.skipped{opacity:.73}.hosts{margin-bottom:20px}
+
+#banner{padding:22px;border:1px solid var(--line);border-radius:16px;background:var(--paper);margin-bottom:24px}
+#banner.pending{background:var(--wash);border-color:var(--accent)}
+#notice{font-size:11px;font-weight:750;letter-spacing:1.6px;color:var(--accent)}
+#target{font-size:23px;margin:6px 0;font-weight:650}#revision{font:12px monospace;overflow-wrap:anywhere}
+#context{font-weight:600;overflow-wrap:anywhere}#summary{padding:18px 22px;border-bottom:1px solid var(--line)}
+#active{color:var(--muted)}[data-clock],.node small,#band{font-variant-numeric:tabular-nums}
+.node.selected{outline:2px solid var(--sky);outline-offset:3px}
+#subtitle{white-space:pre-wrap}#hostsTitle{font-size:16px}
 </style>
 <header><div class="row"><div class="brand flex"><svg width="35" height="35" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2"><path d="M4 20V4h10a5 5 0 0 1 0 10H9M9 9h6M9 19h11"/></svg>Perecix <span>Deploy</span></div><div class="flex"><span id="live" class="tag">…</span><button id="theme">◐</button><button id="lang">EN</button></div></div></header>
-<main><div class="hero row"><div><h1 id="title">Deploy</h1><div id="subtitle" class="dim"></div></div><div class="flex"><select id="repo" aria-label="Repository"></select><select id="run" aria-label="Run"></select><span id="action" class="flex"></span></div></div>
+<main><div class="hero row"><div class="flex"><select id="repo" aria-label="Repository"></select><div><h1 id="title">Deploy</h1><div id="subtitle" class="dim"></div></div></div><div id="active"></div></div>
+<div class="row" id="banner"><div><div id="notice"></div><div id="target"></div><div id="revision" class="dim"></div></div><div id="action" class="flex"></div></div>
+<h2 id="hostsTitle"></h2>
 <div class="hosts" id="hosts"></div><p id="error"></p>
-<section><div class="row tools"><nav id="tabs"></nav><div class="flex" id="zoom"><button data-zoom="-1">−</button><button data-zoom="0" id="fit">100%</button><button data-zoom="1">＋</button></div></div>
-<div id="view"></div><div class="band row" id="band"></div></section>
+<section><div class="row" id="summary"><span id="context"></span><div class="flex" id="controls"></div></div><div class="row tools"><nav id="tabs"></nav><div class="flex" id="zoom"><button data-zoom="-1">−</button><button data-zoom="0" id="fit">100%</button><button data-zoom="1">＋</button></div></div>
+<div id="view"></div><div id="jobs"></div><div class="band row" id="band"></div></section>
 <footer class="row"><h2 id="portfolioTitle"></h2><small id="fresh"></small></footer><div id="portfolio"></div></main>
 <dialog id="modal"><div class="row"><h2 id="caption"></h2><button onclick="this.closest('dialog').close()">×</button></div><div id="detail"></div></dialog>
 <script>
@@ -32,93 +43,179 @@ async function api(op,args){
  const res=await fetch('/api/'+op,{method:'POST',headers:{'X-Deploy':'__AUTH__','Content-Type':'application/json'},body:JSON.stringify(args)})
  const obj=await res.json();if(obj.error){alert(obj.error);throw Error(obj.error)}return obj.result
 }
+
+// Preserve live elements and focus across snapshots, including SVG paths and log scroll.
+function patch(root,markup){
+ const t=document.createElement('template')
+ t.innerHTML=markup
+ function reconcile(parent,next){
+  let i=0
+  for(const node of [...next.childNodes]){
+   const old=parent.childNodes[i++]
+   if(!old){parent.append(node);continue}
+   if(old.nodeName!==node.nodeName||old.id!==node.id){old.replaceWith(node);continue}
+   if(node.nodeType===3){if(old.data!==node.data)old.replaceData(0,old.length,node.data);continue}
+   if(old.isEqualNode(node))continue
+   for(const a of [...old.attributes])if(!node.hasAttribute(a.name))old.removeAttribute(a.name)
+   for(const a of node.attributes)if(old.getAttribute(a.name)!==a.value)old.setAttribute(a.name,a.value)
+   reconcile(old,node)
+  }
+  while(parent.childNodes.length>i)parent.lastChild.remove()
+ }
+ reconcile(root,t.content)
+}
+function label(id,text){if($(id).textContent!==text)$(id).textContent=text}
+let offset,submitting=false
+const time=()=>performance.now()/1000+offset
+function elapsed(n){
+ const d=Math.floor(Math.max(0,n)*10+1e-5)
+ return String(Math.floor(d/600)).padStart(2,'0')+':'+String(Math.floor(d/10)%60).padStart(2,'0')+'.'+d%10
+}
+function timer(s){
+ if(!s?.start)return '—'
+ if(s.end)return elapsed(s.end-s.start)
+ return '<span data-clock="'+s.start+'">'+elapsed(time()-s.start)+'</span>'
+}
+setInterval(()=>{
+ for(const el of document.querySelectorAll('[data-clock]')){
+  const value=elapsed(time()-Number(el.dataset.clock))
+  if(el.textContent!==value)el.textContent=value
+ }
+},100)
+const modeName=r=>r.local_only?T('Helyi próba','Local trial'):r.dry?T('Teljes próba','Full trial'):T('Éles kiadás','Production release')
+function overview(p,r,active){
+ const name=repo.slice(8).replace(/^./,x=>x.toUpperCase()),published=(p.latest||'—').replace(/^v/,'')
+ label('title',name)
+ label('subtitle',T('Publikálva','Published')+'  '+published+'     ·     '+T('Kiadásra vár','Pending')+'  '+(p.pending?p.version:'—'))
+ patch($('active'),active?'<button data-run="'+active.id+'">● '+modeName(active)+' '+E(active.version)+' · '+status[active.state]+'</button>':T('Nincs aktív futás','No active run'))
+ $('banner').classList.toggle('pending',!!p.pending)
+ label('notice',p.pending?T('ÚJ VERZIÓ ELÉRHETŐ','NEW VERSION AVAILABLE'):T('NAPRAKÉSZ','UP TO DATE'))
+ label('target',name+' '+(p.pending?published+' → ':'')+p.version)
+ label('revision',repo+' · main · '+p.sha)
+ const lock=active||submitting?' disabled':''
+ patch($('action'),(p.pending?'<button class="primary" id="start"'+lock+'>'+T('Kiadás indítása','Start release')+'</button>':'')+'<button id="test"'+lock+'>'+T('Teljes próba','Full trial')+'</button>'+(repo=='perecix-capture'?'<button id="local"'+lock+'>'+T('Helyi próba','Local trial')+'</button>':''))
+ label('context',r?modeName(r)+' '+r.version+' · '+(r.branch||'main')+' · '+r.sha.slice(0,10)+' · '+status[r.state]+' · '+stamp(r.start):T('Futási terv','Plan')+' · main · '+p.version)
+ patch($('controls'),!r?'':'<button id="new">'+T('Aktuális terv','Current plan')+'</button>'+(r.state=='approval'?'<button id="approve">'+T('Korábbi futás jóváhagyása','Approve legacy run')+'</button>':'')+(r===active?'<button id="cancel" class="danger">'+T('Megszakítás','Cancel')+'</button>':''))
+}
 const duration=s=>s?.start?(s.end||now)-s.start:null
 function estimate(s){
  let prev=historyFor().map(x=>x.steps[s.step]).find(x=>x?.state=='success'&&x.start&&x.end&&x.where==s.where)
  return prev&&s.state=='running'?seconds(Math.max(0,duration(prev)-duration(s))):'—'
 }
-function selectRepo(id){repo=id;rid=historyFor()[0]?.id||'';preview=!rid;step='';$('modal').close();render()}
+function selectRepo(id){repo=id;rid='';tab=0;preview=false;step='';$('modal').close();render()}
 function settings(){return D.config[repo]||{}}
 function draw(){
  const local=plan.windows,items={source:{state:'success',where:'github'},...plan}
+ const layout=Object.keys(items).join(',')
+ if($('canvas')?.dataset.layout!==layout){
  let paths='',nodes=''
  const points={source:[20,165],windows:[278,56],mac:[278,274],build:[548,165],publish:[804,165]}
  if(!local)points.source=[276,165]
  for(const [k,s] of Object.entries(items)){
-  const [x,y]=points[k],state=k=='publish'&&current()?.state=='approval'?'approval':s.state
+  const [x,y]=points[k]
   for(const a of s.needs?.length?s.needs:k=='source'?[]:['source']){
    let [u,v]=points[a];u+=196;v+=53
-   paths+='<path d="M'+u+' '+v+' C'+(u+32)+' '+v+' '+(x-32)+' '+(y+53)+' '+x+' '+(y+53)+'" fill="none" stroke="'+(state=='waiting'?'var(--dot)':color(state))+'" stroke-width="2.5" class="'+(state=='running'?'moving':'')+'"/>'
+   paths+='<path data-edge="'+k+'" d="M'+u+' '+v+' C'+(u+32)+' '+v+' '+(x-32)+' '+(y+53)+' '+x+' '+(y+53)+'" fill="none" stroke-width="2.5"/>'
   }
+  nodes+='<button id="node-'+k+'" data-step="'+k+'" style="left:'+x+'px;top:'+y+'px"><div class="row"><em id="state-'+k+'"></em><small></small></div><b>'+titles[k]+'</b><div class="dim" id="info-'+k+'"></div></button>'
+ }
+ patch($('view'),'<div class="scroller" id="canvas" data-layout="'+layout+'"><div class="diagram"><svg class="links" width="1020" height="444">'+paths+'</svg>'+nodes+'</div></div>')
+ }
+ for(const [k,s] of Object.entries(items)){
+  const node=$('node-'+k),state=k=='publish'&&current()?.state=='approval'?'approval':s.state
+  if(node.dataset.state!==state){
+   node.dataset.state=state
+   node.className='node '+state
+   node.style.setProperty('--c',color(state))
+   label('state-'+k,'● '+(k=='source'?'Git':status[state]))
+   for(const path of document.querySelectorAll('[data-edge="'+k+'"]')){
+    path.setAttribute('stroke',state=='waiting'?'var(--dot)':color(state))
+    path.classList.toggle('moving',state=='running')
+   }
+  }
+  node.classList.toggle('selected',step===k)
+  const clock=node.querySelector('small'),key=[s.start,s.end].join('/')
+  if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
   const short=s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
-  nodes+='<button data-step="'+k+'" class="node '+state+'" style="left:'+x+'px;top:'+y+'px;--c:'+color(state)+'"><div class="row"><em>● '+(k=='source'?'Git':status[state])+'</em><small>'+seconds(duration(s))+'</small></div><b>'+titles[k]+'</b><div class="dim">'+(k=='source'?'':names[s.where]+' · ')+E(short)+'</div></button>'
+  label('info-'+k,(k=='source'?'':names[s.where]+' · ')+(short||''))
  }
  const scale=zoom||Math.max(.73,Math.min(1,($('view').clientWidth-8)/1020))
- $('fit').textContent=Math.round(100*scale)+'%'
- const left=$('canvas')?.scrollLeft||0,top=$('canvas')?.scrollTop||0
- $('view').innerHTML='<div class="scroller" id="canvas"><div class="diagram" style="zoom:'+scale+'"><svg class="links" width="1020" height="444">'+paths+'</svg>'+nodes+'</div></div>'
- $('canvas').scrollTo(left,top)
+ label('fit',Math.round(100*scale)+'%')
+ const diagram=$('canvas').firstElementChild
+ if(Number(diagram.style.zoom)!==scale)diagram.style.zoom=scale
+
 }
 
 function inspect(k,refresh=false){
  step=k
+ if(!refresh&&!tab)draw()
  const s=plan[k],r=current()
- $('caption').textContent=titles[k]
- if(k=='source')$('detail').innerHTML='<pre>'+E(r?.sha||prod().sha)+'</pre>'
+ label('caption',titles[k])
+ if(k=='source')patch($('detail'),'<pre>'+E(r?.sha||prod().sha)+'</pre>')
  else if(!r){
  if(refresh)return
- $('detail').innerHTML='<p>'+T('Futási hely','Execution host')+'</p><select id="where">'+[...(names[k]?[k]:[]),'github'].map(x=>'<option value="'+x+'" '+(s.where==x?'selected':'')+'>'+names[x]+'</option>').join('')+'</select> <button class="primary" id="save">'+T('Mentés','Save')+'</button><p>'+E(s.command)+'</p>'
+ patch($('detail'),'<p>'+T('Futási hely','Execution host')+'</p><select id="where">'+[...(names[k]?[k]:[]),'github'].map(x=>'<option value="'+x+'" '+(s.where==x?'selected':'')+'>'+names[x]+'</option>').join('')+'</select> <button class="primary" id="save">'+T('Mentés','Save')+'</button><p>'+E(s.command)+'</p>')
  $('save').onclick=async()=>{if(names[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
- $('detail').innerHTML='<p>'+E(names[s.where])+' · '+status[s.state]+'</p><p>'+stamp(s.start)+' · '+seconds(duration(s))+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre><div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>'
+ patch($('detail'),'<p>'+E(names[s.where])+' · '+status[s.state]+'</p><p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre><div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,s.command,log].join('\n'))
  if($('retry'))$('retry').onclick=async()=>{await api('retry_step',{run_id:rid,step_id:k});$('modal').close()}
  }
  if(!refresh)$('modal').showModal()
 }
 function render(){
- now=Date.now()/1000
- $('error').textContent=Object.values(D.errors).join(' · ')
+ now=time()
+ label('error',Object.values(D.errors).join(' · '))
  if(!prod()){repo=Object.keys(D.products)[0];if(!repo)return}
- if(!rid&&!preview)rid=historyFor().find(x=>['running','approval'].includes(x.state))?.id||historyFor()[0]?.id||''
- let r=current(),p=prod(),h=historyFor()
- if(document.activeElement!=$('repo'))$('repo').innerHTML=Object.keys(D.products).map(k=>'<option '+(repo==k?'selected':'')+'>'+k+'</option>').join('')
- if(document.activeElement!=$('run'))$('run').innerHTML='<option value="">＋ '+T('Új futás','New run')+'</option>'+h.map(x=>'<option value="'+x.id+'" '+(rid==x.id?'selected':'')+'>v'+x.version+' · '+(x.local_only?T('Helyi','Local'):x.dry?T('Próba','Trial'):T('Kiadás','Release'))+' · '+x.id.slice(0,6)+'</option>').join('')
- $('title').textContent=repo.slice(8).replace(/^./,x=>x.toUpperCase())+'  /  '+(r?.version||p.version)
- $('subtitle').textContent=(r?(r.local_only?T('Helyi próba','Local test'):r.dry?T('Próba','Trial'):T('Kiadás','Release'))+' · '+status[r.state]:T('Tervezés','Plan'))+'  ·  main  ·  '+(r?.sha||p.sha).slice(0,10)+(r?'  ·  '+stamp(r.start):'')
- $('action').innerHTML=!r?(repo=='perecix-capture'?'<button id="local">'+T('Helyi próba','Local test')+'</button>':'')+'<button class="primary" id="test">▷ '+T('Próba','Trial')+'</button><button id="start" '+(!p.pending?'disabled':'')+'>'+T('Kiadás indítása','Start release')+'</button>':(r.state=='approval'?'<button class="primary" id="approve">'+T('Publikálás jóváhagyása','Approve publication')+'</button>':'')+(['running','approval'].includes(r.state)?'<button id="cancel" class="danger">'+T('Megszakítás','Cancel')+'</button>':'<button id="new">＋ '+T('Új futás','New run')+'</button>')
- $('hosts').innerHTML=Object.entries(D.workers).map(([k,v])=>{
+ const p=prod(),h=historyFor(),active=h.find(x=>['running','approval'].includes(x.state))
+ if(!rid&&!preview&&active&&(!p.pending||active.sha==p.sha)&&!$('modal').open)rid=active.id
+ const r=current()
+ if(document.activeElement!=$('repo')){
+  patch($('repo'),Object.keys(D.products).map(k=>'<option>'+E(k)+'</option>').join(''))
+  if($('repo').value!==repo)$('repo').value=repo
+ }
+ overview(p,r,active)
+ label('hostsTitle',T('Futási helyek','Execution hosts'))
+ patch($('hosts'),Object.entries(D.workers).map(([k,v])=>{
  const task=Object.values(D.runs).flatMap(x=>Object.values(x.steps).filter(s=>s.state=='running'&&s.where==k).map(s=>x.repo+' · '+titles[s.step])).join(', ')
  return '<div data-worker="'+k+'" class="host"><div class="row"><div class="flex"><div class="ico"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="'+(k=='github'?'M6 19a5 5 0 0 1-1-10 7 7 0 0 1 14 1 4.5 4.5 0 0 1 0 9Z':'M3 4H21V17H3ZM12 17V21M7 21H17')+'"/></svg></div><b>'+names[k]+'</b></div><span class="tag" style="color:'+color(!v.online?'failed':v.busy?'running':'success')+'">● '+(!v.online?'Offline':v.busy?T('Foglalt','Busy'):T('Szabad','Idle'))+'</span></div><small title="'+E(v.os)+'">'+E(task||v.os||T('Nincs kapcsolat','Disconnected'))+'</small><small>'+E(v.capabilities?.join(' · '))+'　'+(v.seen?T('Utolsó jel ','Last signal ')+seconds(now-v.seen):'—')+'</small></div>'
- }).join('')
- $('tabs').innerHTML=[T('Folyamatábra','Graph'),T('Idővonal','Timeline'),T('Naplók','Logs'),T('Összevetés','Compare')].map((x,i)=>'<button data-tab="'+i+'" class="'+(i==tab?'on':'')+'">'+x+'</button>').join('')
+ }).join(''))
+ patch($('tabs'),[T('Folyamatábra','Graph'),T('Idővonal','Timeline'),T('Naplók','Logs'),T('Előzmények','History'),T('Beállítások','Settings')].map((x,i)=>'<button data-tab="'+i+'" class="'+(i==tab?'on':'')+'">'+x+'</button>').join(''))
  $('zoom').classList.toggle('hidden',tab!=0)
  plan=r?.steps||Object.fromEntries([...(repo=='perecix-capture'?['windows','mac']:[]),'build','publish'].map(k=>[k,{step:k,state:'waiting',where:settings()[k]||((k in names)?k:'github'),command:k=='publish'?'release.yml':k=='build'?'build.yml':'build-here.sh',needs:k=='publish'?['build']:k=='build'&&repo=='perecix-capture'?['windows','mac']:[]}]))
  let items=Object.values(plan)
  if(!tab)draw()
  else if(tab==1){
  const scale=Math.max(1,...items.map(s=>(s.end||now)-(r?.start||now)))
- $('view').innerHTML='<div class="panel">'+items.map(s=>'<div class="timeline"><span>'+titles[s.step]+'</span><div class="rail">'+(s.start?'<button data-step="'+s.step+'" style="background:'+color(s.state)+';left:'+100*(s.start-r.start)/scale+'%;width:'+100*duration(s)/scale+'%"></button>':'')+'</div>'+seconds(duration(s))+'</div>').join('')+'</div>'
+ patch($('view'),'<div class="panel">'+items.map(s=>'<div class="timeline"><span>'+titles[s.step]+'</span><div class="rail">'+(s.start?'<button data-step="'+s.step+'" style="background:'+color(s.state)+';left:'+100*(s.start-r.start)/scale+'%;width:'+100*duration(s)/scale+'%"></button>':'')+'</div>'+timer(s)+'</div>').join('')+'</div>')
  }else if(tab==2){
  if(!$('search')){
- $('view').innerHTML='<div class="panel"><input id="search" placeholder="'+T('Keresés a futások naplóiban','Search logs')+'"><div id="matches"></div></div>'
+ patch($('view'),'<div class="panel"><input id="search" placeholder="'+T('Keresés a futások naplóiban','Search logs')+'"><div id="matches"></div></div>')
  $('search').value=query;$('search').oninput=e=>{query=e.target.value;render()}
  }
- $('matches').innerHTML=h.map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>z.log&&z.log.toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+titles[s.step]+' #'+z.attempt+'</p><pre>'+E(z.log)+'</pre>':'').join('')).join('')).join('')||'—'
- }else $('view').innerHTML='<div class="panel">'+(h.map(x=>'<button class="entry row" data-run="'+x.id+'"><b>'+x.version+' · '+x.sha.slice(0,8)+'</b><small>'+stamp(x.start)+'</small><span>'+status[x.state]+'</span>'+Object.values(x.steps).map(s=>'<small>'+E(s.step)+' '+seconds(duration(s))+'</small>').join('')+'<b>Σ '+seconds(duration(x))+'</b></button>').join('')||'—')+'</div>'
- $('band').innerHTML='<span>'+(!r?T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+seconds(duration(r))+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+T('Publikálás kizárólag kézi jóváhagyással','Publication requires manual approval')+'</small>'
+ patch($('matches'),h.map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>z.log&&z.log.toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+titles[s.step]+' #'+z.attempt+'</p><pre>'+E(z.log)+'</pre>':'').join('')).join('')).join('')||'—')
+ }else if(tab==4){
+ const hosts=repo=='perecix-capture'?['windows','mac']:[]
+ const key=repo+p.sha+JSON.stringify(settings())
+ if($('preferences')?.dataset.key!==key){
+ patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'"><option value="'+k+'">'+names[k]+'</option><option value="github">GitHub Actions</option></select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
+ $('preferences').dataset.key=key
+ for(const k of hosts)$('host-'+k).value=settings()[k]||k
+ if($('apply'))$('apply').onclick=async()=>{await api('configure',{repo,commit_sha:p.sha,configuration:Object.fromEntries(hosts.map(k=>[k,$('host-'+k).value]))});$('apply').textContent=T('Mentve','Saved')}
+ }
+ }else patch($('view'),'<div class="panel">'+(h.map(x=>'<button class="entry row" data-run="'+x.id+'"><b>'+E(x.version)+' · '+modeName(x)+' · '+E(x.branch||'main')+' · '+x.sha.slice(0,8)+'</b><small>'+stamp(x.start)+'</small><span>'+status[x.state]+'</span>'+Object.values(x.steps).map(s=>'<small>'+E(s.step)+' '+timer(s)+'</small>').join('')+'<b>Σ '+timer(x)+'</b></button>').join('')||'—')+'</div>')
+ patch($('band'),'<span>'+(!r?T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
  $('portfolioTitle').textContent=T('Tárolók','Repositories')
  $('fresh').textContent='SSE · '+new Date().toLocaleTimeString()
- $('portfolio').innerHTML=Object.values(D.products).map(p=>'<button data-repo="'+p.repo+'" class="entry row" style="background:transparent"><b>'+p.repo+'</b><span>main · '+p.version+'</span><span class="mono">'+p.sha.slice(0,8)+'</span><span class="tag">'+(p.pending?T('Kiadásra vár','Pending'):T('Kiadva','Released'))+'</span><small>'+E(p.latest)+'</small></button>').join('')
+ patch($('portfolio'),Object.values(D.products).map(p=>'<button data-repo="'+p.repo+'" class="entry row" style="background:transparent"><b>'+p.repo+'</b><span>main · '+p.version+'</span><span class="mono">'+p.sha.slice(0,8)+'</span><span class="tag">'+(p.pending?T('Kiadásra vár','Pending'):T('Kiadva','Released'))+'</span><small>'+E(p.latest)+'</small></button>').join(''))
  if(!tab&&r?.steps.build.jobs?.length){
  const jobs=r.steps.build.jobs
- $('view').insertAdjacentHTML('beforeend','<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote)+' ↗</a></div>'+jobs.map(j=>'<button class="entry row" data-step="build"><span>'+E(j.name)+'</span><small>'+E(j.phase)+'</small><span style="color:'+color(j.status=='in_progress'?'running':j.status=='failure'?'failed':j.status)+'">'+E(j.status)+'</span></button>').join('')+'</div>')
- }
+ patch($('jobs'),'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote)+' ↗</a></div>'+jobs.map(j=>'<button class="entry row" data-step="build"><span>'+E(j.name)+'</span><small>'+E(j.phase)+'</small><span style="color:'+color(j.status=='in_progress'?'running':j.status=='failure'?'failed':j.status)+'">'+E(j.status)+'</span></button>').join('')+'</div>')
+ }else patch($('jobs'),'')
  if($('modal').open&&step&&r)inspect(step,true)
 }
 $('repo').onchange=e=>selectRepo(e.target.value)
-$('run').onchange=e=>{rid=e.target.value;preview=!rid;render()}
 document.addEventListener('click',async e=>{
  const b=e.target.closest('button');if(!b)return
  const d=b.dataset
@@ -126,11 +223,15 @@ document.addEventListener('click',async e=>{
  if(d.step)return inspect(d.step)
  if(d.tab){tab=+d.tab;render()}
  if(d.zoom){zoom=+d.zoom?Math.max(.4,Math.min(2,(zoom||parseInt($('fit').textContent)/100)+Number(d.zoom)*.15)):0;draw()}
- if(d.run||b.id=='new'){rid=d.run||'';preview=!rid;tab=0;render()}
+ if(d.run||b.id=='new'){step='';rid=d.run||'';preview=!rid;tab=0;render()}
  if(['local','test','start'].includes(b.id)){
- b.disabled=true
- const ret=await api('start_deploy',{repo,request_id:crypto.randomUUID(),commit_sha:prod().sha,configuration:{dry:b.id!='start',local_only:b.id=='local'}})
- rid=ret.run_id;preview=false
+ const mode={local:'local',test:'trial',start:'release'}[b.id],p=prod()
+ if(mode=='release'&&!confirm(T('Sikeres tesztek után automatikus aláírás és nyilvános kiadás. Folytatod?','Sign and publish automatically after successful tests. Continue?')+'\n\n'+repo+' · v'+p.version+'\nmain · '+p.sha))return
+ submitting=true;render()
+ try{
+ const ret=await api('start_deploy',{repo,request_id:crypto.randomUUID(),commit_sha:p.sha,configuration:{mode,version:p.version,...(mode=='local'?{windows:'windows',mac:'mac'}:{})}})
+ if(repo==p.repo){rid=ret.run_id;preview=false;step='';tab=0}
+ }finally{submitting=false;render()}
  }
  if(b.id=='cancel'&&confirm(T('Megszakítod a futást?','Cancel this run?')))await api('cancel_deploy',{run_id:rid})
  if(b.id=='approve'){
@@ -139,7 +240,7 @@ document.addEventListener('click',async e=>{
  }
 })
 const stream=new EventSource('/events')
-stream.onmessage=e=>{D=JSON.parse(e.data);$('live').textContent=T('● Élő','● Live');render()}
+stream.onmessage=e=>{D=JSON.parse(e.data);const delta=(D.server_time||Date.now()/1000)-performance.now()/1000;if(offset==null||Math.abs(offset-delta)>1)offset=delta;label('live',T('● Élő','● Live'));render()}
 stream.onerror=()=>{$('live').textContent='Offline'}
 window.onresize=()=>{if(D&&!tab)draw()}
 </script>
