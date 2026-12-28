@@ -1,0 +1,29 @@
+"""MCP stdio transport. The local client authenticates to the controller."""
+import urllib.request
+from .base import *
+
+def stdio(ops):
+    token=(HOME/"mcp.token").read_text().strip()
+    def tool(name,fields):
+        return dict(name=name,description=name.replace("_"," ")+(". Defaults to rehearsal. Publication requires independent browser approval." if name=="start_deploy" else ""),
+                    inputSchema=dict(type="object",properties={f:{"type":{"timeout":"integer","configuration":"object"}.get(f,"string")} for f in fields},required=[f for f in fields if f not in ("timeout","configuration")],additionalProperties=False))
+    for line in sys.stdin:
+        request={}
+        try:
+            request=json.loads(line)
+            if "id" not in request:continue
+            m=request["method"]
+            p=request.get("params",{})
+            if m=="initialize":
+                v=p.get("protocolVersion")
+                result=dict(protocolVersion=v if v in ("2024-11-05","2025-03-26","2025-06-18","2025-11-25") else "2025-06-18",capabilities={"tools":{}},serverInfo={"name":"perecix-deploy","version":"0.1.0"})
+            elif m=="ping":result={}
+            elif m=="tools/list":result={"tools":[tool(k,v) for k,v in ops.items()]}
+            elif m=="tools/call" and p["name"] in ops:
+                req=urllib.request.Request(f"http://127.0.0.1:{PORT}/api/"+p["name"],json.dumps(p.get("arguments",{})).encode(),{"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=70) as res:body=json.load(res)
+                result={"content":[dict(type="text",text=json.dumps(body))],"structuredContent":body,"isError":"error" in body}
+            else:raise ValueError("Unknown method")
+            out=dict(result=result)
+        except Exception as e:out=dict(error=dict(code=-32603,message=clean(e)))
+        print(json.dumps(dict(jsonrpc="2.0",id=request.get("id"),**out)),flush=True)
