@@ -1,0 +1,149 @@
+"""Verify isolated desktop and emulator outputs before private draft handoff."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+
+from .base import OWNER, api, run
+from .profiles import PRODUCTS, build_root, script
+
+
+def digest(file):
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def collect(task, source, out, key):
+    repo, k = task["repo"], task["step"]
+    raw = json.loads((source / "ready.json").read_bytes())
+    if raw["commit"] != task["sha"]:
+        raise ValueError("Wrong installer revision")
+    out.mkdir()
+    files = {}
+    for pattern in PRODUCTS[repo]["stages"][k]["files"]:
+        matches = list(source.glob(pattern))
+        if len(matches) != 1:
+            raise ValueError("Expected one " + pattern)
+        f = matches[0]
+        if (
+            f.is_symlink()
+            or not f.is_file()
+            or not f.stat().st_size
+            or not re.fullmatch(r"[a-zA-Z0-9_+.() -]+", f.name)
+        ):
+            raise ValueError("Invalid package")
+        target = out / f.name.replace(" ", ".")
+        shutil.copyfile(f, target)
+        files[target.name] = digest(target)
+    info = dict(commit=task["sha"], key=key, platform=k, files=files)
+    if k == "android":
+        tests = raw["android"]
+        if (
+            not isinstance(tests, list)
+            or not tests
+            or not all(isinstance(t, str) and t for t in tests)
+        ):
+            raise ValueError("No emulator test evidence")
+        info["android"] = tests
+    (out / "ready.json").write_text(json.dumps(info, sort_keys=True), encoding="utf8")
+    return info
+
+
+def handoff(task, out, info):
+    repo = task["repo"]
+    tag = "input-" + task["batch"] + "-" + task["step"]
+    expected = {**info["files"], "ready.json": digest(out / "ready.json")}
+
+    def drafts():
+        return [r for r in api(repo, "releases?per_page=100") if r["tag_name"] == tag]
+
+    def verified(rows):
+        if (
+            len(rows) != 1
+            or not rows[0]["draft"]
+            or rows[0]["target_commitish"] != task["sha"]
+        ):
+            return False
+        return {
+            x["name"]: x.get("digest")
+            for x in rows[0]["assets"]
+            if x["state"] == "uploaded"
+        } == {k: "sha256:" + v for k, v in expected.items()}
+
+    existing = drafts()
+    if existing:
+        if verified(existing):
+            return
+        raise ValueError("Draft conflict")
+
+    def gh(*args):
+        run("gh", "release", *args, "--repo", OWNER + "/" + repo, cwd=out, timeout=900)
+
+    gh(
+        "create",
+        tag,
+        "--draft",
+        "--target",
+        task["sha"],
+        "--title",
+        "Temporary build inputs",
+        "--notes",
+        "Consumed by Build",
+    )
+    gh("upload", tag, *info["files"])
+    gh("upload", tag, "ready.json")
+    if not verified(drafts()):
+        raise ValueError("Draft digest mismatch")
+
+
+def execute_packages(task, host, stop, report, bash, path, env, invoke):
+    repo, k = task["repo"], task["step"]
+    cfg = PRODUCTS[repo]
+    if not re.fullmatch("[a-f0-9]{32}", task["batch"]):
+        raise ValueError("Invalid batch")
+    file = script(repo, k, host)
+    if cfg["mobile"] and "PERECIX_PART" not in (path / file).read_text(encoding="utf8"):
+        raise ValueError("Requires a split build script")
+    if "input-$id-$part" not in (path / ".github/workflows/build.yml").read_text(
+        encoding="utf8"
+    ):
+        raise ValueError("Missing package receiver")
+    key = run(bash, cfg["tested"], "key", cwd=path)
+    if not re.fullmatch("[a-f0-9]{40}", key):
+        raise ValueError("Invalid content key")
+    root = build_root().resolve()
+    home = path.parent / ("profile-" + task["id"])
+    home.mkdir()
+    env.update(
+        PERECIX_BUILD=str(root),
+        PERECIX_PART=k,
+        PERECIX_TEST_HOME=str(home),
+        HOME=str(home),
+        XDG_DATA_HOME=str(home / "data"),
+        XDG_CONFIG_HOME=str(home / "config"),
+        XDG_CACHE_HOME=str(home / "cache"),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        CI="true",
+    )
+    if os.name == "nt":
+        for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            d = home / name
+            d.mkdir()
+            env[name] = str(d)
+    report("Isolated " + k + " build and tests")
+    failure = invoke([bash, file, "--no-hand"], path, env, stop, report)
+    if failure:
+        return failure
+    out = home / "packages"
+    info = collect(task, root / repo / "out", out, key)
+    if stop.is_set():
+        return dict(state="cancelled")
+    if not task.get("local_only"):
+        report("Checking draft and uploading verified packages")
+        handoff(task, out, info)
+    info["sha256"] = digest(out / "ready.json")
+    report("Verified " + ", ".join(info["files"]))
+    return dict(state="success", code=0, artifact=info)

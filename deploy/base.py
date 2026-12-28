@@ -7,14 +7,13 @@ import subprocess
 import time
 from pathlib import Path
 
+from .profiles import HOSTS as HOSTS
+from .profiles import PRODUCTS as PRODUCTS
+
 HOME = Path(os.environ.get("DEPLOY_HOME", Path.home() / ".perecix-deploy")).resolve()
 HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
-PRODUCTS = {
-    f"perecix-{p}": dict(version="app/package.json", local=p == "capture")
-    for p in ("capture", "app", "notes", "safe")
-}
+
 OWNER = "gyorgyreti"
-HOSTS = ("windows", "mac")
 PORT = 14640
 
 
