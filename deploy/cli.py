@@ -57,6 +57,22 @@ def controller(addr):
     for interface in set([addr,"127.0.0.1"]):
         server=serve(handle,interface,PORT+1,ssl=tls(True),max_size=65536,origins=[None])
         threading.Thread(target=server.serve_forever,daemon=True).start()
+    def dial(address):
+        from websockets.sync.client import connect
+        client=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client.minimum_version=ssl.TLSVersion.TLSv1_3
+        client.load_verify_locations(HOME/"mac.crt")
+        client.load_cert_chain(HOME/"controller.crt",HOME/"controller.key")
+        while True:
+            try:
+                with connect("wss://"+address+":"+str(PORT+1),ssl=client,server_hostname="mac",proxy=None,open_timeout=6) as ws:
+                    handle(ws)
+            except Exception as error:
+                print("Mac:",type(error).__name__,flush=True)
+            time.sleep(5)
+    peer=os.getenv("DEPLOY_MAC")
+    if peer and ipaddress.ip_address(peer).is_private:
+        threading.Thread(target=dial,args=(peer,),daemon=True).start()
     for target in [webserver.serve_forever,engine.scan]:
         threading.Thread(target=target,daemon=True).start()
     print(url,flush=True)
@@ -69,6 +85,7 @@ def main():
     parser.add_argument("command",choices=["start","mcp","init"])
     parser.add_argument("--mode",choices=["controller","worker"],default="controller")
     parser.add_argument("--address",default="127.0.0.1")
+    parser.add_argument("--listen",action="store_true")
     args=parser.parse_args()
     if args.command=="init":
         issue("controller",args.address)
@@ -81,6 +98,6 @@ def main():
     elif args.mode=="controller":controller(args.address)
     else:
         from .worker import worker
-        worker(args.address+":"+str(PORT+1))
+        worker(args.address,args.listen)
 
 if __name__=="__main__":main()

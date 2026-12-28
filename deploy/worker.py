@@ -17,7 +17,7 @@ def execute(task,host,stop,report):
     report("git fetch "+sha)
     try:
         run("git","init","-q",cwd=path)
-        run("git","-c","core.autocrlf=false","fetch","--no-tags","--depth=1",f"https://github.com/{OWNER}/{repo}.git",sha,cwd=path,timeout=240)
+        run("git","-c","core.autocrlf=false","fetch","--no-tags",f"https://github.com/{OWNER}/{repo}.git",sha,cwd=path,timeout=240)
         run("git","-c","core.autocrlf=false","checkout","--detach",sha,cwd=path)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         return dict(state="infra",log=clean(e),code=-1)
@@ -25,7 +25,7 @@ def execute(task,host,stop,report):
         raise ValueError("Source mismatch")
     if stop.is_set():return dict(state="cancelled")
     bash=str(Path(os.environ.get("ProgramFiles",""))/"Git/bin/bash.exe") if os.name=="nt" else "/bin/bash"
-    command=[bash,".github/scripts/build-here.sh","--no-hand" if task["dry"] else "--hand"]
+    command=[bash,".github/scripts/build-here.sh","--hand"]
     env={k:v for k,v in os.environ.items() if not k.startswith(("GH_","GITHUB_","MAC_CERT","APPLE_","TAURI_SIGN","CAPTURE_","DEPLOY_"))}
     env["CAPTURE_RUN"]=task["id"]
     root=Path(env.get("PERECIX_BUILD",Path.home()/".perecix-build"))/repo/("parallel-"+host)
@@ -51,7 +51,7 @@ def execute(task,host,stop,report):
         if info.get("commit")!=sha:continue
         digest=hashlib.sha256((manifest.parent/name).read_bytes()).hexdigest()
         if info!={"key":key,"commit":sha,"platform":host,"file":name,"sha256":digest}:raise ValueError("Artifact mismatch")
-        if not task["dry"]:
+        if command[-1]=="--hand":
             tag=f"local-capture-{host}-{key}"
             drafts=[x for x in api(repo,"releases?per_page=100") if x["draft"] and x["tag_name"]==tag]
             if len(drafts)!=1 or not any(a["name"]==name and a.get("digest")=="sha256:"+digest and a["state"]=="uploaded" for a in drafts[0]["assets"]):
@@ -59,7 +59,7 @@ def execute(task,host,stop,report):
         return dict(state="success",code=0,artifact=info)
     raise ValueError("Missing manifest")
 
-def worker(address):
+def worker(address,listen=False):
     host={"darwin":"mac","win32":"windows"}[sys.platform]
     spool=HOME/"spool"
     spool.mkdir(exist_ok=True)
@@ -81,32 +81,54 @@ def worker(address):
             persist(p,data)
     def pending():
         return next(spool.glob("*.json"),None)
+    def talk(ws):
+        nonlocal current
+        while True:
+            p=pending()
+            with lock:
+                result=json.loads(p.read_bytes()) if p else None
+            if result and result["state"]=="running" and (not current or not current.is_alive()):
+                result.update(state="failed",code=-1,log="Worker restarted. Verify previous subprocess before retry.")
+            ws.send(json.dumps(dict(host=host,os=platform.platform(),result=result,capabilities=["git","capture","build-here"])))
+            reply=json.loads(ws.recv(timeout=15))
+            if result and reply.get("ack")==result["id"]:
+                p.replace(p.with_suffix(".done"))
+            if result and reply.get("cancel")==result["id"]:stop.set()
+            if not result and (t:=reply.get("task")):
+                if not re.fullmatch("[a-f0-9]{32}",t["id"]):raise ValueError()
+                p=spool/(t["id"]+".json")
+                if p.with_suffix(".done").exists():
+                    shutil.copyfile(p.with_suffix(".done"),p)
+                else:
+                    stop.clear()
+                    persist(p,dict(id=t["id"],state="running",log="Starting"))
+                    current=threading.Thread(target=launch,args=(t,p),daemon=True)
+                    current.start()
+            time.sleep(2)
+
+    if listen:
+        import ipaddress
+        from websockets.sync.server import serve
+        if not ipaddress.ip_address(address).is_private or address=="0.0.0.0":raise ValueError("LAN only")
+        server=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.minimum_version=ssl.TLSVersion.TLSv1_3
+        server.verify_mode=ssl.CERT_REQUIRED
+        server.load_cert_chain(HOME/"worker.crt", HOME/"worker.key")
+        server.load_verify_locations(HOME/"controller.crt")
+        active=threading.Lock()
+        def accept(ws):
+            if ws.socket.getpeercert(binary_form=True)!=ssl.PEM_cert_to_DER_cert((HOME/"controller.crt").read_text()):return
+            if not active.acquire(False):return
+            try:talk(ws)
+            finally:active.release()
+        serve(accept,address,PORT+1,ssl=server,origins=[None],max_size=65536).serve_forever()
+        return
+    address+=":"+str(PORT+1)
     ctx=tls()
     while True:
         try:
             with connect("wss://"+address,ssl=ctx,proxy=None,open_timeout=8) as ws:
-                while True:
-                    p=pending()
-                    with lock:
-                        result=json.loads(p.read_bytes()) if p else None
-                    if result and result["state"]=="running" and (not current or not current.is_alive()):
-                        result.update(state="failed",code=-1,log="Worker restarted. Verify previous subprocess before retry.")
-                    ws.send(json.dumps(dict(host=host,os=platform.platform(),result=result,capabilities=["git","capture","build-here"])))
-                    reply=json.loads(ws.recv(timeout=15))
-                    if result and reply.get("ack")==result["id"]:
-                        p.rename(p.with_suffix(".done"))
-                    if result and reply.get("cancel")==result["id"]:stop.set()
-                    if not result and (t:=reply.get("task")):
-                        if not re.fullmatch("[a-f0-9]{32}",t["id"]):raise ValueError()
-                        p=spool/(t["id"]+".json")
-                        if p.with_suffix(".done").exists():
-                            shutil.copyfile(p.with_suffix(".done"),p)
-                        else:
-                            stop.clear()
-                            persist(p,dict(id=t["id"],state="running",log="Starting"))
-                            current=threading.Thread(target=launch,args=(t,p),daemon=True)
-                            current.start()
-                    time.sleep(2)
+                talk(ws)
         except Exception as e:
             print("Reconnect:",type(e).__name__,flush=True)
             time.sleep(4)
