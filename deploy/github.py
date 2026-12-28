@@ -1,76 +1,159 @@
-from .engine import *
+import time
 
-def reconcile(engine,r,s):
-    repo,sha=r["repo"],r["sha"]
-    publish=s["step"]=="publish"
-    workflow="release" if publish else "build"
-    ref="v"+r["version"] if publish else "deploy-"+s["id"]
+from .base import OWNER, api, clean, run, version
+from .engine import finish
+
+
+def reconcile(engine, r, s):
+    repo, sha = r["repo"], r["sha"]
+    publish = s["step"] == "publish"
+    workflow = "release" if publish else "build"
+    ref = "v" + r["version"] if publish else "deploy-" + s["id"]
+    if r["state"] == "cancelled" and not s.get("intent"):
+        with engine.lock:
+            finish(s, "cancelled")
+        return
     if not s.get("intent"):
         if publish:
-            if r["dry"] or not r.get("approved") or r["steps"]["build"]["state"]!="success":
+            if (
+                r["dry"]
+                or not r.get("approved")
+                or r["steps"]["build"]["state"] != "success"
+            ):
                 raise ValueError("Approval required")
-            if version(repo,sha)!=r["version"]:raise ValueError("Version mismatch")
-            if api(repo,f"git/matching-refs/tags/{ref}"):raise ValueError("Tag already exists")
+            if api(repo, "commits/main")["sha"] != sha:
+                raise ValueError(
+                    "Main changed before approval. Review the newer version."
+                )
+            if version(repo, sha) != r["version"]:
+                raise ValueError("Version mismatch")
+            if api(repo, f"git/matching-refs/tags/{ref}"):
+                raise ValueError("Tag already exists")
         else:
-            api(repo,"git/refs","POST",ref="refs/heads/"+ref,sha=sha)
+            existing = api(repo, "git/matching-refs/heads/" + ref)
+            if not existing:
+                api(repo, "git/refs", "POST", ref="refs/heads/" + ref, sha=sha)
+            elif len(existing) != 1 or existing[0]["object"]["sha"] != sha:
+                raise ValueError("Ref collision")
         with engine.lock:
-            if r["state"]!="running":
-                finish(s,"cancelled")
+            if r["state"] != "running":
+                finish(s, "cancelled")
                 return
-            s.update(intent=ref,log="Submitting "+ref)
+            s.update(intent=ref, log="Submitting " + ref)
             engine.save()
-        if publish:api(repo,"git/refs","POST",ref="refs/tags/"+ref,sha=sha)
-        else:api(repo,"actions/workflows/build.yml/dispatches","POST",ref=ref)
+        if publish:
+            api(repo, "git/refs", "POST", ref="refs/tags/" + ref, sha=sha)
+        else:
+            api(repo, "actions/workflows/build.yml/dispatches", "POST", ref=ref)
     if not s.get("remote"):
-        matches=api(repo,f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&event="+("push" if publish else "workflow_dispatch"))["workflow_runs"]
-        matches=[x for x in matches if x["head_branch"]==ref and x["head_sha"]==sha]
-        if len(matches)!=1:
-            if len(matches)>1 or time.time()-s["start"]>180:
+        matches = api(
+            repo,
+            f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&event="
+            + ("push" if publish else "workflow_dispatch"),
+        )["workflow_runs"]
+        matches = [
+            x for x in matches if x["head_branch"] == ref and x["head_sha"] == sha
+        ]
+        if len(matches) != 1:
+            if len(matches) > 1 or time.time() - s["start"] > 180:
                 with engine.lock:
-                    s["log"]="Uncertain dispatch. Reconcile GitHub ref "+ref+" before any new action."
-                    s["uncertain"]=True
-                    finish(s,"failed",code=-1)
+                    s["log"] = (
+                        "Uncertain dispatch. Reconcile GitHub ref "
+                        + ref
+                        + " before any new action."
+                    )
+                    s["uncertain"] = True
+                    finish(s, "failed", code=-1)
             return
         with engine.lock:
-            s.update(remote=matches[0]["id"],url=matches[0]["html_url"])
+            s.update(remote=matches[0]["id"], url=matches[0]["html_url"])
             engine.save()
-    path="actions/runs/"+str(s["remote"])
-    run_data=api(repo,path)
-    if run_data["head_sha"]!=sha or run_data["head_branch"]!=ref:raise ValueError("GitHub source mismatch")
-    if not run_data["conclusion"] and r["state"]=="cancelled":
-        api(repo,path+"/cancel","POST")
+    path = "actions/runs/" + str(s["remote"])
+    run_data = api(repo, path)
+    if run_data["head_sha"] != sha or run_data["head_branch"] != ref:
+        raise ValueError("GitHub source mismatch")
+    if not run_data["conclusion"] and r["state"] == "cancelled":
+        api(repo, path + "/cancel", "POST")
         return
-    jobs=api(repo,path+"/jobs")["jobs"]
+    jobs = api(repo, path + "/jobs")["jobs"]
     with engine.lock:
-        engine.cloud_seen=time.time()
-        s["jobs"]=[dict(name=j["name"],status=j["conclusion"] or j["status"],phase=next((x["name"] for x in j["steps"] if x["status"]=="in_progress"),""),start=j["started_at"],end=j["completed_at"]) for j in jobs]
-        s["log"]="\n".join(f"{j['name']} {j['status']} {j['phase']}" for j in s["jobs"])
-    if not run_data["conclusion"]:return
-    state="success" if run_data["conclusion"]=="success" else "failed"
-    if r["state"]=="cancelled":state="cancelled"
-    extra=""
-    if state=="success":
+        engine.cloud_seen = time.time()
+        s["jobs"] = [
+            dict(
+                name=j["name"],
+                status=j["conclusion"] or j["status"],
+                phase=next(
+                    (x["name"] for x in j["steps"] if x["status"] == "in_progress"), ""
+                ),
+                start=j["started_at"],
+                end=j["completed_at"],
+            )
+            for j in jobs
+        ]
+        s["log"] = "\n".join(
+            f"{j['name']} {j['status']} {j['phase']}" for j in s["jobs"]
+        )
+    if not run_data["conclusion"]:
+        return
+    state = "success" if run_data["conclusion"] == "success" else "failed"
+    if r["state"] == "cancelled":
+        state = "cancelled"
+    extra = ""
+    if state == "success":
         if publish:
-            rel=api(repo,"releases/tags/"+ref)
-            if rel["draft"] or not rel["assets"] or api(repo,"git/ref/tags/"+ref)["object"]["sha"]!=sha:
-                state,extra="failed","Publication mismatch"
-            else:extra=rel["html_url"]
-        else:
-            assets=api(repo,path+"/artifacts?per_page=100")["artifacts"]
-            valid=[a for a in assets if not a["expired"] and a["workflow_run"]["head_sha"]==sha]
-            keys={x["artifact"]["key"] for x in r["steps"].values() if x.get("artifact")}
-            if not any(a["name"].startswith("tested-") and (not keys or a["name"]=="tested-"+next(iter(keys))) for a in valid):
-                state,extra="failed","No matching tested artifact"
+            rel = api(repo, "releases/tags/" + ref)
+            if (
+                rel["draft"]
+                or not rel["assets"]
+                or api(repo, "git/ref/tags/" + ref)["object"]["sha"] != sha
+            ):
+                state, extra = "failed", "Publication mismatch"
             else:
-                extra=", ".join(a["name"] for a in valid)
-                with engine.lock:s["artifacts"]=[dict(name=a["name"],id=a["id"],digest=a.get("digest")) for a in valid]
-    elif state=="failed":
-        try:extra=clean(run("gh","run","view",str(s["remote"]),"-R",OWNER+"/"+repo,"--log-failed"))[-1800:]
-        except Exception:extra="See GitHub checks"
+                extra = rel["html_url"]
+        else:
+            assets = api(repo, path + "/artifacts?per_page=100")["artifacts"]
+            valid = [
+                a
+                for a in assets
+                if not a["expired"] and a.get("workflow_run", {}).get("head_sha") == sha
+            ]
+            keys = {
+                x["artifact"]["key"] for x in r["steps"].values() if x.get("artifact")
+            }
+            if not any(
+                a["name"].startswith("tested-")
+                and (not keys or a["name"] == "tested-" + next(iter(keys)))
+                for a in valid
+            ):
+                state, extra = "failed", "No matching tested artifact"
+            else:
+                extra = ", ".join(a["name"] for a in valid)
+                with engine.lock:
+                    s["artifacts"] = [
+                        dict(name=a["name"], id=a["id"], digest=a.get("digest"))
+                        for a in valid
+                    ]
+    elif state == "failed":
+        try:
+            extra = clean(
+                run(
+                    "gh",
+                    "run",
+                    "view",
+                    str(s["remote"]),
+                    "-R",
+                    OWNER + "/" + repo,
+                    "--log-failed",
+                )
+            )[-1800:]
+        except Exception:
+            extra = "See GitHub checks"
     if not publish:
         try:
-            if api(repo,"git/ref/heads/"+ref)["object"]["sha"]==sha:api(repo,"git/refs/heads/"+ref,"DELETE")
-        except Exception:extra+="\nTemporary branch retained: "+ref
+            if api(repo, "git/ref/heads/" + ref)["object"]["sha"] == sha:
+                api(repo, "git/refs/heads/" + ref, "DELETE")
+        except Exception:
+            extra += "\nTemporary branch retained: " + ref
     with engine.lock:
-        s["log"]+="\n"+extra
-        finish(s,state,code=0 if state=="success" else 1)
+        s["log"] += "\n" + extra
+        finish(s, state, code=0 if state == "success" else 1)

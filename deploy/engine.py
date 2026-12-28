@@ -1,217 +1,454 @@
 """Persistent release state machine. Only one controller owns the database."""
-import sqlite3, threading, uuid, datetime
-from .base import *
 
-def uid():return uuid.uuid4().hex
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
 
-def step(name,where,needs,command):
-    return dict(id=uid(),step=name,where=where,needs=needs,command=command,state="waiting",attempt=1,log="",history=[])
+from .base import HOSTS, PRODUCTS, clean, discover
 
-def plan(repo,config):
-    stages={}
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def step(name, where, needs, command):
+    return dict(
+        id=uid(),
+        step=name,
+        where=where,
+        needs=needs,
+        command=command,
+        state="waiting",
+        attempt=1,
+        log="",
+        history=[],
+    )
+
+
+def plan(repo, config):
+    stages = {}
     if PRODUCTS[repo]["local"]:
         for h in HOSTS:
-            dest=config.get(h,h)
-            if dest not in (h,"github"):raise ValueError("Incompatible platform")
-            stages[h]=step(h,dest,[],".github/scripts/build-here.sh")
-    stages["build"]=step("build","github",list(stages),"build.yml")
-    stages["publish"]=step("publish","github",["build"],"release.yml")
+            dest = config.get(h, h)
+            if dest not in (h, "github"):
+                raise ValueError("Incompatible platform")
+            stages[h] = step(h, dest, [], ".github/scripts/build-here.sh")
+    stages["build"] = step("build", "github", list(stages), "build.yml")
+    stages["publish"] = step("publish", "github", ["build"], "release.yml")
     return stages
 
-def finish(s,state,**data):
-    s.update(data,state=state,end=time.time())
 
-def new_run(product,config):
-    return dict(id=uid(),local_only=config.get("local_only") is True,repo=product["repo"],version=product["version"],sha=product["sha"],dry=config.get("dry",True) is not False,
-                state="running",start=time.time(),steps=plan(product["repo"],config))
+def finish(s, state, **data):
+    s.update(data, state=state, end=time.time())
 
-def advance(r,workers):
-    steps=r["steps"]
-    if r["state"]!="running":return
-    if any(s["state"]=="failed" for s in steps.values()):
-        r.update(state="failed",end=time.time())
+
+def new_run(product, config):
+    return dict(
+        id=uid(),
+        local_only=config.get("local_only") is True,
+        repo=product["repo"],
+        version=product["version"],
+        sha=product["sha"],
+        dry=config.get("dry", True) is not False,
+        state="running",
+        start=time.time(),
+        steps=plan(product["repo"], config),
+    )
+
+
+def advance(r, workers):
+    steps = r["steps"]
+    if r["state"] != "running":
         return
-    for name,s in steps.items():
-        if s["state"]!="waiting" or not all(steps[k]["state"] in ("success","fallback","hosted") for k in s["needs"]):continue
+    if any(s["state"] == "failed" for s in steps.values()):
+        r.update(state="failed", end=time.time())
+        return
+    for name, s in steps.items():
+        if s["state"] != "waiting" or not all(
+            steps[k]["state"] in ("success", "fallback", "hosted") for k in s["needs"]
+        ):
+            continue
         if name in HOSTS:
-            if s["where"]=="github":finish(s,"hosted")
-            elif time.time()-workers.get(name,{}).get("seen",0)>15 and time.time()-r["start"]>15:
-                finish(s,"failed" if r.get("local_only") else "fallback",where=name if r.get("local_only") else "github",log="Offline before assignment")
-        elif name=="publish":
+            if s["where"] == "github":
+                finish(s, "hosted")
+            elif (
+                time.time() - workers.get(name, {}).get("seen", 0) > 15
+                and time.time() - r["start"] > 15
+            ):
+                finish(
+                    s,
+                    "failed" if r.get("local_only") else "fallback",
+                    where=name if r.get("local_only") else "github",
+                    log="Offline before assignment",
+                )
+        elif name == "publish":
             if r["dry"]:
-                finish(s,"skipped")
-                r["state"]="success"
-            elif not r.get("approved"):r["state"]="approval"
-    if r.get("local_only") and all(steps[h]["state"]=="success" for h in HOSTS):
-        for k in ("build","publish"):finish(steps[k],"skipped")
-        r["state"]="success"
-    if steps["publish"]["state"]=="success":r["state"]="success"
-    if r["state"] in ("success","failed"):r["end"]=time.time()
+                finish(s, "skipped")
+                r["state"] = "success"
+            elif not r.get("approved"):
+                r["state"] = "approval"
+    if r.get("local_only") and all(steps[h]["state"] == "success" for h in HOSTS):
+        for k in ("build", "publish"):
+            finish(steps[k], "skipped")
+        r["state"] = "success"
+    if steps["publish"]["state"] == "success":
+        r["state"] = "success"
+    if r["state"] in ("success", "failed"):
+        r["end"] = time.time()
+
 
 class Engine:
-    def __init__(self,path):
-        self.lock=threading.RLock()
-        self.db=sqlite3.connect(path,check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)")
-        row=self.db.execute("SELECT body FROM state WHERE id=1").fetchone()
-        self.data=json.loads(row[0]) if row else dict(runs={},products={},config={})
-        self.workers={}
-        self.pending=set()
-        self.cloud_seen=0
-        self.errors={}
+    def __init__(self, path):
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT)"
+        )
+        row = self.db.execute("SELECT body FROM state WHERE id=1").fetchone()
+        self.data = json.loads(row[0]) if row else dict(runs={}, products={}, config={})
+        self.workers = {}
+        self.pending = set()
+        self.cloud_seen = 0
+        self.errors = {}
+
     def save(self):
-        with self.db:self.db.execute("INSERT OR REPLACE INTO state VALUES(1,?)",(json.dumps(self.data),))
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO state VALUES(1,?)", (json.dumps(self.data),)
+            )
+
     def hosts(self):
-        return {k:dict(**self.workers.get(k,{}),online=time.time()-self.workers.get(k,{}).get("seen",0)<15) for k in HOSTS} | {"github":dict(online=time.time()-self.cloud_seen<220,seen=self.cloud_seen,os="GitHub Actions",capabilities=["Build","Release"],busy=any(s["state"]=="running" and s["where"]=="github" for r in self.data["runs"].values() for s in r["steps"].values()))}
-    def heartbeat(self,h,msg):
+        return {
+            k: dict(
+                **self.workers.get(k, {}),
+                online=time.time() - self.workers.get(k, {}).get("seen", 0) < 15,
+            )
+            for k in HOSTS
+        } | {
+            "github": dict(
+                online=time.time() - self.cloud_seen < 220,
+                seen=self.cloud_seen,
+                os="GitHub Actions",
+                capabilities=["Build", "Release"],
+                busy=any(
+                    s["state"] == "running" and s["where"] == "github"
+                    for r in self.data["runs"].values()
+                    for s in r["steps"].values()
+                ),
+            )
+        }
+
+    def heartbeat(self, h, msg):
         with self.lock:
-            result=msg.get("result")
-            self.workers[h]=dict(seen=time.time(),busy=bool(result),os=msg["os"],capabilities=msg["capabilities"],task=result and result["id"])
-            runs=self.data["runs"].values()
+            result = msg.get("result")
+            self.workers[h] = dict(
+                seen=time.time(),
+                busy=bool(result),
+                os=msg["os"],
+                capabilities=msg["capabilities"],
+                task=result and result["id"],
+            )
+            runs = self.data["runs"].values()
             for r in runs:
-                s=r["steps"].get(h)
-                if not s or s["where"]!=h or s["state"]!="running":continue
-                if not result:return {"task":self.task(r,s)}
-                if s["id"]!=result["id"]:continue
-                if r["state"]=="cancelled" and result["state"]=="running":return {"cancel":s["id"]}
-                s["log"]=clean(result.get("log",""))
-                state=result["state"]
-                if state=="running":
+                s = r["steps"].get(h)
+                if not s or s["where"] != h or s["state"] != "running":
+                    continue
+                if not result:
+                    if r["state"] == "cancelled":
+                        finish(s, "cancelled")
+                        self.save()
+                        return {}
+                    return {"task": self.task(r, s)}
+                if s["id"] != result["id"]:
+                    continue
+                if r["state"] == "cancelled" and result["state"] == "running":
+                    return {"cancel": s["id"]}
+                s["log"] = clean(result.get("log", ""))
+                state = result["state"]
+                if state == "running":
                     self.save()
                     return {}
-                if r["state"]=="cancelled":state="cancelled"
-                elif state=="infra":
-                    state="failed" if r.get("local_only") else "fallback"
-                    if state=="fallback":s["where"]="github"
-                elif state=="success":
-                    a=result.get("artifact",{})
-                    if a.get("commit")!=r["sha"] or a.get("platform")!=h or not re.fullmatch("[a-f0-9]{64}",a.get("sha256","")) or any(q.get("artifact",{}).get("key",a.get("key"))!=a.get("key") for q in r["steps"].values()):
-                        state="failed"
-                        s["log"]="Artifact identity mismatch"
-                    else:s["artifact"]=a
-                else:state="failed"
-                finish(s,state,code=result.get("code"))
+                if r["state"] == "cancelled":
+                    state = "cancelled"
+                elif state == "infra":
+                    state = "failed" if r.get("local_only") else "fallback"
+                    if state == "fallback":
+                        s["where"] = "github"
+                elif state == "success":
+                    a = result.get("artifact", {})
+                    if (
+                        not re.fullmatch("[a-f0-9]{40}", a.get("key", ""))
+                        or a.get("commit") != r["sha"]
+                        or a.get("platform") != h
+                        or not re.fullmatch("[a-f0-9]{64}", a.get("sha256", ""))
+                        or any(
+                            q.get("artifact", {}).get("key", a.get("key"))
+                            != a.get("key")
+                            for q in r["steps"].values()
+                        )
+                    ):
+                        state = "failed"
+                        s["log"] = "Artifact identity mismatch"
+                    else:
+                        s["artifact"] = a
+                else:
+                    state = "failed"
+                finish(s, state, code=result.get("code"))
                 self.save()
-                return {"ack":s["id"]}
-            if result:return {"ack":result["id"]}
+                return {"ack": s["id"]}
+            if result:
+                return {"ack": result["id"]}
             for r in runs:
-                s=r["steps"].get(h)
-                if r["state"]=="running" and s and s["where"]==h and s["state"]=="waiting":
-                    s["command"]=s["command"].split(" ")[0]+(" --no-hand" if r.get("local_only") else " --hand")
-                    s.update(state="running",start=time.time())
+                s = r["steps"].get(h)
+                if (
+                    r["state"] == "running"
+                    and s
+                    and s["where"] == h
+                    and s["state"] == "waiting"
+                ):
+                    s["command"] = s["command"].split(" ")[0] + (
+                        " --no-hand" if r.get("local_only") else " --hand"
+                    )
+                    s.update(state="running", start=time.time())
                     self.save()
-                    return {"task":self.task(r,s)}
+                    return {"task": self.task(r, s)}
             return {}
-    def task(self,r,s):
-        return {k:r[k] for k in ("repo","sha","dry","version")}|dict(id=s["id"],step=s["step"],local_only=r.get("local_only",False))
-    def call(self,op,a,web=False):
-        if op=="wait_for_deploy":
-            deadline=time.monotonic()+max(0,min(60,int(a.get("timeout",45))))
-            while time.monotonic()<deadline:
-                status=self.call("get_deploy_status",a)
-                if status["state"]!="running":return status
-                time.sleep(.5)
-            return self.call("get_deploy_status",a)
+
+    def task(self, r, s):
+        return {k: r[k] for k in ("repo", "sha", "dry", "version")} | dict(
+            id=s["id"], step=s["step"], local_only=r.get("local_only", False)
+        )
+
+    def call(self, op, a, web=False):
+        if op == "wait_for_deploy":
+            deadline = time.monotonic() + max(0, min(60, int(a.get("timeout", 45))))
+            while time.monotonic() < deadline:
+                status = self.call("get_deploy_status", a)
+                if status["state"] != "running":
+                    return status
+                time.sleep(0.5)
+            return self.call("get_deploy_status", a)
         with self.lock:
-            runs=self.data["runs"]
-            products=self.data["products"]
-            repo=a.get("repo")
-            if op=="snapshot" and web:return json.loads(json.dumps(self.data|dict(workers=self.hosts(),errors=self.errors)))
-            if op=="list_workers":return self.hosts()
-            if op=="list_repositories":return list(products.values())
-            if op=="list_releases":return [self.summary(r) for r in runs.values() if r["repo"]==repo][-30:]
-            if op in ("get_release_plan","start_deploy","configure"):
-                p=products[repo]
-                if p["sha"]!=a["commit_sha"]:raise ValueError("Only discovered main revisions are accepted")
-                cfg=self.data["config"].get(repo,{})|a.get("configuration",{})
-                if set(cfg)-{"windows","mac","dry","local_only"}:raise ValueError("Unknown configuration")
-                steps=plan(repo,cfg)
-                if op=="get_release_plan":return steps
-                if op=="configure" and web:
-                    self.data["config"][repo]={k:v for k,v in cfg.items() if k in HOSTS}
+            runs = self.data["runs"]
+            products = self.data["products"]
+            repo = a.get("repo")
+            if op == "snapshot" and web:
+                return json.loads(
+                    json.dumps(
+                        self.data | dict(workers=self.hosts(), errors=self.errors)
+                    )
+                )
+            if op == "list_workers":
+                return self.hosts()
+            if op == "list_repositories":
+                return list(products.values())
+            if op == "list_releases":
+                return [self.summary(r) for r in runs.values() if r["repo"] == repo][
+                    -30:
+                ]
+            if op in ("get_release_plan", "start_deploy", "configure"):
+                p = products[repo]
+                if p["sha"] != a["commit_sha"]:
+                    raise ValueError("Only discovered main revisions are accepted")
+                cfg = self.data["config"].get(repo, {}) | a.get("configuration", {})
+                if set(cfg) - {"windows", "mac", "dry", "local_only"}:
+                    raise ValueError("Unknown configuration")
+                steps = plan(repo, cfg)
+                if op == "get_release_plan":
+                    return steps
+                if op == "configure" and web:
+                    self.data["config"][repo] = {
+                        k: v for k, v in cfg.items() if k in HOSTS
+                    }
                     self.save()
                     return steps
-                if op!="start_deploy":raise PermissionError()
-                r=new_run(p,cfg)
-                if r["local_only"] and (not r["dry"] or not PRODUCTS[repo]["local"] or any(cfg.get(h,h)!=h for h in HOSTS)):
-                    raise ValueError("Local-only requires two local platforms and dry mode")
+                if op != "start_deploy":
+                    raise PermissionError()
+                r = new_run(p, cfg)
+                if r["local_only"] and (
+                    not r["dry"]
+                    or not PRODUCTS[repo]["local"]
+                    or any(cfg.get(h, h) != h for h in HOSTS)
+                ):
+                    raise ValueError(
+                        "Local-only requires two local platforms and dry mode"
+                    )
+                request_id = a.get("request_id", "default") if r["dry"] else "release"
+                if not isinstance(request_id, str) or not re.fullmatch(
+                    "[a-zA-Z0-9_-]{1,64}", request_id
+                ):
+                    raise ValueError("Invalid request id")
+                r["request_id"] = request_id
                 for old in reversed(list(runs.values())):
-                    if old["repo"]!=repo:continue
-                    if old["sha"]==r["sha"] and old["dry"]==r["dry"] and old.get("local_only",False)==r["local_only"]:
-                        return {"run_id":old["id"]}
-                    if r["local_only"] and all(old["steps"][h]["state"]!="running" for h in HOSTS):continue
-                    if old["state"] in ("running","approval") or any(s["state"]=="running" for s in old["steps"].values()):
+                    if old["repo"] != repo:
+                        continue
+                    if (
+                        old["sha"] == r["sha"]
+                        and old["dry"] == r["dry"]
+                        and old.get("local_only", False) == r["local_only"]
+                        and (
+                            old.get("request_id", "default" if r["dry"] else "release")
+                            == request_id
+                            or old["state"] in ("running", "approval")
+                        )
+                    ):
+                        return {"run_id": old["id"]}
+                    if r["local_only"] and all(
+                        old["steps"][h]["state"] != "running" for h in HOSTS
+                    ):
+                        continue
+                    if old["state"] in ("running", "approval") or any(
+                        s["state"] == "running" for s in old["steps"].values()
+                    ):
                         raise ValueError("Already active")
-                if not r["dry"] and not p["pending"]:raise ValueError("Version already published")
-                runs[r["id"]]=r
+                if not r["dry"] and not p["pending"]:
+                    raise ValueError("Version already published")
+                runs[r["id"]] = r
                 self.save()
-                return {"run_id":r["id"]}
-            r=runs[a["run_id"]]
-            steps=r["steps"]
-            if op=="get_deploy_status":return self.summary(r)
-            if op=="get_failed_steps":return [k for k,s in steps.items() if s["state"]=="failed"]
-            if op=="cancel_deploy":
-                if r["state"] not in ("running","approval"):return self.summary(r)
-                if steps["publish"]["state"]=="running":raise ValueError("Publication already authorized and submitted")
-                r.update(state="cancelled",end=time.time())
+                return {"run_id": r["id"]}
+            r = runs[a["run_id"]]
+            steps = r["steps"]
+            if op == "get_deploy_status":
+                return self.summary(r)
+            if op == "get_failed_steps":
+                return [k for k, s in steps.items() if s["state"] == "failed"]
+            if op == "cancel_deploy":
+                if r["state"] not in ("running", "approval"):
+                    return self.summary(r)
+                if steps["publish"]["state"] == "running":
+                    raise ValueError("Publication already authorized and submitted")
+                r.update(state="cancelled", end=time.time())
                 for s in steps.values():
-                    if s["state"]=="waiting":finish(s,"cancelled")
-            elif op=="approve" and web and r["state"]=="approval" and a.get("confirm")=="v"+r["version"]:
-                if products[r["repo"]]["sha"]!=r["sha"]:raise ValueError("Refresh main before publication")
-                r.update(approved=True,state="running")
-            elif op in ("retry_step","get_error_log"):
-                s=steps[a["step_id"]]
-                if op=="get_error_log":return dict(repo=r["repo"],sha=r["sha"],command=s["command"],code=s.get("code"),log=s["log"][-1800:])
-                if s.get("uncertain") or s["state"]!="failed" or s["attempt"]>=int(os.getenv("DEPLOY_ATTEMPTS","3")) or any(x["state"]=="running" for x in steps.values()) or s["step"]=="publish":raise ValueError("Unsafe retry")
-                if any(x!=r and x["repo"]==r["repo"] and x["state"] in ("running","approval") for x in runs.values()):raise ValueError("Conflicting run")
-                previous={k:v for k,v in s.items() if k!="history"}
+                    if s["state"] == "waiting":
+                        finish(s, "cancelled")
+            elif (
+                op == "approve"
+                and web
+                and r["state"] == "approval"
+                and a.get("confirm") == "v" + r["version"]
+            ):
+                if products[r["repo"]]["sha"] != r["sha"]:
+                    raise ValueError("Refresh main before publication")
+                r.update(approved=True, state="running")
+            elif op in ("retry_step", "get_error_log"):
+                s = steps[a["step_id"]]
+                if op == "get_error_log":
+                    return dict(
+                        repo=r["repo"],
+                        sha=r["sha"],
+                        command=s["command"],
+                        code=s.get("code"),
+                        log=s["log"][-1800:],
+                    )
+                if (
+                    r["state"] != "failed"
+                    or s.get("uncertain")
+                    or s["state"] != "failed"
+                    or s["attempt"] >= int(os.getenv("DEPLOY_ATTEMPTS", "3"))
+                    or any(x["state"] == "running" for x in steps.values())
+                    or s["step"] == "publish"
+                ):
+                    raise ValueError("Unsafe retry")
+                if any(
+                    x != r
+                    and x["repo"] == r["repo"]
+                    and x["state"] in ("running", "approval")
+                    for x in runs.values()
+                ):
+                    raise ValueError("Conflicting run")
+                previous = {k: v for k, v in s.items() if k != "history"}
                 s["history"].append(previous)
-                for key in ("end","start","remote","intent","code","phase","next","jobs"):s.pop(key,None)
-                s.update(id=uid(),attempt=s["attempt"]+1,state="waiting",log="")
-                r.pop("end",None)
-                r.update(state="running",start_retry=time.time())
-            else:raise ValueError("Unavailable action")
+                for key in (
+                    "end",
+                    "start",
+                    "remote",
+                    "intent",
+                    "code",
+                    "phase",
+                    "next",
+                    "jobs",
+                ):
+                    s.pop(key, None)
+                s.update(id=uid(), attempt=s["attempt"] + 1, state="waiting", log="")
+                r.pop("end", None)
+                r.update(state="running", start_retry=time.time())
+            else:
+                raise ValueError("Unavailable action")
             self.save()
             return self.summary(r)
-    def summary(self,r):
-        return dict(run_id=r["id"],repo=r["repo"],version=r["version"],commit_sha=r["sha"],state=r["state"],dry=r["dry"],steps={k:s["state"] for k,s in r["steps"].items()})
+
+    def summary(self, r):
+        return dict(
+            run_id=r["id"],
+            repo=r["repo"],
+            version=r["version"],
+            commit_sha=r["sha"],
+            state=r["state"],
+            dry=r["dry"],
+            steps={k: s["state"] for k, s in r["steps"].items()},
+        )
+
     def scan(self):
         while True:
             for repo in PRODUCTS:
                 try:
-                    p=discover(repo)
+                    p = discover(repo)
                     with self.lock:
-                        self.data["products"][repo]=p
-                        self.errors.pop(repo,None)
-                        self.cloud_seen=time.time()
+                        self.data["products"][repo] = p
+                        self.errors.pop(repo, None)
+                        self.cloud_seen = time.time()
                         self.save()
                 except Exception as e:
-                    with self.lock:self.errors[repo]=clean(e)[:250]
+                    with self.lock:
+                        self.errors[repo] = clean(e)[:250]
             time.sleep(120)
+
     def tick(self):
         with self.lock:
-            before=json.dumps(self.data)
+            before = json.dumps(self.data)
             for r in self.data["runs"].values():
-                advance(r,self.workers)
-                for k in ("build","publish"):
-                    s=r["steps"][k]
-                    if s["state"]=="waiting" and r["state"]=="running" and all(r["steps"][p]["state"] in ("success","fallback","hosted") for p in s["needs"]) and (k=="build" or r.get("approved")):
-                        s.update(state="running",start=time.time())
+                advance(r, self.workers)
+                for k in ("build", "publish"):
+                    s = r["steps"][k]
+                    if (
+                        s["state"] == "waiting"
+                        and r["state"] == "running"
+                        and all(
+                            r["steps"][p]["state"] in ("success", "fallback", "hosted")
+                            for p in s["needs"]
+                        )
+                        and (k == "build" or r.get("approved"))
+                    ):
+                        s.update(state="running", start=time.time())
                         self.save()
-                    if s["state"]=="running" and s["id"] not in self.pending and time.time()>s.get("next",0):
+                    if (
+                        s["state"] == "running"
+                        and s["id"] not in self.pending
+                        and time.time() > s.get("next", 0)
+                    ):
                         self.pending.add(s["id"])
-                        threading.Thread(target=self.remote,args=(r,s),daemon=True).start()
-            if json.dumps(self.data)!=before:self.save()
-    def remote(self,r,s):
+                        threading.Thread(
+                            target=self.remote, args=(r, s), daemon=True
+                        ).start()
+            if json.dumps(self.data) != before:
+                self.save()
+
+    def remote(self, r, s):
         from .github import reconcile
+
         try:
-            reconcile(self,r,s)
+            reconcile(self, r, s)
         except Exception as e:
             with self.lock:
-                s["log"]=clean(e)
-                if not s.get("intent") and not s.get("remote"):finish(s,"failed",code=-1)
+                s["log"] = clean(e)
+                if not s.get("intent") and not s.get("remote"):
+                    finish(s, "failed", code=-1)
         finally:
             with self.lock:
                 self.pending.discard(s["id"])
-                s["next"]=time.time()+10
+                s["next"] = time.time() + 10
                 self.save()
