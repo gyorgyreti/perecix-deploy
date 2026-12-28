@@ -10,8 +10,8 @@ def persist(p,data):
 
 def execute(task,host,stop,report):
     repo,sha=task["repo"],task["sha"]
-    assert repo in PRODUCTS and PRODUCTS[repo]["local"] and re.fullmatch("[a-f0-9]{40}",sha)
-    assert task["step"]==host and re.fullmatch("[a-f0-9]{32}",task["id"])
+    if not (repo in PRODUCTS and PRODUCTS[repo]["local"] and re.fullmatch("[a-f0-9]{40}",sha)):raise ValueError("Invalid source")
+    if task["step"]!=host or not re.fullmatch("[a-f0-9]{32}",task["id"]):raise ValueError("Invalid assignment")
     path=HOME/"work"/task["id"]
     path.mkdir(parents=True,exist_ok=False)
     report("git fetch "+sha)
@@ -25,15 +25,19 @@ def execute(task,host,stop,report):
         raise ValueError("Source mismatch")
     if stop.is_set():return dict(state="cancelled")
     bash=str(Path(os.environ.get("ProgramFiles",""))/"Git/bin/bash.exe") if os.name=="nt" else "/bin/bash"
-    command=[bash,".github/scripts/build-here.sh","--hand"]
+    command=[bash,".github/scripts/build-here.sh","--no-hand" if task.get("local_only") else "--hand"]
     env={k:v for k,v in os.environ.items() if not k.startswith(("GH_","GITHUB_","MAC_CERT","APPLE_","TAURI_SIGN","CAPTURE_","DEPLOY_"))}
     env["CAPTURE_RUN"]=task["id"]
     root=Path(env.get("PERECIX_BUILD",Path.home()/".perecix-build"))/repo/("parallel-"+host)
     report(" ".join(command[1:]))
     with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,cwd=path,env=env,start_new_session=os.name!="nt") as proc:
         def drain():
+            private=False
             for line in proc.stdout:
-                report(clean(line.decode(errors="replace").strip()))
+                line=line.decode(errors="replace").strip()
+                if "-----BEGIN" in line:private=True
+                if not private:report(clean(line))
+                if "-----END" in line:private=False
         reader=threading.Thread(target=drain,daemon=True)
         reader.start()
         while proc.poll() is None:

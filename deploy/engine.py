@@ -22,26 +22,29 @@ def finish(s,state,**data):
     s.update(data,state=state,end=time.time())
 
 def new_run(product,config):
-    return dict(id=uid(),repo=product["repo"],version=product["version"],sha=product["sha"],dry=config.get("dry",True) is not False,
+    return dict(id=uid(),local_only=config.get("local_only") is True,repo=product["repo"],version=product["version"],sha=product["sha"],dry=config.get("dry",True) is not False,
                 state="running",start=time.time(),steps=plan(product["repo"],config))
 
 def advance(r,workers):
     steps=r["steps"]
     if r["state"]!="running":return
     if any(s["state"]=="failed" for s in steps.values()):
-        r["state"]="failed"
+        r.update(state="failed",end=time.time())
         return
     for name,s in steps.items():
         if s["state"]!="waiting" or not all(steps[k]["state"] in ("success","fallback","hosted") for k in s["needs"]):continue
         if name in HOSTS:
             if s["where"]=="github":finish(s,"hosted")
             elif time.time()-workers.get(name,{}).get("seen",0)>15 and time.time()-r["start"]>15:
-                finish(s,"fallback",where="github",log="Offline before assignment")
+                finish(s,"failed" if r.get("local_only") else "fallback",where=name if r.get("local_only") else "github",log="Offline before assignment")
         elif name=="publish":
             if r["dry"]:
                 finish(s,"skipped")
                 r["state"]="success"
             elif not r.get("approved"):r["state"]="approval"
+    if r.get("local_only") and all(steps[h]["state"]=="success" for h in HOSTS):
+        for k in ("build","publish"):finish(steps[k],"skipped")
+        r["state"]="success"
     if steps["publish"]["state"]=="success":r["state"]="success"
     if r["state"] in ("success","failed"):r["end"]=time.time()
 
@@ -78,8 +81,8 @@ class Engine:
                     return {}
                 if r["state"]=="cancelled":state="cancelled"
                 elif state=="infra":
-                    state="fallback"
-                    s["where"]="github"
+                    state="failed" if r.get("local_only") else "fallback"
+                    if state=="fallback":s["where"]="github"
                 elif state=="success":
                     a=result.get("artifact",{})
                     if a.get("commit")!=r["sha"] or a.get("platform")!=h or not re.fullmatch("[a-f0-9]{64}",a.get("sha256","")) or any(q.get("artifact",{}).get("key",a.get("key"))!=a.get("key") for q in r["steps"].values()):
@@ -94,12 +97,13 @@ class Engine:
             for r in runs:
                 s=r["steps"].get(h)
                 if r["state"]=="running" and s and s["where"]==h and s["state"]=="waiting":
+                    s["command"]=s["command"].split(" ")[0]+(" --no-hand" if r.get("local_only") else " --hand")
                     s.update(state="running",start=time.time())
                     self.save()
                     return {"task":self.task(r,s)}
             return {}
     def task(self,r,s):
-        return {k:r[k] for k in ("repo","sha","dry","version")}|dict(id=s["id"],step=s["step"])
+        return {k:r[k] for k in ("repo","sha","dry","version")}|dict(id=s["id"],step=s["step"],local_only=r.get("local_only",False))
     def call(self,op,a,web=False):
         if op=="wait_for_deploy":
             deadline=time.monotonic()+max(0,min(60,int(a.get("timeout",45))))
@@ -120,7 +124,7 @@ class Engine:
                 p=products[repo]
                 if p["sha"]!=a["commit_sha"]:raise ValueError("Only discovered main revisions are accepted")
                 cfg=self.data["config"].get(repo,{})|a.get("configuration",{})
-                if set(cfg)-{"windows","mac","dry"}:raise ValueError("Unknown configuration")
+                if set(cfg)-{"windows","mac","dry","local_only"}:raise ValueError("Unknown configuration")
                 steps=plan(repo,cfg)
                 if op=="get_release_plan":return steps
                 if op=="configure" and web:
@@ -129,10 +133,13 @@ class Engine:
                     return steps
                 if op!="start_deploy":raise PermissionError()
                 r=new_run(p,cfg)
-                for old in runs.values():
+                if r["local_only"] and (not r["dry"] or not PRODUCTS[repo]["local"] or any(cfg.get(h,h)!=h for h in HOSTS)):
+                    raise ValueError("Local-only requires two local platforms and dry mode")
+                for old in reversed(list(runs.values())):
                     if old["repo"]!=repo:continue
-                    if old["sha"]==r["sha"] and old["dry"]==r["dry"]:
+                    if old["sha"]==r["sha"] and old["dry"]==r["dry"] and old.get("local_only",False)==r["local_only"]:
                         return {"run_id":old["id"]}
+                    if r["local_only"] and all(old["steps"][h]["state"]!="running" for h in HOSTS):continue
                     if old["state"] in ("running","approval") or any(s["state"]=="running" for s in old["steps"].values()):
                         raise ValueError("Already active")
                 if not r["dry"] and not p["pending"]:raise ValueError("Version already published")

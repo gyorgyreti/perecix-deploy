@@ -83,10 +83,10 @@ function render(){
  if(!rid&&!preview)rid=historyFor()[0]?.id||''
  let r=current(),p=prod(),h=historyFor()
  if(document.activeElement!=$('repo'))$('repo').innerHTML=Object.keys(D.products).map(k=>'<option '+(repo==k?'selected':'')+'>'+k+'</option>').join('')
- if(document.activeElement!=$('run'))$('run').innerHTML='<option value="">＋ '+T('Új futás','New run')+'</option>'+h.map(x=>'<option value="'+x.id+'" '+(rid==x.id?'selected':'')+'>v'+x.version+' · '+(x.dry?T('Próba','Trial'):T('Kiadás','Release'))+' · '+x.id.slice(0,6)+'</option>').join('')
+ if(document.activeElement!=$('run'))$('run').innerHTML='<option value="">＋ '+T('Új futás','New run')+'</option>'+h.map(x=>'<option value="'+x.id+'" '+(rid==x.id?'selected':'')+'>v'+x.version+' · '+(x.local_only?T('Helyi','Local'):x.dry?T('Próba','Trial'):T('Kiadás','Release'))+' · '+x.id.slice(0,6)+'</option>').join('')
  $('title').textContent=repo.slice(8).replace(/^./,x=>x.toUpperCase())+'  /  '+(r?.version||p.version)
  $('subtitle').textContent=(r?status[r.state]:T('Tervezés','Plan'))+'  ·  main  ·  '+(r?.sha||p.sha).slice(0,10)+(r?'  ·  '+stamp(r.start):'')
- $('action').innerHTML=!r?'<button class="primary" id="test">▷ '+T('Próba','Trial')+'</button><button id="start" '+(!p.pending?'disabled':'')+'>'+T('Kiadás indítása','Start release')+'</button>':(r.state=='approval'?'<button class="primary" id="approve">'+T('Publikálás jóváhagyása','Approve publication')+'</button>':'')+(['running','approval'].includes(r.state)?'<button id="cancel" class="danger">'+T('Megszakítás','Cancel')+'</button>':'<button id="new">＋ '+T('Új futás','New run')+'</button>')
+ $('action').innerHTML=!r?(repo=='perecix-capture'?'<button id="local">'+T('Helyi próba','Local test')+'</button>':'')+'<button class="primary" id="test">▷ '+T('Próba','Trial')+'</button><button id="start" '+(!p.pending?'disabled':'')+'>'+T('Kiadás indítása','Start release')+'</button>':(r.state=='approval'?'<button class="primary" id="approve">'+T('Publikálás jóváhagyása','Approve publication')+'</button>':'')+(['running','approval'].includes(r.state)?'<button id="cancel" class="danger">'+T('Megszakítás','Cancel')+'</button>':'<button id="new">＋ '+T('Új futás','New run')+'</button>')
  $('hosts').innerHTML=Object.entries(D.workers).map(([k,v])=>{
  const task=Object.values(D.runs).flatMap(x=>Object.values(x.steps).filter(s=>s.state=='running'&&s.where==k).map(s=>x.repo+' · '+titles[s.step])).join(', ')
  return '<div class="host"><div class="row"><div class="flex"><div class="ico"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="'+(k=='github'?'M6 19a5 5 0 0 1-1-10 7 7 0 0 1 14 1 4.5 4.5 0 0 1 0 9Z':'M3 4H21V17H3ZM12 17V21M7 21H17')+'"/></svg></div><b>'+names[k]+'</b></div><span class="tag" style="color:'+color(!v.online?'failed':v.busy?'running':'success')+'">● '+(!v.online?'Offline':v.busy?T('Foglalt','Busy'):T('Szabad','Idle'))+'</span></div><small title="'+E(v.os)+'">'+E(task||v.os||T('Nincs kapcsolat','Disconnected'))+'</small><small>'+E(v.capabilities?.join(' · '))+'　'+(v.seen?seconds(now-v.seen):'—')+'</small></div>'
@@ -122,9 +122,9 @@ document.addEventListener('click',async e=>{
  if(d.tab){tab=+d.tab;render()}
  if(d.zoom){zoom=+d.zoom?Math.max(.4,Math.min(2,(zoom||parseInt($('fit').textContent)/100)+Number(d.zoom)*.15)):0;draw()}
  if(d.run||b.id=='new'){rid=d.run||'';preview=!rid;tab=0;render()}
- if(['test','start'].includes(b.id)){
+ if(['local','test','start'].includes(b.id)){
  b.disabled=true
- const ret=await api('start_deploy',{repo,commit_sha:prod().sha,configuration:{dry:b.id=='test'}})
+ const ret=await api('start_deploy',{repo,commit_sha:prod().sha,configuration:{dry:b.id!='start',local_only:b.id=='local'}})
  rid=ret.run_id;preview=false
  }
  if(b.id=='cancel'&&confirm(T('Megszakítod a futást?','Cancel this run?')))await api('cancel_deploy',{run_id:rid})
