@@ -44,7 +44,7 @@ def controller(addr):
                 result={"result":engine.call(op,a,web)}
             except Exception as e:result={"error":clean(e)}
             self.respond("application/json",json.dumps(result))
-    http=http.server.ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
+    webserver=http.server.ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
     engine=Engine(HOME/"controller.sqlite")
     def handle(ws):
         peer=ws.socket.getpeercert(binary_form=True)
@@ -57,7 +57,7 @@ def controller(addr):
     for interface in set([addr,"127.0.0.1"]):
         server=serve(handle,interface,PORT+1,ssl=tls(True),max_size=65536,origins=[None])
         threading.Thread(target=server.serve_forever,daemon=True).start()
-    for target in [http.serve_forever,engine.scan]:
+    for target in [webserver.serve_forever,engine.scan]:
         threading.Thread(target=target,daemon=True).start()
     print(url,flush=True)
     while True:

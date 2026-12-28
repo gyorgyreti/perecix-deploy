@@ -155,7 +155,7 @@ class Engine:
             elif op in ("retry_step","get_error_log"):
                 s=steps[a["step_id"]]
                 if op=="get_error_log":return dict(repo=r["repo"],sha=r["sha"],command=s["command"],code=s.get("code"),log=s["log"][-1800:])
-                if s["state"]!="failed" or s["attempt"]>=int(os.getenv("DEPLOY_ATTEMPTS","3")) or any(x["state"]=="running" for x in steps.values()) or s["step"]=="publish":raise ValueError("Unsafe retry")
+                if s.get("uncertain") or s["state"]!="failed" or s["attempt"]>=int(os.getenv("DEPLOY_ATTEMPTS","3")) or any(x["state"]=="running" for x in steps.values()) or s["step"]=="publish":raise ValueError("Unsafe retry")
                 if any(x!=r and x["repo"]==r["repo"] and x["state"] in ("running","approval") for x in runs.values()):raise ValueError("Conflicting run")
                 previous={k:v for k,v in s.items() if k!="history"}
                 s["history"].append(previous)
