@@ -39,6 +39,99 @@ def no_runner(jobs):
     )
 
 
+def candidate(repo, branch, sha):
+    from urllib.parse import quote
+
+    if (
+        not isinstance(branch, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}", branch)
+        or branch == "main"
+        or branch.startswith("deploy-")
+        or any(x in (".", "..", "") for x in branch.split("/"))
+    ):
+        raise ValueError("Expected a development branch")
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("Invalid commit SHA")
+    ref = api(repo, "git/ref/heads/" + quote(branch, safe="/"))
+    if (
+        ref["ref"] != "refs/heads/" + branch
+        or ref["object"]["type"] != "commit"
+        or ref["object"]["sha"] != sha
+    ):
+        raise ValueError("Candidate must match the repository branch tip")
+
+    # A candidate may not replace the trusted workflow or worker scripts.
+    def automation(rev):
+        tree = api(repo, "git/trees/" + rev)
+        if tree.get("truncated"):
+            raise ValueError("Incomplete tree")
+        return next(
+            x["sha"]
+            for x in tree["tree"]
+            if x["path"] == ".github" and x["type"] == "tree"
+        )
+
+    if automation(sha) != automation("main"):
+        raise ValueError("Review automation changes separately")
+    return dict(repo=repo, sha=sha, version=version(repo, sha), pending=False)
+
+
+def reusable(repo, sha, old):
+    # Reuse only full hosted Build evidence, never a worker's checkout or a draft.
+    def tree(rev):
+        return api(repo, "git/commits/" + rev)["tree"]["sha"]
+
+    build = old["steps"]["build"]
+    if (
+        not old["dry"]
+        or old.get("local_only")
+        or old["repo"] != repo
+        or old["state"] != "success"
+        or build["state"] != "success"
+        or tree(sha) != tree(old["sha"])
+    ):
+        return False
+    path = "actions/runs/" + str(build["remote"])
+    meta = api(repo, path)
+    if not (
+        meta["conclusion"] == "success"
+        and meta["head_sha"] == old["sha"]
+        and meta["event"] == "workflow_dispatch"
+        and meta["path"] == ".github/workflows/build.yml"
+        and meta["head_repository"]["full_name"] == OWNER + "/" + repo
+        and meta["head_branch"] == "deploy-" + build["id"]
+    ):
+        return False
+    assets = api(repo, path + "/artifacts?per_page=100")["artifacts"]
+
+    def required(a):
+        return not a["name"].startswith(("input-", "screenshots-"))
+
+    saved = [a for a in build["artifacts"] if required(a)]
+    if (
+        not any(re.fullmatch("tested-[a-f0-9]{40}", a["name"]) for a in saved)
+        or len(saved) < 2
+    ):
+        return False
+    names = {a["name"] for a in saved}
+    if repo == "perecix-capture" and not (
+        {"Perecix-Capture-extension", "Perecix-Capture-windows"} <= names
+        and {"Perecix-Capture-mac", "Perecix-Capture-mac-unsigned"} & names
+    ):
+        return False
+    available = {
+        a["id"]: a
+        for a in assets
+        if not a["expired"] and a["workflow_run"]["head_sha"] == old["sha"]
+    }
+    return all(
+        re.fullmatch(r"sha256:[a-f0-9]{64}", a.get("digest") or "")
+        and a["id"] in available
+        and all(available[a["id"]].get(k) == a[k] for k in ("name", "digest"))
+        for a in saved
+    )
+
+
 def reconcile(engine, r, s):
     repo, sha = r["repo"], r["sha"]
     publish = s["step"] == "publish"
@@ -51,14 +144,15 @@ def reconcile(engine, r, s):
     if not s.get("intent"):
         if publish:
             if (
-                r["dry"]
+                r.get("branch", "main") != "main"
+                or r["dry"]
                 or not r.get("approved")
                 or r["steps"]["build"]["state"] != "success"
             ):
                 raise ValueError("Approval required")
             if api(repo, "commits/main")["sha"] != sha:
                 raise ValueError(
-                    "Main changed before approval. Review the newer version."
+                    "Main changed before publication. Review the newer version."
                 )
             if version(repo, sha) != r["version"]:
                 raise ValueError("Version mismatch")

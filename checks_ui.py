@@ -1,0 +1,84 @@
+"""Offline browser regression check. All network traffic is intercepted."""
+
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+from deploy.engine import new_run
+
+repo = "perecix-capture"
+p = dict(repo=repo, version="1.5.2", latest="v1.5.1", pending=True, sha="a" * 40)
+r = new_run(p, {})
+r.update(state="success", end=r["start"])
+data = dict(products={repo: p}, runs={r["id"]: r}, config={}, workers={}, errors={})
+html = Path("deploy/ui.html").read_text(encoding="utf-8")
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(channel="msedge")
+    page = browser.new_page(viewport={"width": 920, "height": 850})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
+    page.add_init_script("""window.EventSource=class{constructor(){window.streamMock=this}}
+    window.fetch=async (url,args)=>{window.sent=JSON.parse(args.body);return {json:async()=>({result:{run_id:'demo'}})}}
+    """)
+    page.goto("http://localhost/")
+    js = page.evaluate
+
+    def send():
+        data["server_time"] = time.time()
+        js("d=>window.streamMock.onmessage({data:JSON.stringify(d)})", data)
+        assert not errors, errors
+
+    send()
+    assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid===''")
+    page.on("dialog", lambda d: d.accept())
+    page.click("#start")
+    assert js(
+        "sent.configuration.mode==='release' && sent.commit_sha===prod().sha && sent.configuration.version===prod().version"
+    )
+    live = new_run(p, {"dry": False})
+    live.update(id="demo", branch="main")
+    data["runs"]["demo"] = live
+    s = live["steps"]["windows"]
+    s.update(state="running", start=time.time(), log="line\n" * 150)
+    send()
+    for _ in range(4):
+        page.click('[data-zoom="1"]')
+    page.click('[data-step="windows"]')
+    js("""()=>{
+        window.refs=[document.querySelector('.selected'),document.querySelector('.links path'),document.querySelector('pre'),document.activeElement]
+        $('canvas').scrollLeft=75;refs[2].scrollTop=50
+        window.initial=[$('canvas').scrollLeft,refs[2].scrollTop,zoom]
+    }""")
+    first = page.inner_text(".selected small")
+    page.wait_for_timeout(330)
+    assert first != page.inner_text(".selected small")
+    p.update(version="1.5.3", sha="b" * 40)
+    s["log"] += "more"
+    send()
+    assert js(
+        """refs[0]===document.querySelector('.selected')&&refs[1]===document.querySelector('.links path')&&refs[2]===document.querySelector('pre')&&refs[3]===document.activeElement&&initial[0]>0&&initial[0]===$('canvas').scrollLeft&&initial[1]===refs[2].scrollTop&&initial[2]===zoom&&rid==='demo'"""
+    )
+    assert "1.5.3" in page.inner_text("#target")
+    for state in ("success", "cancelled", "failed"):
+        s.update(end=s["start"] + 0.3, state=state)
+        send()
+        page.wait_for_timeout(200)
+        assert page.inner_text(".selected small") == "00:00.3"
+    page.keyboard.press("Escape")
+    for tab in [1, 2, 3, 4, 0]:
+        page.click(f'[data-tab="{tab}"]')
+        send()
+        if tab == 2:
+            page.fill("#search", "more")
+            send()
+            assert js(
+                "document.activeElement===$('search')&&$('search').value==='more'"
+            )
+    js("localStorage.lang='en'")
+    page.reload()
+    send()
+    assert page.inner_text("#notice") == "NEW VERSION AVAILABLE"
+    browser.close()
+    print("UI checks passed")

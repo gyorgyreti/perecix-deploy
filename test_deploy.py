@@ -106,17 +106,140 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(old["id"], self.r["id"])
         self.assertEqual(old["state"], "cancelled")
 
-    def test_approval(self):
-        steps = self.start(dry=False)
+    def test_candidate(self):
+        args = self.a | dict(branch="feature/check", commit_sha="b" * 40)
+        ref = dict(
+            ref="refs/heads/feature/check",
+            object=dict(type="commit", sha=args["commit_sha"]),
+        )
+        tree = dict(tree=[dict(type="tree", path=".github", sha="d" * 40)])
+        with (
+            patch("deploy.github.version", return_value="1.0.1"),
+            patch(
+                "deploy.github.api",
+                side_effect=lambda repo, path: (
+                    ref if path.startswith("git/ref/") else tree
+                ),
+            ),
+        ):
+            for bad in [
+                dict(branch="main"),
+                dict(commit_sha="c" * 40),
+                dict(configuration=dict(mode="release", version="1.0.1")),
+            ]:
+                with self.assertRaises(ValueError):
+                    self.e.call("verify_candidate", args | bad)
+            run = self.e.call("verify_candidate", args)
+            old = self.e.data["runs"][run["run_id"]]
+            self.assertEqual(self.beat("windows")["task"]["sha"], args["commit_sha"])
+            for k in ("windows", "mac", "build"):
+                finish(old["steps"][k], "success")
+            advance(old, {})
+            self.assertEqual(old["steps"]["publish"]["state"], "skipped")
+        build = old["steps"]["build"]
+        build["remote"] = 8
+        build["artifacts"] = [
+            dict(name=n, id=i, digest="sha256:" + "a" * 64)
+            for i, n in enumerate(
+                [
+                    "tested-" + "d" * 40,
+                    "Perecix-Capture-mac",
+                    "Perecix-Capture-extension",
+                    "Perecix-Capture-windows",
+                ]
+            )
+        ]
+        assets = [
+            x | dict(expired=False, workflow_run=dict(head_sha=old["sha"]))
+            for x in build["artifacts"]
+        ]
+        meta = dict(
+            conclusion="success",
+            head_sha=old["sha"],
+            head_repository=dict(full_name="gyorgyreti/" + self.repo),
+            event="workflow_dispatch",
+            path=".github/workflows/build.yml",
+            head_branch="deploy-" + build["id"],
+        )
+        from deploy.github import reusable
+
+        tree = dict(tree=dict(sha="e" * 40))
+        with patch(
+            "deploy.github.api", side_effect=[tree, dict(tree=dict(sha="f" * 40))]
+        ):
+            self.assertFalse(reusable(self.repo, self.a["commit_sha"], old))
+        with patch(
+            "deploy.github.api",
+            side_effect=[tree, tree, meta, dict(artifacts=assets[:-1])],
+        ):
+            self.assertFalse(reusable(self.repo, self.a["commit_sha"], old))
+        self.start(mode="release", version="1.0.1")
+        self.assertNotIn("task", self.beat("mac"))
+        with patch(
+            "deploy.github.api", side_effect=[tree, tree, meta, dict(artifacts=assets)]
+        ):
+            self.e.check_reuse(self.r)
+        self.assertEqual(self.r["reused"], old["id"])
+        self.assertEqual(self.r["steps"]["build"]["state"], "success")
+
+    def test_release(self):
+        for config in [
+            dict(dry=False),
+            dict(mode="release"),
+            dict(mode="release", version="2.0.0"),
+        ]:
+            with self.assertRaises(ValueError):
+                self.start(**config)
+        steps = self.start(mode="release", version="1.0.1")
         for k in ("windows", "mac", "build"):
             finish(steps[k], "success")
-        advance(self.r, {})
-        self.assertEqual(self.r["state"], "approval")
-        args = self.id | dict(confirm="v1.0.1")
-        with self.assertRaises(ValueError):
-            self.e.call("approve", args)
-        self.e.call("approve", args, web=True)
-        self.assertTrue(self.r["approved"])
+        ref = "v1.0.1"
+        sha = self.r["sha"]
+        result = dict(
+            head_branch=ref, head_sha=sha, id=7, html_url="test", conclusion="success"
+        )
+        with (
+            patch("deploy.engine.threading.Thread") as thread,
+            patch("deploy.github.version", return_value="1.0.1"),
+            patch(
+                "deploy.github.api",
+                side_effect=[
+                    dict(sha=sha),
+                    [],
+                    {},
+                    dict(workflow_runs=[result]),
+                    result,
+                    dict(jobs=[]),
+                    dict(draft=False, assets=[1], html_url="test"),
+                    dict(object=dict(sha=sha)),
+                ],
+            ) as api,
+        ):
+            self.e.tick()
+            thread.return_value.start.assert_called_once()
+            self.assertEqual(steps["publish"]["state"], "running")
+            reconcile(self.e, self.r, steps["publish"])
+            self.e.tick()
+            self.assertEqual(self.r["state"], "success")
+            self.assertEqual(
+                [x.kwargs for x in api.call_args_list if "POST" in x.args],
+                [dict(ref="refs/tags/" + ref, sha=sha)],
+            )
+            self.assertEqual(
+                self.e.call(
+                    "start_deploy",
+                    self.a | dict(configuration=dict(mode="release", version="1.0.1")),
+                ),
+                self.id,
+            )
+
+    def test_failed_release(self):
+        steps = self.start(mode="release", version="1.0.1")
+        finish(steps["build"], "failed")
+        with patch("deploy.engine.threading.Thread") as thread:
+            self.e.tick()
+            thread.assert_not_called()
+        self.assertEqual(self.r["state"], "failed")
 
     def test_dry(self):
         steps = self.start()

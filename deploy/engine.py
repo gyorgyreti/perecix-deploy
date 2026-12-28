@@ -206,6 +206,7 @@ class Engine:
                 s = r["steps"].get(h)
                 if (
                     r["state"] == "running"
+                    and not r.get("reuse_pending")
                     and s
                     and s["where"] == h
                     and s["state"] == "waiting"
@@ -224,6 +225,13 @@ class Engine:
         )
 
     def call(self, op, a, web=False):
+        candidate_product = None
+        if op == "verify_candidate":
+            if a["repo"] not in PRODUCTS:
+                raise ValueError("Unknown repository")
+            from .github import candidate
+
+            candidate_product = candidate(a["repo"], a["branch"], a["commit_sha"])
         if op == "wait_for_deploy":
             deadline = time.monotonic() + max(0, min(60, int(a.get("timeout", 45))))
             while time.monotonic() < deadline:
@@ -239,7 +247,12 @@ class Engine:
             if op == "snapshot" and web:
                 return json.loads(
                     json.dumps(
-                        self.data | dict(workers=self.hosts(), errors=self.errors)
+                        self.data
+                        | dict(
+                            server_time=time.time(),
+                            workers=self.hosts(),
+                            errors=self.errors,
+                        )
                     )
                 )
             if op == "list_workers":
@@ -250,11 +263,35 @@ class Engine:
                 return [self.summary(r) for r in runs.values() if r["repo"] == repo][
                     -30:
                 ]
-            if op in ("get_release_plan", "start_deploy", "configure"):
-                p = products[repo]
+            if op in (
+                "get_release_plan",
+                "start_deploy",
+                "configure",
+                "verify_candidate",
+            ):
+                p = candidate_product or products[repo]
                 if p["sha"] != a["commit_sha"]:
                     raise ValueError("Only discovered main revisions are accepted")
                 cfg = self.data["config"].get(repo, {}) | a.get("configuration", {})
+                mode = cfg.pop("mode", None)
+                expected = cfg.pop("version", None)
+                if mode is None:
+                    if cfg.get("dry", True) is not True:
+                        raise ValueError(
+                            "Choose mode=release explicitly with the exact version"
+                        )
+                    mode = "local" if cfg.get("local_only") is True else "trial"
+                elif "dry" in cfg or "local_only" in cfg:
+                    raise ValueError("Conflicting modes")
+                if mode not in ("local", "trial", "release"):
+                    raise ValueError("Unknown mode")
+                if expected is not None and expected != p["version"]:
+                    raise ValueError("Version mismatch")
+                if mode == "release" and (
+                    candidate_product or expected != p["version"]
+                ):
+                    raise ValueError("Release requires main and an exact version")
+                cfg.update(dry=mode != "release", local_only=mode == "local")
                 if set(cfg) - {"windows", "mac", "dry", "local_only"}:
                     raise ValueError("Unknown configuration")
                 steps = plan(repo, cfg)
@@ -266,9 +303,14 @@ class Engine:
                     }
                     self.save()
                     return steps
-                if op != "start_deploy":
+                if op not in ("start_deploy", "verify_candidate"):
                     raise PermissionError()
                 r = new_run(p, cfg)
+                r.update(
+                    mode=mode,
+                    branch=a["branch"] if candidate_product else "main",
+                    approved=mode == "release",
+                )
                 if r["local_only"] and (
                     not r["dry"]
                     or not PRODUCTS[repo]["local"]
@@ -288,6 +330,7 @@ class Engine:
                         continue
                     if (
                         old["sha"] == r["sha"]
+                        and old.get("branch", "main") == r["branch"]
                         and old["dry"] == r["dry"]
                         and old.get("local_only", False) == r["local_only"]
                         and (
@@ -307,6 +350,21 @@ class Engine:
                         raise ValueError("Already active")
                 if not r["dry"] and not p["pending"]:
                     raise ValueError("Version already published")
+                if mode == "release":
+                    source = next(
+                        (
+                            x
+                            for x in reversed(list(runs.values()))
+                            if x["repo"] == repo
+                            and x.get("branch", "main") != "main"
+                            and x["version"] == r["version"]
+                            and x["state"] == "success"
+                            and x["steps"]["build"].get("artifacts")
+                        ),
+                        None,
+                    )
+                    if source:
+                        r["reuse_pending"] = source["id"]
                 runs[r["id"]] = r
                 self.save()
                 return {"run_id": r["id"]}
@@ -387,6 +445,9 @@ class Engine:
             repo=r["repo"],
             version=r["version"],
             commit_sha=r["sha"],
+            mode=r.get("mode"),
+            branch=r.get("branch", "main"),
+            reused=r.get("reused"),
             state=r["state"],
             dry=r["dry"],
             steps={k: s["state"] for k, s in r["steps"].items()},
@@ -407,10 +468,47 @@ class Engine:
                         self.errors[repo] = clean(e)[:250]
             time.sleep(120)
 
+    def check_reuse(self, r):
+        from .github import reusable
+
+        old = self.data["runs"][r["reuse_pending"]]
+        try:
+            ok = reusable(r["repo"], r["sha"], old)
+        except Exception:
+            ok = False
+        with self.lock:
+            if ok and r["state"] == "running":
+                r["reused"] = old["id"]
+                for k, s in r["steps"].items():
+                    if k == "publish":
+                        continue
+                    src = old["steps"][k]
+                    for field in ("remote", "artifacts", "url"):
+                        if field in src:
+                            s[field] = src[field]
+                    s["where"] = src["where"]
+                    finish(
+                        s,
+                        src["state"],
+                        code=0,
+                        log="Verified identical tree and Build artifacts: "
+                        + old["sha"],
+                    )
+            r.pop("reuse_pending", None)
+            self.pending.discard(r["id"])
+            self.save()
+
     def tick(self):
         with self.lock:
             before = json.dumps(self.data)
             for r in self.data["runs"].values():
+                if r.get("reuse_pending") and r["state"] == "running":
+                    if r["id"] not in self.pending:
+                        self.pending.add(r["id"])
+                        threading.Thread(
+                            target=self.check_reuse, args=(r,), daemon=True
+                        ).start()
+                    continue
                 advance(r, self.workers)
                 for k in ("build", "publish"):
                     s = r["steps"][k]

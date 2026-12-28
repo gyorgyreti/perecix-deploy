@@ -19,6 +19,7 @@ OPS = {
     "list_releases": ["repo"],
     "list_workers": [],
     "get_release_plan": ["repo", "commit_sha"],
+    "verify_candidate": ["repo", "branch", "commit_sha", "configuration"],
     "start_deploy": ["repo", "commit_sha", "configuration"],
     "get_deploy_status": ["run_id"],
     "wait_for_deploy": ["run_id", "timeout"],
@@ -62,7 +63,19 @@ def controller(addr):
 
         def do_GET(self):
             if not self.valid():
-                return self.send_error(403)
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(
+                    (
+                        "Perecix Deploy · 403\n\nBiztonsági okból ezt a hivatkozást nem lehet innen megnyitni. A vezérlő gépén nyiss új lapot, másold a címsorba az alábbi címet, majd nyomj Entert.\n\n"
+                        + url
+                        + "/\n\nFor security, open a new tab on the controller computer, paste the address above into the address bar and press Enter."
+                    ).encode()
+                )
+                return
             if self.path == "/":
                 return self.respond(
                     "text/html",
