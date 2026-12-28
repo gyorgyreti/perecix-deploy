@@ -4,6 +4,16 @@ from .base import OWNER, api, clean, run, version
 from .engine import finish
 
 
+def no_runner(jobs):
+    failed = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+    return bool(failed) and all(
+        j["conclusion"] in ("failure", "cancelled", "timed_out")
+        and not j.get("steps")
+        and not j.get("runner_name")
+        for j in failed
+    )
+
+
 def reconcile(engine, r, s):
     repo, sha = r["repo"], r["sha"]
     publish = s["step"] == "publish"
@@ -83,7 +93,12 @@ def reconcile(engine, r, s):
                 name=j["name"],
                 status=j["conclusion"] or j["status"],
                 phase=next(
-                    (x["name"] for x in j["steps"] if x["status"] == "in_progress"), ""
+                    (
+                        x["name"]
+                        for x in (j.get("steps") or [])
+                        if x["status"] == "in_progress"
+                    ),
+                    "",
                 ),
                 start=j["started_at"],
                 end=j["completed_at"],
@@ -95,6 +110,28 @@ def reconcile(engine, r, s):
         )
     if not run_data["conclusion"]:
         return
+    # Retry only runner starvation. Persist the attempt before making the request.
+    attempt = run_data.get("run_attempt", 1)
+    if (
+        not publish
+        and run_data["conclusion"] in ("failure", "timed_out")
+        and r["state"] == "running"
+        and attempt <= 3
+        and no_runner(jobs)
+    ):
+        with engine.lock:
+            retries = s.setdefault("runner_retries", {})
+            token = f"{s['remote']}-{attempt}"
+            if token in retries:
+                if time.time() - retries[token]["time"] < 120:
+                    return
+            else:
+                retries[token] = {"time": time.time(), "jobs": s["jobs"]}
+                engine.save()
+                token = None
+        if token is None:
+            api(repo, path + "/rerun-failed-jobs", "POST")
+            return
     state = "success" if run_data["conclusion"] == "success" else "failed"
     if r["state"] == "cancelled":
         state = "cancelled"

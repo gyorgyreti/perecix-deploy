@@ -158,6 +158,15 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.start(local_only=True, dry=False)
 
+    def test_no_runner_only(self):
+        from deploy.github import no_runner
+
+        lost = dict(conclusion="failure", steps=[], runner_name=None)
+        self.assertTrue(no_runner([lost, dict(conclusion="success")]))
+        self.assertFalse(no_runner([lost, dict(lost, steps=[dict(name="Tests")])]))
+        self.assertFalse(no_runner([dict(lost, runner_name="host")]))
+        self.assertFalse(no_runner([]))
+
     def test_secret(self):
         for s in [
             "Authorization: Bearer abc123",
