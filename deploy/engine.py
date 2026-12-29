@@ -11,6 +11,7 @@ import uuid
 
 from .base import HOSTS, PRODUCTS, api, clean, discover
 from .packages import valid_manifest
+from .publication import resume_blocker
 from .profiles import capable, script
 
 
@@ -197,6 +198,34 @@ class Engine:
             for old in self.data["runs"].values()
         )
 
+    def continue_publication(self, r, s):
+        from .publication import publish, transient
+
+        # A durable phase boundary: from here on, never dispatch or rerun a workflow.
+        with self.lock:
+            if not s.get("publish_only"):
+                s.update(publish_only=True, publication_errors=0)
+                self.notify()
+        try:
+            url = publish(self, r, s)
+        except Exception as exc:
+            with self.lock:
+                s["publication_errors"] = s.get("publication_errors", 0) + 1
+                s["log"] += "\n" + clean(exc)[:700]
+                if transient(exc) and s["publication_errors"] < 3:
+                    delay = 2 ** s["publication_errors"]
+                    s.update(next=time.time() + delay)
+                    s["log"] += f"\nRetrying release reconciliation in {delay}s"
+                else:
+                    s["publication_blocked"] = not transient(exc)
+                    finish(s, "failed", code=1)
+                    advance(r, self.workers)
+                self.notify()
+            return
+        with self.lock:
+            s["log"] += "\n" + url
+        self.verify_publication(r, s)
+
     def verify_publication(self, r, s):
         # Persist the read-only phase before I/O. Restarting must never dispatch again.
         with self.lock:
@@ -206,6 +235,13 @@ class Engine:
         tag = "v" + r["version"]
         try:
             release = api(r["repo"], "releases/tags/" + tag)
+            if s.get("signed"):
+                from .publication import missing_assets
+
+                if release["id"] != s.get(
+                    "release_id", release["id"]
+                ) or missing_assets(release, tag, s["signed"]):
+                    raise ValueError("Release ID or package set changed")
             if release["tag_name"] != tag or release["draft"] or release["prerelease"]:
                 raise ValueError("No matching public release")
         except (
@@ -427,6 +463,11 @@ class Engine:
                             server_time=time.time(),
                             workers=self.hosts(),
                             profiles=PRODUCTS,
+                            publication_blocks={
+                                x["id"]: resume_blocker(self.data, x)
+                                for x in runs.values()
+                                if x["steps"]["publish"]["state"] == "failed"
+                            },
                             max_attempts=int(os.getenv("DEPLOY_ATTEMPTS", "3")),
                             errors=self.errors,
                         )
@@ -612,6 +653,37 @@ class Engine:
                         code=s.get("code"),
                         log=s["log"][-1800:],
                     )
+                if s["step"] == "publish" and not s.get("verifying"):
+                    if (
+                        r["state"] == "running"
+                        and s.get("publish_only")
+                        and s["state"] == "running"
+                    ):
+                        return self.summary(r)
+                    reason = resume_blocker(self.data, r)
+                    if reason:
+                        raise ValueError(
+                            "Cannot resume publication: "
+                            + reason
+                            + "; "
+                            + s["log"][-220:]
+                        )
+                    s["history"].append({k: v for k, v in s.items() if k != "history"})
+                    s.update(
+                        state="running",
+                        publish_only=True,
+                        publication_errors=0,
+                        next=0,
+                        attempt=s["attempt"] + 1,
+                        start=time.time(),
+                        log="Rechecking original build and signed release; no workflow dispatch",
+                    )
+                    for key in ("code", "end"):
+                        s.pop(key, None)
+                    r.pop("end", None)
+                    r.update(state="running", start_retry=time.time())
+                    self.notify()
+                    return self.summary(r)
                 if (
                     s.get("verifying")
                     and s["state"] == "failed"
@@ -822,6 +894,8 @@ class Engine:
         try:
             if s.get("verifying"):
                 self.verify_publication(r, s)
+            elif s.get("publish_only"):
+                self.continue_publication(r, s)
             else:
                 reconcile(self, r, s)
         except Exception as e:
@@ -832,6 +906,6 @@ class Engine:
         finally:
             with self.lock:
                 self.pending.discard(s["id"])
-                if not s.get("verifying"):
+                if not s.get("verifying") and not s.get("publish_only"):
                     s["next"] = time.time() + 10
                 self.save()

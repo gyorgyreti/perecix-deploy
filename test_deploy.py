@@ -237,7 +237,7 @@ class Tests(unittest.TestCase):
             product = self.e.data["products"][self.repo]
             self.assertEqual(product["latest"], ref)
             self.assertFalse(product["pending"])
-            self.assertEqual(self.e.revision - revision, 2)
+            self.assertEqual(self.e.revision - revision, 3)
             self.e.tick()
             self.assertEqual(self.r["state"], "success")
             self.assertEqual(

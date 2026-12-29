@@ -25,7 +25,7 @@ nav{gap:4px}nav button{border:0;font-size:13px;color:var(--muted)}nav .on{backgr
 #target{font-size:23px;margin:6px 0;font-weight:650}#revision{font:12px monospace;overflow-wrap:anywhere}
 #context{font-weight:600;overflow-wrap:anywhere}#summary{padding:18px 22px;border-bottom:1px solid var(--line)}
 #active{color:var(--muted)}[data-clock],.node small,#band{font-variant-numeric:tabular-nums}
-.node.selected{outline:2px solid var(--sky);outline-offset:3px}
+.node.success{background:var(--selected);border-color:var(--focus)}.node.failed{background:color-mix(in srgb,var(--red) 8%,var(--paper));border-color:var(--red)}.node.not_run{border-style:dashed}.node.selected{outline:2px solid var(--sky);outline-offset:3px}
 #subtitle{white-space:pre-wrap}#hostsTitle{font-size:16px}
 .evidence{border:1px solid var(--line);border-radius:11px;margin:14px 0;overflow:hidden}
 .evidence>div{padding:10px 12px;overflow-wrap:anywhere}.evidence>div+div{border-top:1px solid var(--line)}
@@ -100,7 +100,7 @@ document.body.classList.toggle('dark',localStorage.theme=='dark'||(!localStorage
 $('lang').textContent=en?'HU':'EN'
 $('lang').onclick=()=>{localStorage.lang=en?'hu':'en';location.reload()}
 $('theme').onclick=()=>{localStorage.theme=document.body.classList.toggle('dark')?'dark':'light'}
-const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={chrome:T('Chrome-bővítményteszt','Chrome extension test'),extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
+const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={not_run:T('Nem futott','Not run'),offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={chrome:T('Chrome-bővítményteszt','Chrome extension test'),extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
 let D,repo='',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
 const prod=()=>D.products[repo],current=()=>D.runs[rid],historyFor=()=>Object.values(D.runs).filter(x=>x.repo==repo).reverse()
 async function api(op,args){
@@ -161,6 +161,37 @@ function trials(){
  const lock=submitting?' disabled':''
  return '<button id="trials" popovertarget="trialMenu"'+lock+'>'+T('Próba indítása','Start trial')+' ▾</button>'
 }
+function retryBlock(run,s){
+ if(!s)return T('Nincs hibás lépés','No failed step')
+ if(s.step==='publish'){
+  const code=D.publication_blocks?.[run.id]
+  if(code==='')return ''
+  const reasons={
+   busy:T('Másik futás aktív','Another run is active'),
+   main:T('Megváltozott a main commit','Main commit changed'),
+   approval:T('Hiányzik az éles jóváhagyás','Missing production approval'),
+   build:T('Hiányzó buildigazolás','Missing build evidence'),
+   signing:T('Nem igazolt az aláírás','Signing is unconfirmed'),
+   evidence:T('Az ellenőrzés megállt. Lásd a hibanaplót.','Verification stopped. See the error log.'),
+   attempts:T('Elfogytak a próbálkozások','Retry limit reached')
+  }
+  return reasons[code]||T('Nem igazolt a folytathatóság','Resume not verified')
+ }
+ if(s.uncertain)return T('Bizonytalan távoli állapot','Unknown remote state')
+ if(s.attempt>=(D.max_attempts??3))return T('Elfogytak a próbálkozások','Retry limit reached')
+ if(historyFor().some(ongoing)||Object.values(run.steps).some(x=>x.state==='running'))return T('Aktív futás','Run in progress')
+ return !run.dry&&!prod().pending?T('Már kiadva','Already released'):''
+}
+function retryButton(run,s){
+ const reason=retryBlock(run,s)
+ if(reason)return '<span class="dim">'+E(reason)+'</span>'
+ const text=s.verifying?T('Ellenőrzés újra','Recheck'):s.step==='publish'?T('Publikálás folytatása','Resume publication'):T('Újrapróbálkozás','Retry')
+ return '<button class="primary" data-retry="'+run.id+'" data-failed="'+s.step+'"'+(submitting?' disabled':'')+'>'+text+'</button>'
+}
+function displayState(s){
+ if(s.state==='waiting'&&['failed','cancelled'].includes(current()?.state))return 'not_run'
+ return disconnected(s)?'offline':s.state
+}
 function releaseBanner(p,active,name,published){
  const failed=!active&&failureFor(p,historyFor())
  const state=active?'running':failed?'failed':p.pending?'pending':'success'
@@ -179,10 +210,8 @@ function releaseBanner(p,active,name,published){
   notice=modeName(failed)+' · '+T('Sikertelen','Failed')
   target=name+' '+failed.version
   detail=bad?(bad.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[bad.step]+' · '+names[bad.where])+' — '+failureMessage(bad):status.failed
-  const safe=bad&&(bad.verifying||(!bad.uncertain&&bad.step!=='publish'&&bad.attempt<(D.max_attempts??3)&&!steps.some(s=>s.state==='running')&&(failed.dry||p.pending)))
   actions='<button data-error="'+failed.id+'">'+T('Hiba részletei','Error details')+'</button>'
-  if(safe)actions+='<button class="primary" data-retry="'+failed.id+'"'+lock+'>'+(bad.verifying?T('Ellenőrzés újra','Recheck'):T('Újrapróbálkozás','Retry'))+'</button>'
-  else actions+='<span class="dim">'+T('Újrapróbálás letiltva','Retry blocked')+'</span>'
+  actions+=retryButton(failed,bad)
  }else{
   notice=p.pending?T('Kiadásra vár','Pending release'):T('✓ Sikeresen publikálva','✓ Published successfully')
   target=name+' '+(p.pending?published+' → '+p.version:published)
@@ -278,7 +307,7 @@ function failureFor(p,h){
  const latest=h.find(x=>x.sha===p.sha&&(x.branch||'main')==='main'&&x.version===p.version)
  return h.find(x=>x.version===p.version&&x.state==='failed'&&x.steps.publish?.verifying)||(latest?.state==='failed'&&latest)
 }
-const stepTitle=s=>s.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[s.step]||s.step
+const stepTitle=s=>s.publish_only&&!s.verifying?T('Publikálás','Publication'):s.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[s.step]||s.step
 function liveDetails(run){
  const steps=Object.values(run.steps),done=s=>['success','skipped','fallback','hosted'].includes(s.state)
  const count=steps.filter(done).length
@@ -365,21 +394,21 @@ function draw(){
  patch($('view'),'<div class="scroller" id="canvas" data-layout="'+layout+'"><div class="diagram"><svg class="links" width="1020" height="444">'+paths+'</svg>'+nodes+'</div></div>')
  }
  for(const [k,s] of Object.entries(items)){
-  const node=$('node-'+k),state=k=='publish'&&current()?.state=='approval'?'approval':disconnected(s)?'offline':s.state
+  const node=$('node-'+k),state=k=='publish'&&current()?.state=='approval'?'approval':displayState(s)
   if(node.dataset.state!==state){
    node.dataset.state=state
    node.className='node '+state
    node.style.setProperty('--c',color(state))
    label('state-'+k,'● '+(k=='source'?'Git':status[state]))
    for(const path of document.querySelectorAll('[data-edge="'+k+'"]')){
-    path.setAttribute('stroke',state=='waiting'?'var(--dot)':color(state))
+    path.setAttribute('stroke',['waiting','not_run'].includes(state)?'var(--line)':color(state))
     path.classList.toggle('moving',state=='running')
    }
   }
   node.classList.toggle('selected',step===k)
   const clock=node.querySelector('small'),key=[s.start,s.end].join('/')
   if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
-  const short=s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
+  const short=state==='not_run'?status.not_run:s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
   label('info-'+k,(k=='source'?'':names[s.where]+' · ')+(short||''))
  }
  const scale=zoom||Math.max(.73,Math.min(1,($('view').clientWidth-8)/1020))
@@ -416,9 +445,8 @@ function inspect(k,refresh=false){
  $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
- patch($('detail'),'<p>'+E(names[s.where])+' · '+status[disconnected(s)?'offline':s.state]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
+ patch($('detail'),'<p>'+E(names[s.where])+' · '+status[displayState(s)]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state==='failed'?retryButton(r,s):'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,k,s.where,s.reason||'',s.remote||'',s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
- if($('retry'))$('retry').onclick=async()=>{await api('retry_step',{run_id:rid,step_id:k});$('modal').close()}
  }
  if(!refresh)$('modal').showModal()
 }
@@ -454,8 +482,8 @@ function render(){
  const p=prod(),h=historyFor(),active=h.find(ongoing)
  if(!p){label('error',T('Adatok betöltése…','Loading…'));return}
  const chosen=selected&&h.find(x=>x.id===selected)
- rid=selected?(chosen?.id||''):active?.id||(tab===1?h[0]?.id:'')||''
  preview=location.pathname.replace(/\/$/,'').endsWith('/plan')&&p.pending&&!active
+ rid=preview?'':selected?(chosen?.id||''):active?.id||h[0]?.id||''
  const r=current()
  overview(p,r,active)
  patch($('tabs'),[T('Folyamatábra','Graph'),T('Idővonal','Timeline'),T('Naplók','Logs'),T('Előzmények','History'),T('Beállítások','Settings')].map((x,i)=>'<button data-tab="'+i+'" class="'+(i==tab?'on':'')+'">'+x+'</button>').join(''))
@@ -483,7 +511,7 @@ function render(){
   const s=plan[k]
   if(!s)return [titles[k],'—','—','—','—']
   const rail=s.start?'<div class="rail"><button data-step="'+k+'" style="background:'+color(s.state)+';left:'+100*(s.start-r.start)/scale+'%;width:'+100*duration(s)/scale+'%"></button></div>':'—'
-  return [titles[k],names[s.where],status[s.state],rail,timer(s)]
+  return [titles[k],names[s.where],status[displayState(s)],rail,timer(s)]
  })
  patch($('view'),table([T('Lépés','Step'),T('Gép','Host'),T('Állapot','Status'),T('Idővonal','Timeline'),T('Időtartam','Duration')],rows,[4]))
  }else if(tab==2){
@@ -528,11 +556,11 @@ document.addEventListener('click',async e=>{
  }
  if(b.id==='plan'||b.id==='closeRun')return navigate(basePath()+(b.id==='plan'?'/plan':''))
  if(d.error||d.retry){
-  const run=D.runs[d.error||d.retry],bad=Object.values(run.steps).find(s=>s.state==='failed')
+  const run=D.runs[d.error||d.retry],bad=d.failed?run.steps[d.failed]:Object.values(run.steps).find(s=>s.state==='failed')
   if(d.error){navigate(runPath(run.id));return bad&&inspect(bad.step)}
-  if(!bad||submitting)return
+  if(!bad||submitting||retryBlock(run,bad))return
   if(!run.dry&&!bad.verifying&&!confirm(T('Folytatod az éles kiadást?','Resume production release?')+' '+repo+' '+run.version))return
-  submitting=true;render()
+  $('modal').close();submitting=true;render()
   try{await api('retry_step',{run_id:run.id,step_id:bad.step});if(repo===run.repo)navigate(basePath())}
   finally{submitting=false;render()}
   return

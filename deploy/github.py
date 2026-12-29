@@ -109,6 +109,11 @@ def reusable(repo, sha, old):
         or tree(sha) != tree(old["sha"])
     ):
         return False
+    return verified_build(repo, old)
+
+
+def verified_build(repo, old):
+    build = old["steps"]["build"]
     path = "actions/runs/" + str(build["remote"])
     meta = api(repo, path)
     if not (
@@ -330,12 +335,8 @@ def reconcile(engine, r, s):
             else:
                 extra = "Safe Chrome integration passed"
         elif publish:
-            from .publication import publish as publish_signed
-
-            try:
-                extra = publish_signed(engine, r, s)
-            except Exception as exc:
-                state, extra = "failed", clean(exc)
+            engine.continue_publication(r, s)
+            return
         else:
             assets = api(repo, path + "/artifacts?per_page=100")["artifacts"]
             valid = [
@@ -386,7 +387,4 @@ def reconcile(engine, r, s):
             extra += "\nTemporary branch retained: " + ref
     with engine.lock:
         s["log"] += "\n" + extra
-        if not publish or state != "success":
-            finish(s, state, code=0 if state == "success" else 1)
-            return
-    engine.verify_publication(r, s)
+        finish(s, state, code=0 if state == "success" else 1)

@@ -45,14 +45,16 @@ with sync_playwright() as pw:
         assert page.locator(".tile").count() == 4
         page.click('[data-app="perecix-capture"]')
         assert page.url.endswith("/apps/perecix-capture")
-        assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid===''")
-        baseline = page.locator("#hostsTitle").bounding_box()["y"]
+        assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid") == r["id"]
+        baseline = js("document.querySelector('#hostsTitle').offsetTop")
         assert page.inner_text("#notice") == "Kiadásra vár"
         page.set_default_timeout(3000)
-        assert not page.locator(".node").count()
+        assert page.locator("#canvas").is_visible()
         page.click("#plan")
         assert page.locator("#canvas").is_visible()
+        assert js("preview && !rid")
         page.click("#closeRun")
+        assert js("rid") == r["id"]
         page.on("dialog", lambda d: d.accept())
         page.click("#start")
         assert js(
@@ -68,7 +70,7 @@ with sync_playwright() as pw:
         assert not page.locator("#action button,#trials,#test,#local").count()
         assert "Windows" in page.inner_text("#revision")
         clock = page.inner_text("#action strong")
-        assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
+        assert js("document.querySelector('#hostsTitle').offsetTop") == baseline
         for _ in range(4):
             page.click('[data-zoom="1"]')
         page.click('[data-step="windows"]')
@@ -117,11 +119,11 @@ with sync_playwright() as pw:
         live.update(state="failed", end=time.time())
         send()
         assert page.locator("#banner.failed").count()
-        assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
+        assert js("document.querySelector('#hostsTitle').offsetTop") == baseline
         page.click("[data-error]")
         assert page.locator("#modal").is_visible()
         page.keyboard.press("Escape")
-        page.click("[data-retry]")
+        page.click("#action [data-retry]")
         assert js(
             "sent.run_id==='0123456789abcdef0123456789abcdef' && sent.step_id==='windows'"
         )
@@ -136,7 +138,7 @@ with sync_playwright() as pw:
         p.update(latest="v1.5.2", pending=False)
         send()
         assert not page.locator("#banner").is_visible()
-        assert not page.locator(".node").count()
+        assert page.locator("#canvas").is_visible()
         assert "1.5.2" in page.inner_text("#context")
         assert page.locator("#tabs button").count() == 5
         assert not page.locator("#closeRun,#portfolio").count()
@@ -176,11 +178,11 @@ with sync_playwright() as pw:
             page.set_viewport_size({"width": width, "height": 850})
             trial.update(state="success")
             send()
-            y = page.locator("#hostsTitle").bounding_box()["y"]
+            y = js("document.querySelector('#hostsTitle').offsetTop")
             trial.update(state="running")
             trial.pop("end", None)
             send()
-            assert page.locator("#hostsTitle").bounding_box()["y"] == y
+            assert js("document.querySelector('#hostsTitle').offsetTop") == y
             assert js("$('banner').scrollWidth <= $('banner').clientWidth")
             trial.update(state="success", end=time.time())
         js("localStorage.theme='dark'")
@@ -352,6 +354,34 @@ with sync_playwright() as pw:
     page.reload()
     send()
     assert page.locator("#search").is_visible() and js("rid") in url
+    # Detail base routes pick real runs. Failures expose diagnostics and only a safe continuation.
+    page.click("#back")
+    page.click('[data-app="perecix-notes"]')
+    assert page.locator("#node-mac.failed").is_visible()
+    assert page.locator("#node-publish.not_run").is_visible()
+    page.click("#node-mac")
+    assert "Fixture failure" in page.inner_text("#detail")
+    page.keyboard.press("Escape")
+    failed = next(x for x in data["runs"].values() if x["repo"] == "perecix-notes")
+    for item in failed["steps"].values():
+        item.update(state="success", start=failed["start"], end=failed["start"] + 1)
+    failed["steps"]["publish"].update(state="failed", log="API timeout")
+    data["publication_blocks"] = {failed["id"]: "signing"}
+    send()
+    assert not page.locator("#action [data-retry]").count()
+    assert any(x in page.inner_text("#action") for x in ("aláírás", "Signing"))
+    data["publication_blocks"][failed["id"]] = ""
+    send()
+    assert page.locator("#action [data-retry]").is_visible()
+    page.on("dialog", lambda d: d.accept()) if "--dashboard" in sys.argv else None
+    page.click("#action [data-retry]")
+    assert js("sent.step_id") == "publish" and js("sent.run_id") == failed["id"]
+    failed.update(state="success")
+    failed["steps"]["publish"].update(state="success")
+    send()
+    assert page.locator(".node.success").count() == len(failed["steps"]) + 1
+    assert page.locator("#node-publish small").inner_text() == "00:01.0"
+    assert not errors, errors
     for invalid in [
         "/api/foo",
         "/events",

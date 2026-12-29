@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deploy.engine import Engine, advance
-from deploy.publication import publish, unpack
+from deploy.publication import unpack
 
 
 class LocalFirst(unittest.TestCase):
@@ -146,38 +146,146 @@ class LocalFirst(unittest.TestCase):
                         5,
                     )
 
-    def test_release_api_is_idempotent(self):
+    def failed_publish(self):
         r = self.start("release")
+        for step in r["steps"].values():
+            step.update(state="success")
+        r.update(state="failed")
+        r["steps"]["build"].update(remote=10, artifacts=[{"name": "tested"}])
         s = r["steps"]["publish"]
-        s.update(signed={"file": "sha256:abc"})
-        rel = dict(
-            id=1,
-            draft=True,
-            assets=[dict(name="file", digest="sha256:abc", state="uploaded")],
-            tag_name="v1.0.1",
-            html_url="fixture",
+        s.update(
+            state="failed",
+            intent="v1.0.1",
+            remote=11,
+            log="TLS handshake timeout",
+            jobs=[{"status": "success"}],
         )
+        return r, s, {"run_id": r["id"], "step_id": "publish"}
+
+    def test_publication_retry_guard(self):
+        r, s, args = self.failed_publish()
+        self.assertEqual(
+            self.engine.call("snapshot", {}, True)["publication_blocks"][r["id"]], ""
+        )
+        for key, bad in [
+            ("jobs", [{"status": "failure"}]),
+            ("intent", "v9"),
+            ("remote", None),
+            ("uncertain", True),
+        ]:
+            with (
+                patch.dict(s, {key: bad}),
+                self.assertRaisesRegex(ValueError, "signing"),
+            ):
+                self.engine.call("retry_step", args)
+        with (
+            patch.dict(r, approved=False),
+            self.assertRaisesRegex(ValueError, "approval"),
+        ):
+            self.engine.call("retry_step", args)
+        self.engine.data["products"][self.repo]["sha"] = "c" * 40
+        with self.assertRaisesRegex(ValueError, "main"):
+            self.engine.call("retry_step", args)
+
+    def test_publication_network_limit(self):
+        r, s, args = self.failed_publish()
+        self.engine.call("retry_step", args)
+        with (
+            patch(
+                "deploy.publication.api",
+                side_effect=TimeoutError("TLS handshake timeout"),
+            ),
+            patch("deploy.github.reconcile") as dispatch,
+        ):
+            for i in range(3):
+                self.engine.remote(r, s)
+                if i < 2:
+                    self.assertGreater(s["next"], 0)
+                    self.assertEqual(r["state"], "running")
+            self.assertEqual(r["state"], "failed")
+            dispatch.assert_not_called()
+
+    def test_release_api_is_idempotent(self):
+        r, s, args = self.failed_publish()
+        tag = s["intent"]
+        files = {"one": "sha256:abc", "two": "sha256:def"}
+        rel = {
+            "id": 7,
+            "draft": True,
+            "prerelease": False,
+            "assets": [],
+            "tag_name": tag,
+            "target_commitish": self.sha,
+            "html_url": "fixture",
+        }
+        releases = []
+        writes = []
 
         def fake(repo, path):
             if path.startswith("git/"):
-                return dict(object=dict(sha=self.sha))
-            if path.startswith("commits/"):
-                return dict(sha=self.sha)
-            return [rel]
+                return {"object": {"type": "commit", "sha": self.sha}}
+            if path.startswith("contents/"):
+                return {"content": ""}
+            if path == "commits/main":
+                return {"sha": self.sha}
+            if path.startswith("releases?"):
+                return releases
+            if path in ("releases/7", "releases/tags/" + tag):
+                return rel
+            raise AssertionError(path)
+
+        def write(*cmd, **kwargs):
+            if "POST" in cmd:
+                releases.append(rel)
+                writes.append("draft")
+                return json.dumps(rel)
+            if "upload" in cmd:
+                asset = cmd[6][2:]
+                rel["assets"].append(
+                    {"name": asset, "digest": files[asset], "state": "uploaded"}
+                )
+                writes.append(asset)
+                if asset == "one":
+                    raise RuntimeError("TLS handshake timeout")
+                return ""
+            self.assertIn("PATCH", cmd)
+            writes.append("publish")
+            rel["draft"] = False
+            raise TimeoutError("Lost PATCH response")
 
         with (
             patch("deploy.publication.api", side_effect=fake),
-            patch(
-                "deploy.publication.run",
-                return_value=json.dumps(rel | {"draft": False}),
-            ) as call,
+            patch("deploy.engine.api", side_effect=fake),
+            patch("deploy.publication.validate_source", return_value={"id": 3}),
+            patch("deploy.publication.download", return_value=files),
+            patch("deploy.publication.run", side_effect=write),
+            patch("deploy.github.reconcile") as dispatch,
         ):
-            r["dry"] = True
-            with self.assertRaises(ValueError):
-                publish(self.engine, r, s)
-            r["dry"] = False
-            self.assertEqual(publish(self.engine, r, s), "fixture")
-            rel["draft"] = False
-            self.assertEqual(publish(self.engine, r, s), "fixture")
-            call.assert_called_once()
-            self.assertIn("PATCH", call.call_args.args)
+            self.engine.call("retry_step", args)
+            self.engine.call("retry_step", args, True)
+            for _ in range(3):
+                self.engine.remote(r, s)
+                self.engine.data = json.loads(
+                    self.engine.db.execute(
+                        "SELECT body FROM state WHERE id=1"
+                    ).fetchone()[0]
+                )
+                r = self.engine.data["runs"][r["id"]]
+                s = r["steps"]["publish"]
+            self.assertEqual(writes, ["draft", "one", "two", "publish"])
+            self.assertEqual(r["state"], "success")
+            self.assertEqual(s["history"][0]["log"], "TLS handshake timeout")
+            self.assertFalse(self.engine.data["products"][self.repo]["pending"])
+            dispatch.assert_not_called()
+
+    def test_reject_mismatched_asset(self):
+        from deploy.publication import missing_assets
+
+        rel = {
+            "tag_name": "v1",
+            "draft": True,
+            "prerelease": False,
+            "assets": [{"name": "one", "state": "uploaded", "digest": "wrong"}],
+        }
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            missing_assets(rel, "v1", {"one": "expected"})
