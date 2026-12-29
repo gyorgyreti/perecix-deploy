@@ -277,6 +277,11 @@ with sync_playwright() as pw:
     assert page.locator(".tile.waiting").count() == 1
     assert page.locator(".tile.pending").count() == 1
     assert "Fixture failure" in page.inner_text(".tile.failed")
+    message = js(
+        "log=>failureMessage({log})",
+        'Get "https://api.github.com/repos/example/app/commits/main": net/http: TLS handshake timeout',
+    )
+    assert "TLS" in message and "https" not in message
     assert all(x in page.inner_text(".tile.running") for x in ("Windows", "Mac"))
     js("window.cards=[...document.querySelectorAll('.tile')]")
     clock = page.inner_text(".tile.running [data-clock]")
