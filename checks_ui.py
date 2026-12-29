@@ -69,6 +69,12 @@ with sync_playwright() as pw:
         """refs[0]===document.querySelector('.selected')&&refs[1]===document.querySelector('.links path')&&refs[2]===document.querySelector('pre')&&refs[3]===document.activeElement&&initial[0]>0&&initial[0]===$('canvas').scrollLeft&&initial[1]===refs[2].scrollTop&&initial[2]===zoom&&rid==='demo'"""
     )
     assert "1.5.3" in page.inner_text("#target")
+    data["workers"]["windows"] = dict(online=False, capabilities=[])
+    send()
+    assert js("$('node-windows').dataset.state === 'offline'")
+    data["workers"]["windows"]["online"] = True
+    send()
+    assert js("$('node-windows').dataset.state === 'running'")
     for state in ("success", "cancelled", "failed"):
         s.update(end=s["start"] + 0.3, state=state)
         send()
