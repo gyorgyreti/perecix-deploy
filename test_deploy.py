@@ -31,7 +31,7 @@ class Tests(unittest.TestCase):
         return self.r["steps"]
 
     def beat(self, h, result=None):
-        return self.e.heartbeat(h, dict(os=h, capabilities=[], result=result))
+        return self.e.heartbeat(h, dict(os=h, capabilities=["capture"], result=result))
 
     def test_disconnect_resume(self):
         self.start()

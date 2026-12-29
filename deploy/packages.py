@@ -1,5 +1,6 @@
 """Verify isolated desktop and emulator outputs before private draft handoff."""
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -49,6 +50,27 @@ def collect(task, source, out, key):
         info["android"] = tests
     (out / "ready.json").write_text(json.dumps(info, sort_keys=True), encoding="utf8")
     return info
+
+
+def valid_manifest(repo, info):
+    if PRODUCTS[repo]["adapter"] == "capture":
+        return True
+    manifest = dict(info)
+    sha = manifest.pop("sha256", None)
+    if sha != hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest():
+        return False
+    files = info.get("files", {})
+    patterns = PRODUCTS[repo]["stages"][info["platform"]]["files"]
+    return (
+        isinstance(files, dict)
+        and len(files) == len(patterns)
+        and all(any(fnmatch.fnmatchcase(f, p) for f in files) for p in patterns)
+        and all(
+            isinstance(d, str) and re.fullmatch("[a-f0-9]{64}", d)
+            for d in files.values()
+        )
+        and (info["platform"] != "android" or bool(info.get("android")))
+    )
 
 
 def handoff(task, out, info):

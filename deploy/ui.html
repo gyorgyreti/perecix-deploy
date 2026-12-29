@@ -36,8 +36,8 @@ document.body.classList.toggle('dark',localStorage.theme=='dark'||(!localStorage
 $('lang').textContent=en?'HU':'EN'
 $('lang').onclick=()=>{localStorage.lang=en?'hu':'en';location.reload()}
 $('theme').onclick=()=>{localStorage.theme=document.body.classList.toggle('dark')?'dark':'light'}
-const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Build és tesztek','Build and tests'),publish:T('Aláírás és kiadás','Sign and publish')}
-let D,repo='perecix-capture',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
+const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Build és tesztek','Build and tests'),publish:T('Aláírás és kiadás','Sign and publish')}
+let D,repo='',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
 const prod=()=>D.products[repo],current=()=>D.runs[rid],historyFor=()=>Object.values(D.runs).filter(x=>x.repo==repo).reverse()
 async function api(op,args){
  const res=await fetch('/api/'+op,{method:'POST',headers:{'X-Deploy':'__AUTH__','Content-Type':'application/json'},body:JSON.stringify(args)})
@@ -93,7 +93,7 @@ function overview(p,r,active){
  label('target',name+' '+(p.pending?published+' → ':'')+p.version)
  label('revision',repo+' · main · '+p.sha)
  const lock=active||submitting?' disabled':''
- patch($('action'),(p.pending?'<button class="primary" id="start"'+lock+'>'+T('Kiadás indítása','Start release')+'</button>':'')+'<button id="test"'+lock+'>'+T('Teljes próba','Full trial')+'</button>'+(repo=='perecix-capture'?'<button id="local"'+lock+'>'+T('Helyi próba','Local trial')+'</button>':''))
+ patch($('action'),(p.pending?'<button class="primary" id="start"'+lock+'>'+T('Kiadás indítása','Start release')+'</button>':'')+'<button id="test"'+lock+'>'+T('Teljes próba','Full trial')+'</button>'+(platforms().length?'<button id="local"'+(platforms().some(k=>choices(k).length===1)?' disabled':lock)+'>'+T('Helyi próba','Local trial')+'</button>':''))
  label('context',r?modeName(r)+' '+r.version+' · '+(r.branch||'main')+' · '+r.sha.slice(0,10)+' · '+status[r.state]+' · '+stamp(r.start):T('Futási terv','Plan')+' · main · '+p.version)
  patch($('controls'),!r?'':'<button id="new">'+T('Aktuális terv','Current plan')+'</button>'+(r.state=='approval'?'<button id="approve">'+T('Korábbi futás jóváhagyása','Approve legacy run')+'</button>':'')+(r===active?'<button id="cancel" class="danger">'+T('Megszakítás','Cancel')+'</button>':''))
 }
@@ -104,12 +104,34 @@ function estimate(s){
 }
 function selectRepo(id){repo=id;rid='';tab=0;preview=false;step='';$('modal').close();render()}
 function settings(){return D.config[repo]||{}}
+const profile=()=>D.profiles[repo],platforms=()=>Object.keys(profile().stages)
+function choices(k){
+ const hosts=profile().stages[k]?.hosts||[]
+ return hosts.filter(h=>{
+  const w=D.workers[h]
+  return w?.online&&w.capabilities.includes(repo.slice(8))&&(k!=='android'||w.capabilities.includes('android'))
+ }).concat('github')
+}
+function hostOptions(k){
+ const options=choices(k)
+ if(profile().stages[k]?.hosts.length>1)options.unshift('auto')
+ const chosen=options.includes(settings()[k])?settings()[k]:options[0]
+ return options.map(x=>'<option value="'+x+'" '+(x===chosen?'selected':'')+'>'+(x==='auto'?T('Automatikus','Automatic'):names[x])+'</option>').join('')
+}
+function previewPlan(){
+ const p=profile(),keys=platforms()
+ return Object.fromEntries([...keys,'build','publish'].map(k=>{
+  const stage=p.stages[k],where=settings()[k]||(stage?.hosts.length===1?stage.hosts[0]:choices(k)[0])
+  return [k,{step:k,state:'waiting',where,command:p[k]||(where==='github'?p.build:stage.script||p.stages[where].script),needs:stage?.needs||(k==='publish'?['build']:keys)}]
+ }))
+}
 function draw(){
- const local=plan.windows,items={source:{state:'success',where:'github'},...plan}
+ const local=plan.build.needs.length,items={source:{state:'success',where:'github'},...plan}
  const layout=Object.keys(items).join(',')
  if($('canvas')?.dataset.layout!==layout){
  let paths='',nodes=''
- const points={source:[20,165],windows:[278,56],mac:[278,274],build:[548,165],publish:[804,165]}
+ const points={source:[20,165],build:[548,165],publish:[804,165]}
+ plan.build.needs.forEach((k,i)=>points[k]=[278,Math.round((i+.5)*436/local-53)])
  if(!local)points.source=[276,165]
  for(const [k,s] of Object.entries(items)){
   const [x,y]=points[k]
@@ -154,11 +176,11 @@ function inspect(k,refresh=false){
  if(k=='source')patch($('detail'),'<pre>'+E(r?.sha||prod().sha)+'</pre>')
  else if(!r){
  if(refresh)return
- patch($('detail'),'<p>'+T('Futási hely','Execution host')+'</p><select id="where">'+[...(names[k]?[k]:[]),'github'].map(x=>'<option value="'+x+'" '+(s.where==x?'selected':'')+'>'+names[x]+'</option>').join('')+'</select> <button class="primary" id="save">'+T('Mentés','Save')+'</button><p>'+E(s.command)+'</p>')
- $('save').onclick=async()=>{if(names[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
+ patch($('detail'),'<p>'+T('Futási hely','Execution host')+'</p><select id="where">'+hostOptions(k)+'</select> <button class="primary" id="save">'+T('Mentés','Save')+'</button><p>'+E(s.command)+'</p>')
+ $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
- patch($('detail'),'<p>'+E(names[s.where])+' · '+status[s.state]+'</p><p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre><div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
+ patch($('detail'),'<p>'+E(names[s.where])+' · '+status[s.state]+'</p><p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log+(s.artifact||s.artifacts?'\n\n'+JSON.stringify(s.artifact||s.artifacts,null,2):''))+'</pre><div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,s.command,log].join('\n'))
  if($('retry'))$('retry').onclick=async()=>{await api('retry_step',{run_id:rid,step_id:k});$('modal').close()}
  }
@@ -183,7 +205,7 @@ function render(){
  }).join(''))
  patch($('tabs'),[T('Folyamatábra','Graph'),T('Idővonal','Timeline'),T('Naplók','Logs'),T('Előzmények','History'),T('Beállítások','Settings')].map((x,i)=>'<button data-tab="'+i+'" class="'+(i==tab?'on':'')+'">'+x+'</button>').join(''))
  $('zoom').classList.toggle('hidden',tab!=0)
- plan=r?.steps||Object.fromEntries([...(repo=='perecix-capture'?['windows','mac']:[]),'build','publish'].map(k=>[k,{step:k,state:'waiting',where:settings()[k]||((k in names)?k:'github'),command:k=='publish'?'release.yml':k=='build'?'build.yml':'build-here.sh',needs:k=='publish'?['build']:k=='build'&&repo=='perecix-capture'?['windows','mac']:[]}]))
+ plan=r?.steps||previewPlan()
  let items=Object.values(plan)
  if(!tab)draw()
  else if(tab==1){
@@ -196,13 +218,19 @@ function render(){
  }
  patch($('matches'),h.map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>z.log&&z.log.toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+titles[s.step]+' #'+z.attempt+'</p><pre>'+E(z.log)+'</pre>':'').join('')).join('')).join('')||'—')
  }else if(tab==4){
- const hosts=repo=='perecix-capture'?['windows','mac']:[]
- const key=repo+p.sha+JSON.stringify(settings())
+ const hosts=platforms()
+ const key=repo+p.sha+JSON.stringify([settings(),hosts.map(choices)])
  if($('preferences')?.dataset.key!==key){
- patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'"><option value="'+k+'">'+names[k]+'</option><option value="github">GitHub Actions</option></select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
+ const pending=Object.fromEntries(hosts.filter(k=>$('host-'+k)?.dataset.edited).map(k=>[k,$('host-'+k).value]))
+ patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
  $('preferences').dataset.key=key
- for(const k of hosts)$('host-'+k).value=settings()[k]||k
- if($('apply'))$('apply').onclick=async()=>{await api('configure',{repo,commit_sha:p.sha,configuration:Object.fromEntries(hosts.map(k=>[k,$('host-'+k).value]))});$('apply').textContent=T('Mentve','Saved')}
+ for(const k of hosts){
+  const el=$('host-'+k)
+  if([...el.options].some(o=>o.value===pending[k]))el.value=pending[k]
+  el.onchange=()=>{el.dataset.edited='1';$('apply').textContent=T('Mentés','Save')}
+ }
+
+ if($('apply'))$('apply').onclick=async()=>{await api('configure',{repo,commit_sha:p.sha,configuration:Object.fromEntries(hosts.map(k=>[k,$('host-'+k).value]))});for(const k of hosts)delete $('host-'+k).dataset.edited;$('apply').textContent=T('Mentve','Saved')}
  }
  }else patch($('view'),'<div class="panel">'+(h.map(x=>'<button class="entry row" data-run="'+x.id+'"><b>'+E(x.version)+' · '+modeName(x)+' · '+E(x.branch||'main')+' · '+x.sha.slice(0,8)+'</b><small>'+stamp(x.start)+'</small><span>'+status[x.state]+'</span>'+Object.values(x.steps).map(s=>'<small>'+E(s.step)+' '+timer(s)+'</small>').join('')+'<b>Σ '+timer(x)+'</b></button>').join('')||'—')+'</div>')
  patch($('band'),'<span>'+(!r?T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
@@ -229,7 +257,7 @@ document.addEventListener('click',async e=>{
  if(mode=='release'&&!confirm(T('Sikeres tesztek után automatikus aláírás és nyilvános kiadás. Folytatod?','Sign and publish automatically after successful tests. Continue?')+'\n\n'+repo+' · v'+p.version+'\nmain · '+p.sha))return
  submitting=true;render()
  try{
- const ret=await api('start_deploy',{repo,request_id:crypto.randomUUID(),commit_sha:p.sha,configuration:{mode,version:p.version,...(mode=='local'?{windows:'windows',mac:'mac'}:{})}})
+ const ret=await api('start_deploy',{repo,request_id:crypto.randomUUID(),commit_sha:p.sha,configuration:{mode,version:p.version,...(mode=='local'?Object.fromEntries(platforms().map(k=>[k,choices(k).find(x=>x===settings()[k]&&x!=='github')||choices(k)[0]])):{})}})
  if(repo==p.repo){rid=ret.run_id;preview=false;step='';tab=0}
  }finally{submitting=false;render()}
  }

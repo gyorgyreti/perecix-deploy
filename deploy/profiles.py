@@ -38,6 +38,7 @@ def profile(prefix, folder=".github/scripts", mobile=False, extras=None, capture
         )
     return dict(
         local=True,
+        extra=["Perecix-Capture-extension"] if capture else [],
         version="app/package.json",
         stages=stages,
         tested=folder + "/tested.sh",

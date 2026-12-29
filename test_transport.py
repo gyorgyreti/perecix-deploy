@@ -32,7 +32,7 @@ def scan(self):
     repo="perecix-capture"
     self.data["products"][repo]=dict(repo=repo,sha="a"*40,version="1.0.1",pending=True)
     while not self.data["runs"]:cli.time.sleep(.1)
-    msg=dict(os="test",capabilities=[])
+    msg=dict(os="test",capabilities=["capture"])
     task=self.heartbeat("windows",msg)["task"]
     child=subprocess.run([sys.executable,"-c","assert False, 'broken check'"],text=True,capture_output=True)
     self.heartbeat("windows",msg|dict(result=dict(id=task["id"],code=child.returncode,state="failed",log=child.stderr+"\\nsecret=placeholder")))
