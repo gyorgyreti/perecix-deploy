@@ -19,6 +19,11 @@ nav{gap:4px}nav button{border:0;font-size:13px;color:var(--muted)}nav .on{backgr
 #active{color:var(--muted)}[data-clock],.node small,#band{font-variant-numeric:tabular-nums}
 .node.selected{outline:2px solid var(--sky);outline-offset:3px}
 #subtitle{white-space:pre-wrap}#hostsTitle{font-size:16px}
+.evidence{border:1px solid var(--line);border-radius:11px;margin:14px 0;overflow:hidden}
+.evidence>div{padding:10px 12px;overflow-wrap:anywhere}.evidence>div+div{border-top:1px solid var(--line)}
+.evidence code{display:block;color:var(--muted);font:11px/1.5 monospace;margin-top:3px}
+.evidence .heading{background:var(--wash);color:var(--accent);font-weight:600}
+.route{padding:10px 12px;border-radius:10px;background:var(--bg);color:var(--muted)}
 </style>
 <header><div class="row"><div class="brand flex"><svg width="35" height="35" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2"><path d="M4 20V4h10a5 5 0 0 1 0 10H9M9 9h6M9 19h11"/></svg>Perecix <span>Deploy</span></div><div class="flex"><span id="live" class="tag">…</span><button id="theme">◐</button><button id="lang">EN</button></div></div></header>
 <main><div class="hero row"><div class="flex"><select id="repo" aria-label="Repository"></select><div><h1 id="title">Deploy</h1><div id="subtitle" class="dim"></div></div></div><div id="active"></div></div>
@@ -158,7 +163,7 @@ function draw(){
   node.classList.toggle('selected',step===k)
   const clock=node.querySelector('small'),key=[s.start,s.end].join('/')
   if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
-  const short=s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
+  const short=current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
   label('info-'+k,(k=='source'?'':names[s.where]+' · ')+(short||''))
  }
  const scale=zoom||Math.max(.73,Math.min(1,($('view').clientWidth-8)/1020))
@@ -168,6 +173,13 @@ function draw(){
 
 }
 
+function evidence(s){
+ const a=s.artifact
+ const rows=a?Object.entries(a.files||{[a.file]:a.sha256}):(s.artifacts||[]).map(x=>[x.name,x.digest])
+ if(!rows.length)return ''
+ const tests=a?.android?.length?'<div>'+T('Emulátorteszt','Emulator checks')+' · '+E(a.android.join(' · '))+'</div>':''
+ return '<div class="evidence"><div class="heading">'+T('Ellenőrzött fájlok','Verified files')+' · '+rows.length+'</div>'+rows.map(([name,d])=>'<div><b>'+E(name)+'</b><code>sha256: '+E((d||'—').replace(/^sha256:/,''))+'</code></div>').join('')+tests+'</div>'
+}
 function inspect(k,refresh=false){
  step=k
  if(!refresh&&!tab)draw()
@@ -180,8 +192,8 @@ function inspect(k,refresh=false){
  $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
- patch($('detail'),'<p>'+E(names[s.where])+' · '+status[s.state]+'</p><p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log+(s.artifact||s.artifacts?'\n\n'+JSON.stringify(s.artifact||s.artifacts,null,2):''))+'</pre><div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
- $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,s.command,log].join('\n'))
+ patch($('detail'),'<p>'+E(names[s.where])+' · '+status[s.state]+'</p>'+(s.state==='fallback'?'<p class="route">'+T('A helyi gép vagy a forrás nem volt elérhető. A GitHub végzi ezt a lépést.','Worker or source unavailable. GitHub handles this step.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
+ $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
  if($('retry'))$('retry').onclick=async()=>{await api('retry_step',{run_id:rid,step_id:k});$('modal').close()}
  }
  if(!refresh)$('modal').showModal()
@@ -222,7 +234,7 @@ function render(){
  const key=repo+p.sha+JSON.stringify([settings(),hosts.map(choices)])
  if($('preferences')?.dataset.key!==key){
  const pending=Object.fromEntries(hosts.filter(k=>$('host-'+k)?.dataset.edited).map(k=>[k,$('host-'+k).value]))
- patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
+ patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+(hosts.some(k=>profile().stages[k].hosts.length>1)?'<p class="route">'+T('Az automatikus Android-feladat egyetlen elérhető gépen fut. Ha egyik gép sem alkalmas, a teljes próbánál és kiadásnál a GitHub veszi át.','Automatic Android routing picks one available machine. If neither is eligible, full trials and releases use GitHub.')+'</p>':'')+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
  $('preferences').dataset.key=key
  for(const k of hosts){
   const el=$('host-'+k)
