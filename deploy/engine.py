@@ -86,6 +86,24 @@ def advance(r, workers):
                 time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
                 or not capable(r["repo"], name, workers.get(s["where"], {}))
             ) and time.time() - r["start"] > 15:
+                # Only unclaimed automatic work may move between local machines.
+                if name in r.get("automatic", []):
+                    alternative = next(
+                        (
+                            h
+                            for h in PRODUCTS[r["repo"]]["stages"][name]["hosts"]
+                            if time.time() - workers.get(h, {}).get("seen", 0) <= 15
+                            and capable(r["repo"], name, workers[h])
+                        ),
+                        None,
+                    )
+                    if alternative:
+                        s.update(
+                            where=alternative,
+                            command=script(r["repo"], name, alternative),
+                            log=f"Reassigned from {s['where']} before execution",
+                        )
+                        continue
                 finish(
                     s,
                     "failed" if r.get("local_only") else "fallback",
@@ -331,6 +349,7 @@ class Engine:
                 specs = PRODUCTS[repo]["stages"]
                 if set(cfg) - set(specs) - {"dry", "local_only"}:
                     raise ValueError("Unknown configuration")
+                automatic = []
                 for k, spec in specs.items():
                     if len(spec["hosts"]) > 1 and cfg.get(k) == "auto":
                         cfg.pop(k)
@@ -341,6 +360,7 @@ class Engine:
                         and capable(repo, k, self.workers[h])
                     ]
                     if k not in cfg and len(spec["hosts"]) > 1 and op != "configure":
+                        automatic.append(k)
                         cfg[k] = next(iter(online), PRODUCTS[repo]["fallback"])
                     if (
                         k in a.get("configuration", {})
@@ -363,6 +383,7 @@ class Engine:
                     raise PermissionError()
                 r = new_run(p, cfg)
                 r.update(
+                    automatic=automatic,
                     mode=mode,
                     branch=a["branch"] if candidate_product else "main",
                     approved=mode == "release",

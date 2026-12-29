@@ -118,6 +118,21 @@ class Profiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.start("perecix-app", android="windows")
 
+    def test_disconnect_before_android_claim(self):
+        r = self.start("perecix-safe", android="auto")
+        self.beat("mac")
+        r["start"] -= 20
+        self.e.workers["mac"]["seen"] = 0
+        advance(r, self.e.workers)
+        self.assertEqual(r["steps"]["mac"]["state"], "running")
+        mobile = r["steps"]["android"]
+        self.assertEqual(mobile["where"], "windows")
+        self.assertTrue(mobile["command"].endswith("build-here-windows.sh"))
+        self.assertEqual(self.beat("windows")["task"]["step"], "windows")
+        self.e.workers["windows"]["seen"] = 0
+        advance(r, self.e.workers)
+        self.assertEqual(mobile["state"], "fallback")
+
     def test_fallback(self):
         for i, repo in enumerate(PRODUCTS):
             r = self.start(repo)
