@@ -5,6 +5,7 @@ import sys
 import urllib.request
 
 from .base import HOME, PORT, clean
+from .profiles import PRODUCTS
 
 
 def stdio(ops):
@@ -34,8 +35,15 @@ def stdio(ops):
                                 + ([] if name == "verify_candidate" else ["release"]),
                             },
                             "version": {"type": "string"},
-                            "windows": {"enum": ["windows", "github"]},
-                            "mac": {"enum": ["mac", "github"]},
+                            **{
+                                k: {
+                                    "enum": spec["hosts"]
+                                    + ["github"]
+                                    + (["auto"] if len(spec["hosts"]) > 1 else [])
+                                }
+                                for product in PRODUCTS.values()
+                                for k, spec in product["stages"].items()
+                            },
                         },
                     }
                     if f == "configuration"

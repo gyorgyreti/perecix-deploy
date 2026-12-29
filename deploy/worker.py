@@ -17,12 +17,54 @@ from pathlib import Path
 from websockets.sync.client import connect
 
 from .base import HOME, OWNER, PORT, PRODUCTS, api, clean, run, tls
+from .packages import execute_packages
+from .profiles import capabilities
 
 
 def persist(p, data):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf8")
     tmp.replace(p)
+
+
+def invoke(command, path, env, stop, report):
+    report(" ".join(command[1:]))
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        cwd=path,
+        env=env,
+        start_new_session=os.name != "nt",
+    ) as proc:
+
+        def drain():
+            private = False
+            for line in proc.stdout:
+                line = line.decode(errors="replace").strip()
+                if "-----BEGIN" in line:
+                    private = True
+                if not private:
+                    report(clean(line))
+                if "-----END" in line:
+                    private = False
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        while proc.poll() is None:
+            if stop.wait(0.5):
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True,
+                    )
+                else:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=20)
+                return dict(state="cancelled")
+        reader.join(4)
+        if proc.returncode:
+            return dict(state="failed", code=proc.returncode)
 
 
 def execute(task, host, stop, report):
@@ -33,7 +75,9 @@ def execute(task, host, stop, report):
         and re.fullmatch("[a-f0-9]{40}", sha)
     ):
         raise ValueError("Invalid source")
-    if task["step"] != host or not re.fullmatch("[a-f0-9]{32}", task["id"]):
+    if host not in PRODUCTS[repo]["stages"][task["step"]]["hosts"] or not re.fullmatch(
+        "[a-f0-9]{32}", task["id"]
+    ):
         raise ValueError("Invalid assignment")
     path = HOME / "work" / task["id"]
     path.mkdir(parents=True, exist_ok=False)
@@ -87,6 +131,8 @@ def execute(task, host, stop, report):
             )
         )
     }
+    if PRODUCTS[repo]["adapter"] == "packages":
+        return execute_packages(task, host, stop, report, bash, path, env, invoke)
     env["CAPTURE_RUN"] = task["id"]
     root = (
         Path(env.get("PERECIX_BUILD", Path.home() / ".perecix-build"))
@@ -166,43 +212,9 @@ def execute(task, host, stop, report):
             raise ValueError(
                 "Existing draft is incomplete or inconsistent. Inspect it before retry."
             )
-    report(" ".join(command[1:]))
-    with subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        cwd=path,
-        env=env,
-        start_new_session=os.name != "nt",
-    ) as proc:
-
-        def drain():
-            private = False
-            for line in proc.stdout:
-                line = line.decode(errors="replace").strip()
-                if "-----BEGIN" in line:
-                    private = True
-                if not private:
-                    report(clean(line))
-                if "-----END" in line:
-                    private = False
-
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
-        while proc.poll() is None:
-            if stop.wait(0.5):
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                        capture_output=True,
-                    )
-                else:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=20)
-                return dict(state="cancelled")
-        reader.join(4)
-        if proc.returncode:
-            return dict(state="failed", code=proc.returncode)
+    failure = invoke(command, path, env, stop, report)
+    if failure:
+        return failure
     drafts = staged() if command[-1] == "--hand" else None
     for manifest in set(root.glob("run.*/ready.json")) - before:
         if info := verified(manifest, drafts):
@@ -212,6 +224,7 @@ def execute(task, host, stop, report):
 
 def worker(address, listen=False):
     host = {"darwin": "mac", "win32": "windows"}[sys.platform]
+    caps = capabilities(host)
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)
     stop = threading.Event()
@@ -259,7 +272,7 @@ def worker(address, listen=False):
                         host=host,
                         os=platform.platform(),
                         result=result,
-                        capabilities=["git", "capture", "build-here"],
+                        capabilities=caps,
                     )
                 )
             )

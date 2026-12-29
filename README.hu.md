@@ -14,7 +14,7 @@ Python 3.11 vagy újabb, Git, bejelentkezett GitHub CLI és a helyi fordítóesz
 
 ## Használat
 
-A **Helyi próba** a két saját gépen futtatja a Capture helyi szkriptjét feltöltés nélkül. A **Teljes próba** ideiglenes csomagokat is átadhat, és GitHub Actions-perceket használ. A **Kiadás indítása** csak kiadásra váró verziónál aktív. A tárolót, verziót és teljes main SHA-t indításkor hagyod jóvá. Sikeres ellenőrzések után a publikálás automatikus. Megváltozott main, létező címke vagy hibás teszt esetén a folyamat megáll. Az aláírás GitHubon történik. Az App, Notes és Safe a meglévő GitHub-munkafolyamatait használja.
+A **Helyi próba** a két saját gépen futtatja a kiválasztott termék helyi lépéseit feltöltés nélkül. A **Teljes próba** ideiglenes csomagokat is átadhat, és GitHub Actions-perceket használ. A **Kiadás indítása** csak kiadásra váró verziónál aktív. A tárolót, verziót és teljes main SHA-t indításkor hagyod jóvá. Sikeres ellenőrzések után a publikálás automatikus. Megváltozott main, létező címke vagy hibás teszt esetén a folyamat megáll. Az aláírás GitHubon történik. Az App, Notes és Safe a meglévő GitHub-munkafolyamatait használja.
 
 A felső sáv mindig a legfrissebb main verziót jelzi. Az Előzmények alatt nyithatod meg a régi futásokat. A Beállítások alatt vagy a tervben egy csomópontra kattintva módosíthatod a futás helyét. A futás közben az adott lépés állapota és naplója nyílik meg. A rendszer a legutóbbi 4000 karaktert tárolja lépésenként és próbálkozásonként. A Naplók nézetben kereshetsz, a diagnosztikát átmásolhatod a fejlesztői beszélgetésbe.
 
@@ -30,4 +30,23 @@ A verify_candidate(repo, branch, commit_sha, configuration) a saját tárolóba 
 
 ## Frissítés
 
-Üresjáratban mindkét gépen a main ágon git pull --ff-only, majd Windowson a Controller újraindítása a meglévő környezettel, MCP újracsatlakoztatása és a böngésző frissítése. A Worker protokollja változatlan. Csomagból telepítve ismételd meg a telepítést, majd indítsd újra az érintett szolgáltatásokat. Az állapotkönyvtár maradjon meg. Ha egy külső hivatkozás 403-at ad, a vezérlő gépén új lap címsorába írd be közvetlenül a http://127.0.0.1:14640/ címet. A böngészős próba Playwright és Edge mellett a python checks_ui.py paranccsal futtatható.
+Üresjáratban mindkét gépen a main ágon git pull --ff-only, majd Windowson a Controller újraindítása a meglévő környezettel, MCP újracsatlakoztatása és a böngésző frissítése. Az új csomagátadás előtt a Windows és a Mac Workert is indítsd újra a korábbi argumentumokkal. A tanúsítványok maradjanak meg. Csomagból telepítve ismételd meg a telepítést, majd indítsd újra az érintett szolgáltatásokat. Az állapotkönyvtár maradjon meg. Ha egy külső hivatkozás 403-at ad, a vezérlő gépén új lap címsorába írd be közvetlenül a http://127.0.0.1:14640/ címet. A böngészős próba Playwright és Edge mellett a python checks_ui.py paranccsal futtatható.
+
+## Termékprofilok
+
+A deploy/profiles.py tartalmazza a támogatott gépeket, a rögzített parancsokat, a függőségeket és az elvárt csomagokat. A Beállítások és a folyamatábra ugyanazt a profilt használja. Az MCP és a felület nem fogad el tetszőleges parancsot.
+
+| Termék | Windows | Mac | Android |
+| --- | --- | --- | --- |
+| Capture | NSIS és helyi tesztek | Univerzális bináris és helyi tesztek | — |
+| App | NSIS, tesztek és hub.exe | DMG, archívum, tesztek és hub | — |
+| Notes | NSIS és notes-core | DMG, archívum és helyi tesztek | APK és emulátorpróbák |
+| Safe | NSIS és vault-core | DMG, archívum, vault-core és a kulcskarika tesztprogramja | APK és emulátorpróbák |
+
+A Notes és Safe esetén a {"mode":"trial","windows":"windows","mac":"mac","android":"auto"} egyetlen Android-lépést indít. Az automatikus sorrend Mac, Windows, majd GitHub. A kézi lehetőségek mac, windows és github. A helyi próba minden szükséges platformhoz saját gépet igényel. A list_workers mutatja a képességeket, a get_release_plan a kiosztást. Az Androidhoz szükséges a meglévő JDK, SDK, NDK, a megfelelő API 35 emulátorkép és a termék buildhez használt klienskonfigurációja.
+
+A Worker minden feladathoz külön forrásmappát és tesztprofilt használ. A fordítási gyorsítótár termékenként elkülönül. Az emulátor saját adatkönyvtárban, külön ADB-kiszolgálóval fut. A valódi telepítési és frissítési próbák, a Safe kulcskarika-tesztjének végrehajtása és az éles aláírás GitHubon maradnak. A tesztprofil nem operációs rendszer szintű elszigetelés, ezért csak saját ellenőrzött kódot futtass.
+
+Először a termékek Build munkafolyamatát frissítsd. Az App, Notes és Safe helyi szkriptjei feltöltés nélkül dolgoznak. Teljes próbánál és kiadásnál a Worker a csomagokat platformonként külön, nem publikált vázlatba tölti, utoljára a jegyzéket. Ellenőrzi a commitot és a fájlok SHA-256 értékeit. A GitHub az átvett csomagoknál kihagyja az adott fordítást, ellenőrzi a fájlokat és az emulátorteszteket, majd törli a felhasznált vázlatokat. Hibás teszt vagy eltérő csomag megállítja a futást. A Capture átadása változatlan.
+
+Automatikus Android-kiosztásnál, ha a kiválasztott gép a feladat átvétele előtt elérhetetlenné válik, a vezérlő előbb a másik alkalmas helyi gépet keresi. A már futó feladat a gépén marad, és újracsatlakozáskor jelenti az eredményét. A két gépet a próba végéig tartsd ébren.

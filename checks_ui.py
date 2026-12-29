@@ -6,12 +6,20 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 from deploy.engine import new_run
+from deploy.profiles import PRODUCTS
 
 repo = "perecix-capture"
 p = dict(repo=repo, version="1.5.2", latest="v1.5.1", pending=True, sha="a" * 40)
 r = new_run(p, {})
 r.update(state="success", end=r["start"])
-data = dict(products={repo: p}, runs={r["id"]: r}, config={}, workers={}, errors={})
+data = dict(
+    profiles=PRODUCTS,
+    products={repo: p},
+    runs={r["id"]: r},
+    config={},
+    workers={},
+    errors={},
+)
 html = Path("deploy/ui.html").read_text(encoding="utf-8")
 with sync_playwright() as pw:
     browser = pw.chromium.launch(channel="msedge")
@@ -61,6 +69,12 @@ with sync_playwright() as pw:
         """refs[0]===document.querySelector('.selected')&&refs[1]===document.querySelector('.links path')&&refs[2]===document.querySelector('pre')&&refs[3]===document.activeElement&&initial[0]>0&&initial[0]===$('canvas').scrollLeft&&initial[1]===refs[2].scrollTop&&initial[2]===zoom&&rid==='demo'"""
     )
     assert "1.5.3" in page.inner_text("#target")
+    data["workers"]["windows"] = dict(online=False, capabilities=[])
+    send()
+    assert js("$('node-windows').dataset.state === 'offline'")
+    data["workers"]["windows"]["online"] = True
+    send()
+    assert js("$('node-windows').dataset.state === 'running'")
     for state in ("success", "cancelled", "failed"):
         s.update(end=s["start"] + 0.3, state=state)
         send()
@@ -80,5 +94,28 @@ with sync_playwright() as pw:
     page.reload()
     send()
     assert page.inner_text("#notice") == "NEW VERSION AVAILABLE"
+    data["workers"] = {
+        h: dict(
+            online=True,
+            capabilities=["app", "notes", "safe", "capture"]
+            + (["android"] if h == "mac" else []),
+        )
+        for h in ["mac", "windows"]
+    }
+    for name, spec in PRODUCTS.items():
+        data["products"][name] = {**p, "repo": name}
+        send()
+        page.select_option("#repo", name)
+        assert page.locator(".node").count() == len(spec["stages"]) + 3
+        assert page.locator(".links path").count() == 2 * len(spec["stages"]) + 1
+        page.click('[data-tab="4"]')
+        if spec["mobile"]:
+            assert js("Array.from($('host-android').options,x=>x.value)") == [
+                "auto",
+                "mac",
+                "github",
+            ]
+        page.click('[data-tab="0"]')
+        assert not errors, errors
     browser.close()
     print("UI checks passed")

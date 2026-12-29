@@ -9,6 +9,8 @@ import time
 import uuid
 
 from .base import HOSTS, PRODUCTS, clean, discover
+from .packages import valid_manifest
+from .profiles import capable, script
 
 
 def uid():
@@ -31,14 +33,19 @@ def step(name, where, needs, command):
 
 def plan(repo, config):
     stages = {}
-    if PRODUCTS[repo]["local"]:
-        for h in HOSTS:
-            dest = config.get(h, h)
-            if dest not in (h, "github"):
-                raise ValueError("Incompatible platform")
-            stages[h] = step(h, dest, [], ".github/scripts/build-here.sh")
-    stages["build"] = step("build", "github", list(stages), "build.yml")
-    stages["publish"] = step("publish", "github", ["build"], "release.yml")
+    profile = PRODUCTS[repo]
+    for k, spec in profile["stages"].items():
+        host = config.get(k, spec["hosts"][0])
+        if host not in spec["hosts"] + ["github"]:
+            raise ValueError("Incompatible platform")
+        stages[k] = step(
+            k,
+            host,
+            spec["needs"],
+            profile["build"] if host == "github" else script(repo, k, host),
+        )
+    stages["build"] = step("build", "github", list(stages), profile["build"])
+    stages["publish"] = step("publish", "github", ["build"], profile["publish"])
     return stages
 
 
@@ -72,18 +79,38 @@ def advance(r, workers):
             steps[k]["state"] in ("success", "fallback", "hosted") for k in s["needs"]
         ):
             continue
-        if name in HOSTS:
+        if name in steps["build"]["needs"]:
             if s["where"] == "github":
                 finish(s, "hosted")
             elif (
-                time.time() - workers.get(name, {}).get("seen", 0) > 15
-                and time.time() - r["start"] > 15
-            ):
+                time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
+                or not capable(r["repo"], name, workers.get(s["where"], {}))
+            ) and time.time() - r["start"] > 15:
+                # Only unclaimed automatic work may move between local machines.
+                if name in r.get("automatic", []):
+                    alternative = next(
+                        (
+                            h
+                            for h in PRODUCTS[r["repo"]]["stages"][name]["hosts"]
+                            if time.time() - workers.get(h, {}).get("seen", 0) <= 15
+                            and capable(r["repo"], name, workers[h])
+                        ),
+                        None,
+                    )
+                    if alternative:
+                        s.update(
+                            where=alternative,
+                            command=script(r["repo"], name, alternative),
+                            log=f"Reassigned from {s['where']} before execution",
+                        )
+                        continue
                 finish(
                     s,
                     "failed" if r.get("local_only") else "fallback",
-                    where=name if r.get("local_only") else "github",
-                    log="Offline before assignment",
+                    where=s["where"]
+                    if r.get("local_only")
+                    else PRODUCTS[r["repo"]]["fallback"],
+                    log="Offline or missing capability before assignment",
                 )
         elif name == "publish":
             if r["dry"]:
@@ -91,7 +118,9 @@ def advance(r, workers):
                 r["state"] = "success"
             elif not r.get("approved"):
                 r["state"] = "approval"
-    if r.get("local_only") and all(steps[h]["state"] == "success" for h in HOSTS):
+    if r.get("local_only") and all(
+        steps[h]["state"] == "success" for h in steps["build"]["needs"]
+    ):
         for k in ("build", "publish"):
             finish(steps[k], "skipped")
         r["state"] = "success"
@@ -154,7 +183,14 @@ class Engine:
             )
             runs = self.data["runs"].values()
             for r in runs:
-                s = r["steps"].get(h)
+                s = next(
+                    (
+                        x
+                        for x in r["steps"].values()
+                        if x["where"] == h and x["state"] == "running"
+                    ),
+                    None,
+                )
                 if not s or s["where"] != h or s["state"] != "running":
                     continue
                 if not result:
@@ -177,13 +213,14 @@ class Engine:
                 elif state == "infra":
                     state = "failed" if r.get("local_only") else "fallback"
                     if state == "fallback":
-                        s["where"] = "github"
+                        s["where"] = PRODUCTS[r["repo"]]["fallback"]
                 elif state == "success":
                     a = result.get("artifact", {})
                     if (
                         not re.fullmatch("[a-f0-9]{40}", a.get("key", ""))
                         or a.get("commit") != r["sha"]
-                        or a.get("platform") != h
+                        or a.get("platform") != s["step"]
+                        or not valid_manifest(r["repo"], a)
                         or not re.fullmatch("[a-f0-9]{64}", a.get("sha256", ""))
                         or any(
                             q.get("artifact", {}).get("key", a.get("key"))
@@ -203,7 +240,17 @@ class Engine:
             if result:
                 return {"ack": result["id"]}
             for r in runs:
-                s = r["steps"].get(h)
+                s = next(
+                    (
+                        x
+                        for x in r["steps"].values()
+                        if x["where"] == h
+                        and x["state"] == "waiting"
+                        and capable(r["repo"], x["step"], self.workers[h])
+                        and all(r["steps"][p]["state"] == "success" for p in x["needs"])
+                    ),
+                    None,
+                )
                 if (
                     r["state"] == "running"
                     and not r.get("reuse_pending")
@@ -212,7 +259,10 @@ class Engine:
                     and s["state"] == "waiting"
                 ):
                     s["command"] = s["command"].split(" ")[0] + (
-                        " --no-hand" if r.get("local_only") else " --hand"
+                        " --no-hand"
+                        if r.get("local_only")
+                        or PRODUCTS[r["repo"]]["adapter"] == "packages"
+                        else " --hand"
                     )
                     s.update(state="running", start=time.time())
                     self.save()
@@ -221,7 +271,10 @@ class Engine:
 
     def task(self, r, s):
         return {k: r[k] for k in ("repo", "sha", "dry", "version")} | dict(
-            id=s["id"], step=s["step"], local_only=r.get("local_only", False)
+            id=s["id"],
+            batch=r["steps"]["build"]["id"],
+            step=s["step"],
+            local_only=r.get("local_only", False),
         )
 
     def call(self, op, a, web=False):
@@ -251,6 +304,7 @@ class Engine:
                         | dict(
                             server_time=time.time(),
                             workers=self.hosts(),
+                            profiles=PRODUCTS,
                             errors=self.errors,
                         )
                     )
@@ -292,14 +346,36 @@ class Engine:
                 ):
                     raise ValueError("Release requires main and an exact version")
                 cfg.update(dry=mode != "release", local_only=mode == "local")
-                if set(cfg) - {"windows", "mac", "dry", "local_only"}:
+                specs = PRODUCTS[repo]["stages"]
+                if set(cfg) - set(specs) - {"dry", "local_only"}:
                     raise ValueError("Unknown configuration")
+                automatic = []
+                for k, spec in specs.items():
+                    if len(spec["hosts"]) > 1 and cfg.get(k) == "auto":
+                        cfg.pop(k)
+                    online = [
+                        h
+                        for h in spec["hosts"]
+                        if self.hosts()[h]["online"]
+                        and capable(repo, k, self.workers[h])
+                    ]
+                    if k not in cfg and len(spec["hosts"]) > 1 and op != "configure":
+                        automatic.append(k)
+                        cfg[k] = next(iter(online), PRODUCTS[repo]["fallback"])
+                    if (
+                        k in a.get("configuration", {})
+                        and k in cfg
+                        and cfg[k] != "github"
+                        and cfg[k] not in online
+                        and op != "get_release_plan"
+                    ):
+                        raise ValueError("Unavailable worker: " + k)
                 steps = plan(repo, cfg)
                 if op == "get_release_plan":
                     return steps
                 if op == "configure" and web:
                     self.data["config"][repo] = {
-                        k: v for k, v in cfg.items() if k in HOSTS
+                        k: v for k, v in cfg.items() if k in specs
                     }
                     self.save()
                     return steps
@@ -307,6 +383,7 @@ class Engine:
                     raise PermissionError()
                 r = new_run(p, cfg)
                 r.update(
+                    automatic=automatic,
                     mode=mode,
                     branch=a["branch"] if candidate_product else "main",
                     approved=mode == "release",
@@ -314,10 +391,12 @@ class Engine:
                 if r["local_only"] and (
                     not r["dry"]
                     or not PRODUCTS[repo]["local"]
-                    or any(cfg.get(h, h) != h for h in HOSTS)
+                    or any(
+                        s["where"] == "github" for k, s in steps.items() if k in specs
+                    )
                 ):
                     raise ValueError(
-                        "Local-only requires two local platforms and dry mode"
+                        "Local trial requires capable local workers for every platform"
                     )
                 request_id = a.get("request_id", "default") if r["dry"] else "release"
                 if not isinstance(request_id, str) or not re.fullmatch(
@@ -340,10 +419,6 @@ class Engine:
                         )
                     ):
                         return {"run_id": old["id"]}
-                    if r["local_only"] and all(
-                        old["steps"][h]["state"] != "running" for h in HOSTS
-                    ):
-                        continue
                     if old["state"] in ("running", "approval") or any(
                         s["state"] == "running" for s in old["steps"].values()
                     ):
@@ -432,6 +507,18 @@ class Engine:
                 ):
                     s.pop(key, None)
                 s.update(id=uid(), attempt=s["attempt"] + 1, state="waiting", log="")
+                if (
+                    s["step"] == "build"
+                    and PRODUCTS[r["repo"]]["adapter"] == "packages"
+                ):
+                    # Local drafts are bound to this ID and may already have been consumed.
+                    s["id"] = previous["id"]
+                    if previous.get("remote"):
+                        s.update(
+                            remote=previous["remote"],
+                            intent=previous["intent"],
+                            rerun="request",
+                        )
                 r.pop("end", None)
                 r.update(state="running", start_retry=time.time())
             else:
@@ -450,6 +537,10 @@ class Engine:
             reused=r.get("reused"),
             state=r["state"],
             dry=r["dry"],
+            locations={k: s["where"] for k, s in r["steps"].items()},
+            artifacts={
+                k: s["artifact"] for k, s in r["steps"].items() if "artifact" in s
+            },
             steps={k: s["state"] for k, s in r["steps"].items()},
         )
 

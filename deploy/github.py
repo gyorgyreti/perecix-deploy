@@ -3,6 +3,7 @@ import time
 
 from .base import OWNER, api, clean, run, version
 from .engine import finish
+from .profiles import PRODUCTS, build_ref
 
 
 def diagnosis(raw):
@@ -76,6 +77,14 @@ def candidate(repo, branch, sha):
     return dict(repo=repo, sha=sha, version=version(repo, sha), pending=False)
 
 
+def complete(repo, names):
+    profile = PRODUCTS[repo]
+    return (
+        all(set(s["outputs"]) & names for s in profile["stages"].values())
+        and set(profile.get("extra", [])) <= names
+    )
+
+
 def reusable(repo, sha, old):
     # Reuse only full hosted Build evidence, never a worker's checkout or a draft.
     def tree(rev):
@@ -99,7 +108,7 @@ def reusable(repo, sha, old):
         and meta["event"] == "workflow_dispatch"
         and meta["path"] == ".github/workflows/build.yml"
         and meta["head_repository"]["full_name"] == OWNER + "/" + repo
-        and meta["head_branch"] == "deploy-" + build["id"]
+        and meta["head_branch"] == build_ref(old)
     ):
         return False
     assets = api(repo, path + "/artifacts?per_page=100")["artifacts"]
@@ -114,10 +123,7 @@ def reusable(repo, sha, old):
     ):
         return False
     names = {a["name"] for a in saved}
-    if repo == "perecix-capture" and not (
-        {"Perecix-Capture-extension", "Perecix-Capture-windows"} <= names
-        and {"Perecix-Capture-mac", "Perecix-Capture-mac-unsigned"} & names
-    ):
+    if not complete(repo, names):
         return False
     available = {
         a["id"]: a
@@ -136,7 +142,7 @@ def reconcile(engine, r, s):
     repo, sha = r["repo"], r["sha"]
     publish = s["step"] == "publish"
     workflow = "release" if publish else "build"
-    ref = "v" + r["version"] if publish else "deploy-" + s["id"]
+    ref = "v" + r["version"] if publish else build_ref(r)
     if r["state"] == "cancelled" and not s.get("intent"):
         with engine.lock:
             finish(s, "cancelled")
@@ -204,6 +210,28 @@ def reconcile(engine, r, s):
     if not run_data["conclusion"] and r["state"] == "cancelled":
         api(repo, path + "/cancel", "POST")
         return
+    if s.get("rerun") and not publish and r["state"] == "running":
+        attempt = run_data.get("run_attempt", 1)
+        if s["rerun"] == "request":
+            with engine.lock:
+                s["rerun"] = attempt
+                engine.save()
+            if run_data["conclusion"] in ("failure", "timed_out", "cancelled"):
+                api(repo, path + "/rerun-failed-jobs", "POST")
+            return
+        if attempt <= s["rerun"]:
+            if time.time() - s["start"] > 180:
+                with engine.lock:
+                    finish(
+                        s,
+                        "failed",
+                        code=-1,
+                        log="Unable to confirm GitHub retry",
+                        uncertain=True,
+                    )
+            return
+        with engine.lock:
+            s.pop("rerun")
     jobs = api(repo, path + "/jobs")["jobs"]
     with engine.lock:
         engine.cloud_seen = time.time()
@@ -271,13 +299,15 @@ def reconcile(engine, r, s):
             valid = [
                 a
                 for a in assets
-                if not a["expired"] and a.get("workflow_run", {}).get("head_sha") == sha
+                if not a["expired"]
+                and a.get("workflow_run", {}).get("head_sha") == sha
+                and re.fullmatch("sha256:[0-9a-f]{64}", a.get("digest") or "")
             ]
             keys = {
                 x["artifact"]["key"] for x in r["steps"].values() if x.get("artifact")
             }
-            if not any(
-                a["name"].startswith("tested-")
+            if not complete(repo, {a["name"] for a in valid}) or not any(
+                re.fullmatch("tested-[a-f0-9]{40}", a["name"])
                 and (not keys or a["name"] == "tested-" + next(iter(keys)))
                 for a in valid
             ):

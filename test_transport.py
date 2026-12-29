@@ -29,13 +29,15 @@ from deploy.engine import Engine
 cli.PORT=int(os.environ["TEST_PORT"])
 cli.issue("controller","127.0.0.1")
 def scan(self):
-    repo="perecix-capture"
-    self.data["products"][repo]=dict(repo=repo,sha="a"*40,version="1.0.1",pending=True)
-    while not self.data["runs"]:cli.time.sleep(.1)
-    msg=dict(os="test",capabilities=[])
-    task=self.heartbeat("windows",msg)["task"]
-    child=subprocess.run([sys.executable,"-c","assert False, 'broken check'"],text=True,capture_output=True)
-    self.heartbeat("windows",msg|dict(result=dict(id=task["id"],code=child.returncode,state="failed",log=child.stderr+"\\nsecret=placeholder")))
+    msg=dict(os="test",capabilities=["capture","notes","app","safe","android"])
+    for h in ("mac","windows"):self.heartbeat(h,msg)
+    for name in ("capture","app","notes","safe"):
+        repo="perecix-"+name
+        self.data["products"][repo]=dict(repo=repo,sha="a"*40,version="1.0.1",pending=True)
+        while not any(r["repo"]==repo for r in self.data["runs"].values()):cli.time.sleep(.05)
+        task=self.heartbeat("windows",msg)["task"]
+        child=subprocess.run([sys.executable,"-c","assert False, 'broken check'"],text=True,capture_output=True)
+        self.heartbeat("windows",msg|dict(result=dict(id=task["id"],code=child.returncode,state="failed",log=child.stderr+"\\nsecret=placeholder")))
 Engine.scan=scan
 cli.controller("127.0.0.1")
 """
@@ -68,23 +70,31 @@ cli.controller("127.0.0.1")
                         break
                     time.sleep(0.1)
                 time.sleep(0.3)
-                args = rpc(
-                    "verify_candidate",
-                    dict(
-                        repo="perecix-capture",
-                        branch="topic",
-                        commit_sha="b" * 40,
-                        configuration=dict(mode="local"),
-                    ),
-                )
-                self.assertEqual(
-                    rpc("wait_for_deploy", args | dict(timeout=4))["state"], "failed"
-                )
-                self.assertEqual(rpc("get_failed_steps", args), ["windows"])
-                data = rpc("get_error_log", args | dict(step_id="windows"))
-                self.assertIn("broken check", data["log"])
-                self.assertNotIn("placeholder", data["log"])
-                self.assertEqual(data["code"], 1)
+                for name in ["capture", "app", "notes", "safe"]:
+                    args = rpc(
+                        "verify_candidate",
+                        dict(
+                            repo="perecix-" + name,
+                            branch="topic",
+                            commit_sha="b" * 40,
+                            configuration=dict(mode="local"),
+                        ),
+                    )
+                    self.assertEqual(
+                        rpc("wait_for_deploy", args | dict(timeout=4))["state"],
+                        "failed",
+                    )
+                    self.assertEqual(rpc("get_failed_steps", args), ["windows"])
+                    data = rpc("get_error_log", args | dict(step_id="windows"))
+                    self.assertIn("broken check", data["log"])
+                    self.assertNotIn("placeholder", data["log"])
+                    self.assertEqual(data["code"], 1)
+                    status = rpc("get_deploy_status", args)
+                    self.assertTrue(status["dry"])
+                    self.assertEqual(status["branch"], "topic")
+                    self.assertEqual(status["commit_sha"], "b" * 40)
+                    if name in ("safe", "notes"):
+                        self.assertEqual(status["locations"]["android"], "mac")
                 with self.assertRaises(urllib.error.HTTPError) as err:
                     urllib.request.urlopen(
                         f"http://127.0.0.1:{port}/api/list_workers",

@@ -28,11 +28,11 @@ On Mac use `{"worker":"MAC_LAN_IP","listen":true,"python":"PYTHON_EXECUTABLE"}`.
 
 ## Operation
 
-The controller scans main about every two minutes. Capture supports local Windows and Mac builds. App, Notes and Safe use their own hosted workflows. Only registered profiles in deploy/base.py are eligible. Extend the allowlist and fixed worker adapter for new products. No arbitrary commands are accepted from the UI, worker messages or MCP.
+The controller scans main about every two minutes. Capture, App, Notes and Safe support local Windows and Mac builds. Notes and Safe add a separate Android step. Only registered profiles in deploy/profiles.py are eligible. Extend the allowlist and fixed worker adapter for new products. No arbitrary commands are accepted from the UI, worker messages or MCP.
 
 The banner targets current main. History opens older runs, Settings chooses compatible hosts. Graph selection and viewport persist across snapshots. Timers interpolate server timestamps locally every 100 ms.
 
-- Local trial runs both Capture workers with --no-hand and never dispatches Build.
+- Local trial runs all required steps locally with --no-hand. It never uploads installers or dispatches Build.
 - Full trial (default) may stage unpublished drafts and dispatch Build on a temporary branch pinned to the selected SHA. GitHub minutes may apply.
 - Start release authorizes the displayed repository, version and full main SHA up front. Successful checks automatically trigger the existing GitHub signing and publication workflow. A changed main, failed check or existing tag blocks a new tag. Protect main and tags.
 
@@ -67,4 +67,23 @@ Use verify_candidate(repo, branch, commit_sha, configuration) for trusted code p
 
 ## Updating
 
-Run git pull --ff-only on main on both machines when idle. Restart the Windows controller with its existing environment, reconnect MCP clients and refresh the browser. The worker protocol is unchanged. For installed packages repeat installation and restart updated services. Keep the private state directory. For a blocked external link open a new tab on the controller and type http://127.0.0.1:14640/ directly. Run python -m unittest -v and optionally python checks_ui.py with Playwright and Edge. The browser check intercepts all requests.
+Run git pull --ff-only on main on both machines when idle. Restart the Windows controller with its existing environment, reconnect MCP clients and refresh the browser. Upgrade both workers before enabling package handoff. Restart the Windows worker and the listening Mac worker with their existing arguments. Keep the existing certificates and SQLite state. For installed packages repeat installation and restart updated services. Keep the private state directory. For a blocked external link open a new tab on the controller and type http://127.0.0.1:14640/ directly. Run python -m unittest -v and optionally python checks_ui.py with Playwright and Edge. The browser check intercepts all requests.
+
+## Product profiles and handoff
+
+The controller, settings, graph and worker share a trusted registry in deploy/profiles.py. No API accepts a command. Each step declares compatible hosts, dependencies, expected files and hosted outputs. The platform script performs compilation and tests together. The Build workflow validates its inputs and runs clean-machine trials. Only the existing Release workflow publishes.
+
+| Profile | Windows | Mac | Android |
+| --- | --- | --- | --- |
+| Capture | NSIS and local checks | Universal binary and local checks | — |
+| App | NSIS, tests and hub.exe | DMG, archive, tests and hub | — |
+| Notes | NSIS and notes-core | DMG, archive and workspace tests | APK and emulator trials |
+| Safe | NSIS and vault-core | DMG, archive, vault-core and compiled keychain test | APK and emulator trials |
+
+App runs the build-here pair under .github. Notes and Safe use .github/scripts with PERECIX_PART set to windows, mac or android. The adapter always invokes these three products with --no-hand. A unique checkout and test home are used per task. The existing per-product build caches and machine lock remain. Safe keychain execution, real install and upgrade trials stay on disposable GitHub hosts. Android uses a product-specific emulator directory and a separate ADB server. Only start jobs from trusted source. A separate profile is not an OS sandbox.
+
+For Notes or Safe, configure {"mode":"trial","windows":"windows","mac":"mac","android":"auto"}. Android selects one capable worker (Mac first, then Windows) or GitHub. Set android to mac, windows or github to pin it. Local trial needs local capacity for all steps. An unavailable machine before assignment can fall back in trial or release mode. A failing command, incorrect manifest or emulator assertion stops the run. Use list_workers to check capabilities and get_release_plan for routing. Verify that the existing build root contains the product toolchain, build-time OAuth client configuration for mobile products, JDK, NDK, SDK tools and the API 35 emulator image for the host. Keep signing credentials on GitHub.
+
+Deploy gives each platform an independent unpublished input draft tied to a random Build ID. The worker verifies filenames, commit, test coverage and SHA-256, uploads the manifest last and checks GitHub digests. A conflicting draft stops the task. The receiver on the pinned deploy branch checks the manifest, exact file set, hashes and required emulator trials before promoting artifacts. The platform suffix tells Build which hosted compilations to omit. Consumed drafts are removed. A manual retry of a failed hosted job uses the original run ID. Capture retains its original handoff. Upgrade product Build workflows before using the package adapter. The older standalone scripts remain usable outside Deploy.
+
+If the automatically selected Android host disconnects before claiming its task, the controller first looks for another capable local worker. A running task stays on its original machine and reports on reconnection. Keep both machines awake until the trial finishes.
