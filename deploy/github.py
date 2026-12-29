@@ -177,14 +177,36 @@ def reconcile(engine, r, s):
             s.update(intent=ref, log="Submitting " + ref)
             engine.save()
         if publish:
+            build_id = r["steps"]["build"]["remote"]
             api(repo, "git/refs", "POST", ref="refs/tags/" + ref, sha=sha)
+            api(
+                repo,
+                "actions/workflows/release.yml/dispatches",
+                "POST",
+                ref=ref,
+                **{"inputs[build_id]": build_id},
+            )
         else:
-            api(repo, "actions/workflows/build.yml/dispatches", "POST", ref=ref)
+            local = {
+                k: r["steps"][k]["artifact"]["sha256"]
+                for k in s["needs"]
+                if r["steps"][k].get("artifact")
+            }
+            api(
+                repo,
+                "actions/workflows/build.yml/dispatches",
+                "POST",
+                ref=ref,
+                **{
+                    "inputs[local]": ",".join(local) or "none",
+                    **{f"inputs[{k}]": v for k, v in local.items()},
+                },
+            )
     if not s.get("remote"):
         matches = api(
             repo,
             f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&event="
-            + ("push" if publish else "workflow_dispatch"),
+            + "workflow_dispatch",
         )["workflow_runs"]
         matches = [
             x for x in matches if x["head_branch"] == ref and x["head_sha"] == sha
@@ -238,6 +260,8 @@ def reconcile(engine, r, s):
         s["jobs"] = [
             dict(
                 name=j["name"],
+                runner=j.get("runner_name") or "",
+                labels=j.get("labels", []),
                 status=j["conclusion"] or j["status"],
                 phase=next(
                     (
@@ -285,15 +309,12 @@ def reconcile(engine, r, s):
     extra = ""
     if state == "success":
         if publish:
-            rel = api(repo, "releases/tags/" + ref)
-            if (
-                rel["draft"]
-                or not rel["assets"]
-                or api(repo, "git/ref/tags/" + ref)["object"]["sha"] != sha
-            ):
-                state, extra = "failed", "Publication mismatch"
-            else:
-                extra = rel["html_url"]
+            from .publication import publish as publish_signed
+
+            try:
+                extra = publish_signed(engine, r, s)
+            except Exception as exc:
+                state, extra = "failed", clean(exc)
         else:
             assets = api(repo, path + "/artifacts?per_page=100")["artifacts"]
             valid = [
@@ -324,8 +345,20 @@ def reconcile(engine, r, s):
             extra = failure_log(repo, s["remote"])
         except Exception:
             extra = "See GitHub checks"
-    if not publish:
+    if not publish and state == "success":
         try:
+            if state == "success":
+                for k in s["needs"]:
+                    if not r["steps"][k].get("artifact"):
+                        continue
+                    tag = f"input-{s['id']}-{k}"
+                    for draft in api(repo, "releases?per_page=100"):
+                        if (
+                            draft["draft"]
+                            and draft["tag_name"] == tag
+                            and draft["target_commitish"] == sha
+                        ):
+                            api(repo, "releases/" + str(draft["id"]), "DELETE")
             if api(repo, "git/ref/heads/" + ref)["object"]["sha"] == sha:
                 api(repo, "git/refs/heads/" + ref, "DELETE")
         except Exception:

@@ -8,7 +8,7 @@ import re
 import shutil
 
 from .base import OWNER, api, run
-from .profiles import PRODUCTS, build_root, script
+from .profiles import PRODUCTS, build_root, chrome_path, script
 
 
 def digest(file):
@@ -58,8 +58,6 @@ def collect(task, source, out, key):
 
 
 def valid_manifest(repo, info):
-    if PRODUCTS[repo]["adapter"] == "capture":
-        return True
     manifest = dict(info)
     sha = manifest.pop("sha256", None)
     if sha != hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest():
@@ -126,6 +124,19 @@ def handoff(task, out, info):
         raise ValueError("Draft digest mismatch")
 
 
+def check_extension(path, home, env, stop, report, invoke):
+    # Chrome has its own disposable --user-data-dir. Keep Windows known folders
+    # consistent for the pipe helper and launch Node outside the build shell.
+    report("Chrome: isolated extension checks")
+    return invoke(
+        ["node", "test/extension.mjs", str(home / "screens")],
+        path / "app",
+        dict(env, CHROME=str(chrome_path("windows"))),
+        stop,
+        report,
+    )
+
+
 def execute_packages(task, host, stop, report, bash, path, env, invoke):
     repo, k = task["repo"], task["step"]
     cfg = PRODUCTS[repo]
@@ -134,7 +145,7 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     file = script(repo, k, host)
     if cfg["mobile"] and "PERECIX_PART" not in (path / file).read_text(encoding="utf8"):
         raise ValueError("Requires a split build script")
-    if "input-$id-$part" not in (path / ".github/workflows/build.yml").read_text(
+    if "inputs.local" not in (path / ".github/workflows/build.yml").read_text(
         encoding="utf8"
     ):
         raise ValueError("Missing package receiver")
@@ -144,6 +155,7 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     root = build_root().resolve()
     home = path.parent / ("profile-" + task["id"])
     home.mkdir()
+    browser_env = env.copy() if k == "extension" and host == "windows" else None
     env.update(
         PERECIX_BUILD=str(root),
         PERECIX_PART=k,
@@ -161,12 +173,32 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
             d = home / name
             d.mkdir()
             env[name] = str(d)
+    source = root / repo / "out"
+    if k == "extension":
+        env["CHROME"] = str(chrome_path(host))
+        source = home / "out"
+    elif cfg["adapter"] == "capture":
+        env["CAPTURE_RUN"] = task["id"]
+        parallel = root / repo / ("parallel-" + host)
+        before = set(parallel.glob("run.*/ready.json"))
     report("Isolated " + k + " build and tests")
-    failure = invoke([bash, file, "--no-hand"], path, env, stop, report)
+    if browser_env is not None and "--prepare" not in (path / file).read_text(
+        encoding="utf8"
+    ):
+        raise ValueError("Update Capture extension adapter before testing")
+    mode = "--prepare" if browser_env is not None else "--no-hand"
+    failure = invoke([bash, file, mode], path, env, stop, report)
+    if not failure and browser_env is not None:
+        if stop.is_set():
+            return dict(state="cancelled")
+        failure = check_extension(path, home, browser_env, stop, report, invoke)
     if failure:
         return failure
     out = home / "packages"
-    info = collect(task, root / repo / "out", out, key)
+    if cfg["adapter"] == "capture" and k != "extension":
+        (ready,) = set(parallel.glob("run.*/ready.json")) - before
+        source = ready.parent
+    info = collect(task, source, out, key)
     if stop.is_set():
         return dict(state="cancelled")
     if not task.get("local_only"):

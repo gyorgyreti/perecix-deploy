@@ -23,10 +23,24 @@ def profile(prefix, folder=".github/scripts", mobile=False, extras=None, capture
         stages[h] = dict(
             hosts=[h],
             script=folder + "/" + script,
-            files=payload + (extras or {}).get(h, []),
+            files=payload
+            + (
+                [f + (".exe" if h == "windows" else "") for f in ("drive", "record")]
+                if capture
+                else []
+            )
+            + (extras or {}).get(h, []),
             needs=[],
             outputs=[prefix + "-" + h]
             + ([prefix + "-mac-unsigned"] if capture and h == "mac" else []),
+        )
+    if capture:
+        stages["extension"] = dict(
+            hosts=["windows", "mac"],
+            script=".github/scripts/extension.sh",
+            files=["perecix-capture-extension-*.zip"],
+            needs=[],
+            outputs=[prefix + "-extension"],
         )
     if mobile:
         stages["android"] = dict(
@@ -57,7 +71,9 @@ PRODUCTS = {
     ),
     "perecix-notes": profile("Perecix-Notes", mobile=True),
     "perecix-safe": profile(
-        "Perecix-Safe", mobile=True, extras={"mac": ["keychain-test"]}
+        "Perecix-Safe",
+        mobile=True,
+        extras={"mac": ["keychain-test"], "windows": ["keychain-test.exe"]},
     ),
 }
 
@@ -76,6 +92,8 @@ def capabilities(host):
     ):
         return []
     caps = ["git", "build-here", "capture", "app"]
+    if chrome_path(host).is_file():
+        caps.append("extension")
     if (root / "google_client.json").is_file():
         caps += ["safe", "notes"]
         required = [
@@ -92,10 +110,19 @@ def capabilities(host):
     return caps
 
 
+def chrome_path(host):
+    return (
+        Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+        / "Google/Chrome/Application/chrome.exe"
+        if host == "windows"
+        else Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    )
+
+
 def capable(repo, k, w):
     caps = w.get("capabilities", [])
     return repo.removeprefix("perecix-") in caps and (
-        k != "android" or "android" in caps
+        k not in ("android", "extension") or k in caps
     )
 
 
@@ -109,7 +136,7 @@ def script(repo, k, h):
 def build_ref(r):
     b = r["steps"]["build"]
     ref = "deploy-" + b["id"]
-    if PRODUCTS[r["repo"]]["adapter"] == "packages":
+    if PRODUCTS[r["repo"]]["adapter"] == "packages" or r.get("routing") == 2:
         flags = "".join(k[0] for k in b["needs"] if r["steps"][k].get("artifact"))
         ref += "-" + (flags or "none")
     return ref

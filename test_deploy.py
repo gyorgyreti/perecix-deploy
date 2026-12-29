@@ -25,6 +25,9 @@ class Tests(unittest.TestCase):
         self.e.db.close()
 
     def start(self, **config):
+        if not self.e.workers:
+            self.beat("mac")
+            self.beat("windows")
         rid = self.e.call("start_deploy", self.a | dict(configuration=config))["run_id"]
         self.r = self.e.data["runs"][rid]
         self.id = {"run_id": rid}
@@ -58,6 +61,7 @@ class Tests(unittest.TestCase):
     def test_offline(self):
         steps = self.start()
         self.beat("windows")
+        self.e.workers["mac"]["seen"] = 0
         self.r["start"] -= 30
         advance(self.r, self.e.workers)
         self.assertEqual(steps["windows"]["state"], "running")
@@ -107,6 +111,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(old["state"], "cancelled")
 
     def test_candidate(self):
+        self.beat("windows")
+        self.beat("mac")
         args = self.a | dict(branch="feature/check", commit_sha="b" * 40)
         ref = dict(
             ref="refs/heads/feature/check",
@@ -159,7 +165,7 @@ class Tests(unittest.TestCase):
             head_repository=dict(full_name="gyorgyreti/" + self.repo),
             event="workflow_dispatch",
             path=".github/workflows/build.yml",
-            head_branch="deploy-" + build["id"],
+            head_branch="deploy-" + build["id"] + "-none",
         )
         from deploy.github import reusable
 
@@ -193,6 +199,7 @@ class Tests(unittest.TestCase):
         steps = self.start(mode="release", version="1.0.1")
         for k in ("windows", "mac", "build"):
             finish(steps[k], "success")
+        steps["build"]["remote"] = 77
         ref = "v1.0.1"
         sha = self.r["sha"]
         result = dict(
@@ -207,6 +214,7 @@ class Tests(unittest.TestCase):
                     dict(sha=sha),
                     [],
                     {},
+                    {},
                     dict(workflow_runs=[result]),
                     result,
                     dict(jobs=[]),
@@ -214,6 +222,7 @@ class Tests(unittest.TestCase):
                     dict(object=dict(sha=sha)),
                 ],
             ) as api,
+            patch("deploy.publication.publish", return_value="test"),
         ):
             self.e.tick()
             thread.return_value.start.assert_called_once()
@@ -223,7 +232,10 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.r["state"], "success")
             self.assertEqual(
                 [x.kwargs for x in api.call_args_list if "POST" in x.args],
-                [dict(ref="refs/tags/" + ref, sha=sha)],
+                [
+                    dict(ref="refs/tags/" + ref, sha=sha),
+                    {"ref": ref, "inputs[build_id]": 77},
+                ],
             )
             self.assertEqual(
                 self.e.call(

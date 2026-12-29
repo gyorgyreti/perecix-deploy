@@ -18,7 +18,7 @@ class Profiles(unittest.TestCase):
         self.e = Engine(":memory:")
         self.addCleanup(self.e.db.close)
         self.sha = "a" * 40
-        self.caps = ["app", "notes", "safe", "capture", "android"]
+        self.caps = ["app", "notes", "safe", "capture", "android", "extension"]
         for repo in PRODUCTS:
             self.e.data["products"][repo] = dict(
                 repo=repo, sha=self.sha, version="1.0.0", pending=True
@@ -48,7 +48,7 @@ class Profiles(unittest.TestCase):
         )
         a = result["artifact"]
         spec = PRODUCTS[t["repo"]]
-        if spec["adapter"] == "packages":
+        if spec["local"]:
             a.pop("sha256")
             a["files"] = {
                 p.replace("*", "pkg"): "d" * 64
@@ -71,6 +71,10 @@ class Profiles(unittest.TestCase):
                         self.assertEqual((t["sha"], t["step"]), (self.sha, h))
                         self.assertEqual(t, self.beat(h)["task"])
                         self.done(h, t)
+                    if "extension" in spec["stages"]:
+                        t = self.beat("windows")["task"]
+                        self.assertEqual(t["step"], "extension")
+                        self.done("windows", t)
                     if spec["mobile"]:
                         t = self.beat("mac")["task"]
                         self.assertEqual(t["step"], "android")
@@ -78,10 +82,16 @@ class Profiles(unittest.TestCase):
                         self.done("mac", t)
                     self.assertNotIn("task", self.beat("mac"))
                     if mode == "trial":
-                        if spec["adapter"] == "packages":
+                        if spec["local"]:
                             self.assertTrue(
                                 build_ref(r).endswith(
-                                    "-wma" if spec["mobile"] else "-wm"
+                                    "-wma"
+                                    if spec["mobile"]
+                                    else (
+                                        "-wme"
+                                        if "extension" in spec["stages"]
+                                        else "-wm"
+                                    )
                                 )
                             )
                         finish(r["steps"]["build"], "success")
@@ -111,8 +121,10 @@ class Profiles(unittest.TestCase):
         r = self.start("perecix-notes")
         advance(r, self.e.workers)
         self.assertEqual(r["steps"]["android"]["state"], "hosted")
-        with self.assertRaises(ValueError):
-            self.start("perecix-notes", android="mac")
+        self.assertEqual(
+            self.start("perecix-notes", android="mac")["steps"]["android"]["where"],
+            "github",
+        )
         with self.assertRaises(ValueError):
             self.start("perecix-app", command="unexpected")
         with self.assertRaises(ValueError):
@@ -204,8 +216,6 @@ class Profiles(unittest.TestCase):
 
     def test_inputs(self):
         for repo, spec in PRODUCTS.items():
-            if spec["adapter"] != "packages":
-                continue
             names = {s["outputs"][0] for s in spec["stages"].values()}
             self.assertTrue(complete(repo, names))
             self.assertFalse(complete(repo, names - {next(iter(names))}))

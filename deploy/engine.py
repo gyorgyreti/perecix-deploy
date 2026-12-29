@@ -67,6 +67,22 @@ def new_run(product, config):
     )
 
 
+def route(repo, name, workers, preferred, exclude=()):
+    hosts = PRODUCTS[repo]["stages"][name]["hosts"]
+    if preferred not in [*hosts, "auto", "github", None]:
+        raise ValueError("Incompatible platform")
+    return next(
+        (
+            h
+            for h in sorted(hosts, key=lambda h: h != preferred)
+            if h not in exclude
+            and time.time() - workers.get(h, {}).get("seen", 0) < 15
+            and capable(repo, name, workers[h])
+        ),
+        None,
+    )
+
+
 def advance(r, workers):
     steps = r["steps"]
     if r["state"] != "running":
@@ -81,29 +97,30 @@ def advance(r, workers):
             continue
         if name in steps["build"]["needs"]:
             if s["where"] == "github":
-                finish(s, "hosted")
+                alternate = route(r["repo"], name, workers, None, s.get("excluded", []))
+                if alternate and s.get("reason") == "offline":
+                    s.update(
+                        where=alternate,
+                        command=script(r["repo"], name, alternate),
+                        reason="other_local",
+                    )
+                else:
+                    finish(s, "hosted")
             elif (
                 time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
                 or not capable(r["repo"], name, workers.get(s["where"], {}))
             ) and time.time() - r["start"] > 15:
-                # Only unclaimed automatic work may move between local machines.
-                if name in r.get("automatic", []):
-                    alternative = next(
-                        (
-                            h
-                            for h in PRODUCTS[r["repo"]]["stages"][name]["hosts"]
-                            if time.time() - workers.get(h, {}).get("seen", 0) <= 15
-                            and capable(r["repo"], name, workers[h])
-                        ),
-                        None,
+                alternative = route(
+                    r["repo"], name, workers, None, s.get("excluded", [])
+                )
+                if alternative:
+                    s.update(
+                        where=alternative,
+                        command=script(r["repo"], name, alternative),
+                        reason="other_local",
                     )
-                    if alternative:
-                        s.update(
-                            where=alternative,
-                            command=script(r["repo"], name, alternative),
-                            log=f"Reassigned from {s['where']} before execution",
-                        )
-                        continue
+                    continue
+                s["reason"] = "offline"
                 finish(
                     s,
                     "failed" if r.get("local_only") else "fallback",
@@ -211,6 +228,25 @@ class Engine:
                 if r["state"] == "cancelled":
                     state = "cancelled"
                 elif state == "infra":
+                    excluded = s.setdefault("excluded", [])
+                    excluded.append(h)
+                    alt = route(r["repo"], s["step"], self.workers, None, excluded)
+                    if alt:
+                        s["history"].append(
+                            {k: v for k, v in s.items() if k != "history"}
+                        )
+                        s.update(
+                            id=uid(),
+                            where=alt,
+                            command=script(r["repo"], s["step"], alt),
+                            reason="fetch",
+                            state="waiting",
+                            attempt=s["attempt"] + 1,
+                        )
+                        s.pop("start", None)
+                        self.save()
+                        return {"ack": result["id"]}
+                    s["reason"] = "fetch"
                     state = "failed" if r.get("local_only") else "fallback"
                     if state == "fallback":
                         s["where"] = PRODUCTS[r["repo"]]["fallback"]
@@ -259,10 +295,9 @@ class Engine:
                     and s["state"] == "waiting"
                 ):
                     s["command"] = s["command"].split(" ")[0] + (
-                        " --no-hand"
-                        if r.get("local_only")
-                        or PRODUCTS[r["repo"]]["adapter"] == "packages"
-                        else " --hand"
+                        " --prepare + node test/extension.mjs"
+                        if h == "windows" and s["step"] == "extension"
+                        else " --no-hand"
                     )
                     s.update(state="running", start=time.time())
                     self.save()
@@ -349,28 +384,28 @@ class Engine:
                 specs = PRODUCTS[repo]["stages"]
                 if set(cfg) - set(specs) - {"dry", "local_only"}:
                     raise ValueError("Unknown configuration")
-                automatic = []
+                reasons = {}
                 for k, spec in specs.items():
-                    if len(spec["hosts"]) > 1 and cfg.get(k) == "auto":
-                        cfg.pop(k)
-                    online = [
-                        h
-                        for h in spec["hosts"]
-                        if self.hosts()[h]["online"]
-                        and capable(repo, k, self.workers[h])
-                    ]
-                    if k not in cfg and len(spec["hosts"]) > 1 and op != "configure":
-                        automatic.append(k)
-                        cfg[k] = next(iter(online), PRODUCTS[repo]["fallback"])
-                    if (
-                        k in a.get("configuration", {})
-                        and k in cfg
-                        and cfg[k] != "github"
-                        and cfg[k] not in online
-                        and op != "get_release_plan"
-                    ):
-                        raise ValueError("Unavailable worker: " + k)
+                    pref = cfg.get(k)
+                    if pref == "auto" and len(spec["hosts"]) == 1:
+                        raise ValueError("Incompatible platform")
+                    host = route(repo, k, self.workers, pref)
+                    if op == "configure":
+                        if pref in ("auto", "github"):
+                            cfg.pop(k)
+                        continue
+                    if host:
+                        cfg[k] = host
+                        if pref in HOSTS and host != pref:
+                            reasons[k] = "other_local"
+                    elif mode == "local":
+                        raise ValueError("Local trial needs an available worker: " + k)
+                    else:
+                        cfg[k] = "github"
+                        reasons[k] = "offline"
                 steps = plan(repo, cfg)
+                for k, v in reasons.items():
+                    steps[k]["reason"] = v
                 if op == "get_release_plan":
                     return steps
                 if op == "configure" and web:
@@ -382,8 +417,11 @@ class Engine:
                 if op not in ("start_deploy", "verify_candidate"):
                     raise PermissionError()
                 r = new_run(p, cfg)
+                r["steps"] = steps
+                for item in steps.values():
+                    item["queued"] = r["start"]
                 r.update(
-                    automatic=automatic,
+                    routing=2,
                     mode=mode,
                     branch=a["branch"] if candidate_product else "main",
                     approved=mode == "release",
@@ -425,21 +463,21 @@ class Engine:
                         raise ValueError("Already active")
                 if not r["dry"] and not p["pending"]:
                     raise ValueError("Version already published")
-                if mode == "release":
-                    source = next(
-                        (
-                            x
-                            for x in reversed(list(runs.values()))
-                            if x["repo"] == repo
-                            and x.get("branch", "main") != "main"
-                            and x["version"] == r["version"]
-                            and x["state"] == "success"
-                            and x["steps"]["build"].get("artifacts")
-                        ),
-                        None,
-                    )
-                    if source:
-                        r["reuse_pending"] = source["id"]
+                if mode != "local":
+                    sources = [
+                        x["id"]
+                        for x in reversed(list(runs.values()))
+                        if x["repo"] == repo
+                        and x["dry"]
+                        and not x.get("local_only")
+                        and not x.get("reused")
+                        and x["version"] == r["version"]
+                        and x["state"] == "success"
+                        and x["steps"]["build"].get("artifacts")
+                    ]
+                    if sources:
+                        r["reuse_pending"] = sources[0]
+                        r["reuse_sources"] = sources
                 runs[r["id"]] = r
                 self.save()
                 return {"run_id": r["id"]}
@@ -472,6 +510,9 @@ class Engine:
                 if op == "get_error_log":
                     return dict(
                         repo=r["repo"],
+                        run_id=r["id"],
+                        step_id=s["step"],
+                        where=s["where"],
                         sha=r["sha"],
                         command=s["command"],
                         code=s.get("code"),
@@ -507,10 +548,7 @@ class Engine:
                 ):
                     s.pop(key, None)
                 s.update(id=uid(), attempt=s["attempt"] + 1, state="waiting", log="")
-                if (
-                    s["step"] == "build"
-                    and PRODUCTS[r["repo"]]["adapter"] == "packages"
-                ):
+                if s["step"] == "build":
                     # Local drafts are bound to this ID and may already have been consumed.
                     s["id"] = previous["id"]
                     if previous.get("remote"):
@@ -537,6 +575,22 @@ class Engine:
             reused=r.get("reused"),
             state=r["state"],
             dry=r["dry"],
+            measurements={
+                k: dict(
+                    where=s["where"],
+                    reason=s.get("reason"),
+                    seconds=round(s.get("end", time.time()) - s["start"], 2)
+                    if s.get("start")
+                    else 0,
+                    wait=round(
+                        s.get("start", s.get("end", time.time())) - s["queued"], 2
+                    )
+                    if s.get("queued")
+                    else None,
+                    jobs=s.get("jobs", []),
+                )
+                for k, s in r["steps"].items()
+            },
             locations={k: s["where"] for k, s in r["steps"].items()},
             artifacts={
                 k: s["artifact"] for k, s in r["steps"].items() if "artifact" in s
@@ -562,19 +616,37 @@ class Engine:
     def check_reuse(self, r):
         from .github import reusable
 
-        old = self.data["runs"][r["reuse_pending"]]
         try:
-            ok = reusable(r["repo"], r["sha"], old)
-        except Exception:
-            ok = False
+            old = next(
+                (
+                    x
+                    for sid in r.get("reuse_sources", [r["reuse_pending"]])
+                    if reusable(r["repo"], r["sha"], (x := self.data["runs"][sid]))
+                ),
+                None,
+            )
+        except Exception as exc:
+            with self.lock:
+                r["reuse_checks"] = r.get("reuse_checks", 0) + 1
+                b = r["steps"]["build"]
+                b["log"] = clean(exc)
+                if r["reuse_checks"] >= 3:
+                    finish(b, "failed", code=-1, uncertain=True)
+                    r.pop("reuse_pending", None)
+                    advance(r, self.workers)
+                else:
+                    r["reuse_after"] = time.time() + 15
+                self.pending.discard(r["id"])
+                self.save()
+            return
         with self.lock:
-            if ok and r["state"] == "running":
+            if old and r["state"] == "running":
                 r["reused"] = old["id"]
                 for k, s in r["steps"].items():
                     if k == "publish":
                         continue
                     src = old["steps"][k]
-                    for field in ("remote", "artifacts", "url"):
+                    for field in ("remote", "artifacts", "url", "artifact"):
                         if field in src:
                             s[field] = src[field]
                     s["where"] = src["where"]
@@ -594,7 +666,9 @@ class Engine:
             before = json.dumps(self.data)
             for r in self.data["runs"].values():
                 if r.get("reuse_pending") and r["state"] == "running":
-                    if r["id"] not in self.pending:
+                    if r["id"] not in self.pending and time.time() >= r.get(
+                        "reuse_after", 0
+                    ):
                         self.pending.add(r["id"])
                         threading.Thread(
                             target=self.check_reuse, args=(r,), daemon=True
