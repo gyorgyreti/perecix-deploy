@@ -18,7 +18,15 @@ class Profiles(unittest.TestCase):
         self.e = Engine(":memory:")
         self.addCleanup(self.e.db.close)
         self.sha = "a" * 40
-        self.caps = ["app", "notes", "safe", "capture", "android", "extension"]
+        self.caps = [
+            "app",
+            "notes",
+            "safe",
+            "capture",
+            "android",
+            "extension",
+            "chrome",
+        ]
         for repo in PRODUCTS:
             self.e.data["products"][repo] = dict(
                 repo=repo, sha=self.sha, version="1.0.0", pending=True
@@ -80,6 +88,19 @@ class Profiles(unittest.TestCase):
                         self.assertEqual(t["step"], "android")
                         self.assertNotIn("task", self.beat("windows"))
                         self.done("mac", t)
+                    if "chrome" in spec["stages"]:
+                        t = self.beat("mac")["task"]
+                        self.assertEqual(t["step"], "chrome")
+                        self.beat(
+                            "mac",
+                            {
+                                "id": t["id"],
+                                "state": "success",
+                                "tested": self.sha,
+                                "code": 0,
+                            },
+                        )
+                        self.assertNotIn("artifact", r["steps"]["chrome"])
                     self.assertNotIn("task", self.beat("mac"))
                     if mode == "trial":
                         if spec["local"]:
@@ -98,6 +119,74 @@ class Profiles(unittest.TestCase):
                     advance(r, self.e.workers)
                     self.assertEqual(r["steps"]["publish"]["state"], "skipped")
                     self.assertEqual(r["state"], "success")
+
+    def test_chrome_failure_blocks_publication(self):
+        r = self.start("perecix-safe", mode="release", version="1.0.0")
+        for k in ("mac", "windows", "android"):
+            finish(r["steps"][k], "success")
+        t = self.beat("mac")["task"]
+        self.assertEqual(t["step"], "chrome")
+        self.beat(
+            "mac",
+            {"id": t["id"], "state": "failed", "log": "Pairing failed", "code": 1},
+        )
+        with patch("deploy.engine.threading.Thread") as thread:
+            self.e.tick()
+            thread.assert_not_called()
+        self.assertEqual(r["state"], "failed")
+        self.assertEqual(r["steps"]["chrome"]["where"], "mac")
+        self.assertEqual(r["steps"]["publish"]["state"], "waiting")
+
+    def test_chrome_fallback(self):
+        self.caps.remove("chrome")
+        self.beat("mac")
+        with self.assertRaises(ValueError):
+            self.start("perecix-safe", mode="local")
+        r = self.start("perecix-safe", mode="trial")
+        s = r["steps"]["chrome"]
+        with patch("deploy.engine.threading.Thread") as thread:
+            self.e.tick()
+            thread.return_value.start.assert_called_once()
+        self.assertEqual(s["where"], "github")
+        self.assertEqual(r["steps"]["build"]["state"], "waiting")
+        ref = "deploy-chrome-" + s["id"]
+        result = {
+            "head_branch": ref,
+            "head_sha": self.sha,
+            "id": 2,
+            "html_url": "test",
+            "conclusion": "success",
+        }
+        with patch(
+            "deploy.github.api",
+            side_effect=[
+                [],
+                {},
+                {},
+                {"workflow_runs": [result]},
+                result,
+                {
+                    "jobs": [
+                        {
+                            "name": "chrome",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "started_at": "",
+                            "completed_at": "",
+                        }
+                    ]
+                },
+                {"object": {"sha": self.sha}},
+                {},
+            ],
+        ) as api:
+            self.e.remote(r, s)
+            self.assertEqual(
+                api.call_args_list[2].args[1],
+                "actions/workflows/test-safe-chrome.yml/dispatches",
+            )
+        self.assertEqual(s["state"], "success")
+        self.assertNotIn("artifact", s)
 
     def test_auto_setting(self):
         repo = "perecix-notes"
@@ -216,10 +305,13 @@ class Profiles(unittest.TestCase):
 
     def test_inputs(self):
         for repo, spec in PRODUCTS.items():
-            names = {s["outputs"][0] for s in spec["stages"].values()}
+            names = {s["outputs"][0] for s in spec["stages"].values() if s["outputs"]}
             self.assertTrue(complete(repo, names))
             self.assertFalse(complete(repo, names - {next(iter(names))}))
             for k, stage in spec["stages"].items():
+                if stage.get("workflow"):
+                    self.assertFalse(stage["files"] or stage["outputs"])
+                    continue
                 with TemporaryDirectory() as tmp:
                     source = Path(tmp)
                     out = source / "out"

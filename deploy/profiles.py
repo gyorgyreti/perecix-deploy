@@ -77,6 +77,16 @@ PRODUCTS = {
     ),
 }
 
+# Windows registration writes HKCU even with a disposable user-data directory.
+PRODUCTS["perecix-safe"]["stages"]["chrome"] = {
+    "hosts": ["mac"],
+    "script": "app/test/chrome.sh",
+    "needs": [],
+    "files": [],
+    "outputs": [],
+    "workflow": "test-safe-chrome",
+}
+
 
 def build_root():
     return Path(os.environ.get("PERECIX_BUILD", Path.home() / ".perecix-build"))
@@ -94,6 +104,8 @@ def capabilities(host):
     caps = ["git", "build-here", "capture", "app"]
     if chrome_path(host).is_file():
         caps.append("extension")
+        if not win:
+            caps.append("chrome")
     if (root / "google_client.json").is_file():
         caps += ["safe", "notes"]
         required = [
@@ -122,7 +134,7 @@ def chrome_path(host):
 def capable(repo, k, w):
     caps = w.get("capabilities", [])
     return repo.removeprefix("perecix-") in caps and (
-        k not in ("android", "extension") or k in caps
+        k not in ("android", "extension", "chrome") or k in caps
     )
 
 

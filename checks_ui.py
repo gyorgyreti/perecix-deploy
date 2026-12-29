@@ -42,6 +42,11 @@ with sync_playwright() as pw:
     assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid===''")
     baseline = page.locator("#hostsTitle").bounding_box()["y"]
     assert page.inner_text("#notice") == "Kiadásra vár"
+    page.set_default_timeout(3000)
+    assert not page.locator(".node").count()
+    page.click("#plan")
+    assert page.locator("#canvas").is_visible()
+    page.click("#closeRun")
     page.on("dialog", lambda d: d.accept())
     page.click("#start")
     assert js(
@@ -54,7 +59,7 @@ with sync_playwright() as pw:
     s.update(state="running", start=time.time(), log="line\n" * 150)
     send()
     assert page.locator("#banner.running").count() == 1
-    assert not page.locator("#action button").count()
+    assert not page.locator("#action button,#trials,#test,#local").count()
     assert "Windows" in page.inner_text("#revision")
     clock = page.inner_text("#action strong")
     assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
@@ -122,8 +127,24 @@ with sync_playwright() as pw:
     live["steps"]["publish"].update(state="success", verifying=False)
     p.update(latest="v1.5.2", pending=False)
     send()
-    assert "✓" in page.inner_text("#notice") and not page.locator("#start").count()
-    assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
+    assert not page.locator("#banner").is_visible()
+    assert not page.locator(".node").count()
+    assert "1.5.2" in page.inner_text("#context")
+    page.click("#trials")
+    assert page.locator("#test").is_visible() and page.locator("#local").is_visible()
+    page.keyboard.press("Escape")
+    page.click('[data-tab="3"]')
+    assert (
+        page.locator("#view th").count()
+        == page.locator("#view tr").last.locator("td").count()
+    )
+    page.click('#view [data-run="demo"]')
+    assert page.locator("#canvas").is_visible()
+    page.click('[data-tab="1"]')
+    assert page.locator("#view th").count() == 5
+    page.click('[data-tab="2"]')
+    assert "more" in page.inner_text("#matches")
+    page.click("#closeRun")
     p.update(version="1.5.3", sha="b" * 40, pending=True)
     trial = new_run(p, {})
     trial.update(state="success", end=time.time())
@@ -153,7 +174,7 @@ with sync_playwright() as pw:
             online=True,
             capabilities=["app", "notes", "safe", "capture"]
             + ["extension"]
-            + (["android"] if h == "mac" else []),
+            + (["android", "chrome"] if h == "mac" else []),
         )
         for h in ["mac", "windows"]
     }
@@ -161,6 +182,7 @@ with sync_playwright() as pw:
         data["products"][name] = {**p, "repo": name}
         send()
         page.select_option("#repo", name)
+        page.click("#plan")
         assert page.locator(".node").count() == len(spec["stages"]) + 3
         assert page.locator(".links path").count() == 2 * len(spec["stages"]) + 1
         page.click('[data-tab="4"]')
@@ -170,6 +192,22 @@ with sync_playwright() as pw:
                 "mac",
             ]
         page.click('[data-tab="0"]')
+        if name == "perecix-safe":
+            assert "Mac" in page.inner_text("#node-chrome")
+            old = new_run(data["products"][name], {})
+            del old["steps"]["chrome"]
+            old["steps"]["build"]["needs"].remove("chrome")
+            old.update(state="success", end=time.time())
+            data["runs"][old["id"]] = old
+            send()
+            page.click('[data-tab="3"]')
+            assert page.locator("#view td").nth(7).inner_text() == "—"
+            page.click("#view [data-run]")
+            assert not page.locator("#node-chrome").count()
+            page.click('[data-tab="1"]')
+            assert (
+                "—" in page.locator("#view tr").filter(has_text="Chrome").inner_text()
+            )
         assert not errors, errors
     browser.close()
     print("UI checks passed")

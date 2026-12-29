@@ -143,6 +143,13 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     if not re.fullmatch("[a-f0-9]{32}", task["batch"]):
         raise ValueError("Invalid batch")
     file = script(repo, k, host)
+    if k == "chrome":
+        if not chrome_path(host).is_file():
+            return dict(state="infra", code=-1, log="Google Chrome unavailable")
+        env["PERECIX_BUILD"] = str(build_root().resolve())
+        report("Safe · Chrome extension, native bridge, pairing, autofill and lock")
+        failure = invoke([bash, file], path, env, stop, report)
+        return failure or {"state": "success", "code": 0, "tested": task["sha"]}
     if cfg["mobile"] and "PERECIX_PART" not in (path / file).read_text(encoding="utf8"):
         raise ValueError("Requires a split build script")
     if "inputs.local" not in (path / ".github/workflows/build.yml").read_text(

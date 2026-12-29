@@ -45,6 +45,10 @@ def plan(repo, config):
             spec["needs"],
             profile["build"] if host == "github" else script(repo, k, host),
         )
+        if spec.get("workflow"):
+            stages[k]["workflow"] = spec["workflow"]
+            if host == "github":
+                stages[k]["command"] = spec["workflow"] + ".yml"
     stages["build"] = step("build", "github", list(stages), profile["build"])
     stages["publish"] = step("publish", "github", ["build"], profile["publish"])
     return stages
@@ -106,7 +110,8 @@ def advance(r, workers):
                         reason="other_local",
                     )
                 else:
-                    finish(s, "hosted")
+                    if not s.get("workflow"):
+                        finish(s, "hosted")
             elif (
                 time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
                 or not capable(r["repo"], name, workers.get(s["where"], {}))
@@ -122,6 +127,9 @@ def advance(r, workers):
                     )
                     continue
                 s["reason"] = "offline"
+                if s.get("workflow") and not r.get("local_only"):
+                    s.update(where="github", command=s["workflow"] + ".yml")
+                    continue
                 finish(
                     s,
                     "failed" if r.get("local_only") else "fallback",
@@ -314,6 +322,19 @@ class Engine:
                     state = "failed" if r.get("local_only") else "fallback"
                     if state == "fallback":
                         s["where"] = PRODUCTS[r["repo"]]["fallback"]
+                        if s.get("workflow"):
+                            s.update(
+                                command=s["workflow"] + ".yml",
+                                state="waiting",
+                                id=uid(),
+                            )
+                            s.pop("start", None)
+                            self.save()
+                            return {"ack": result["id"]}
+                elif state == "success" and s.get("workflow"):
+                    if result.get("tested") != r["sha"] or result.get("code") != 0:
+                        state = "failed"
+                        s["log"] = "Missing Chrome test evidence"
                 elif state == "success":
                     a = result.get("artifact", {})
                     if (
@@ -361,6 +382,8 @@ class Engine:
                     s["command"] = s["command"].split(" ")[0] + (
                         " --prepare + node test/extension.mjs"
                         if h == "windows" and s["step"] == "extension"
+                        else ""
+                        if s.get("workflow")
                         else " --no-hand"
                     )
                     s.update(state="running", start=time.time())
@@ -765,8 +788,11 @@ class Engine:
                         ).start()
                     continue
                 advance(r, self.workers)
-                for k in ("build", "publish"):
-                    s = r["steps"][k]
+                for k, s in r["steps"].items():
+                    if k not in ("build", "publish") and not (
+                        s.get("workflow") and s["where"] == "github"
+                    ):
+                        continue
                     if (
                         s["state"] == "waiting"
                         and r["state"] == "running"
@@ -774,7 +800,7 @@ class Engine:
                             r["steps"][p]["state"] in ("success", "fallback", "hosted")
                             for p in s["needs"]
                         )
-                        and (k == "build" or r.get("approved"))
+                        and (k != "publish" or r.get("approved"))
                     ):
                         s.update(state="running", start=time.time())
                         self.save()

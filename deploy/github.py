@@ -80,7 +80,11 @@ def candidate(repo, branch, sha):
 def complete(repo, names):
     profile = PRODUCTS[repo]
     return (
-        all(set(s["outputs"]) & names for s in profile["stages"].values())
+        all(
+            set(s["outputs"]) & names
+            for s in profile["stages"].values()
+            if not s.get("workflow")
+        )
         and set(profile.get("extra", [])) <= names
     )
 
@@ -97,6 +101,11 @@ def reusable(repo, sha, old):
         or old["repo"] != repo
         or old["state"] != "success"
         or build["state"] != "success"
+        or any(
+            old["steps"].get(k, {}).get("state") != "success"
+            for k, spec in PRODUCTS[repo]["stages"].items()
+            if spec.get("workflow")
+        )
         or tree(sha) != tree(old["sha"])
     ):
         return False
@@ -141,8 +150,11 @@ def reusable(repo, sha, old):
 def reconcile(engine, r, s):
     repo, sha = r["repo"], r["sha"]
     publish = s["step"] == "publish"
-    workflow = "release" if publish else "build"
+    check = s.get("workflow")
+    workflow = check or ("release" if publish else "build")
     ref = "v" + r["version"] if publish else build_ref(r)
+    if check:
+        ref = "deploy-chrome-" + s["id"]
     if r["state"] == "cancelled" and not s.get("intent"):
         with engine.lock:
             finish(s, "cancelled")
@@ -186,6 +198,8 @@ def reconcile(engine, r, s):
                 ref=ref,
                 **{"inputs[build_id]": build_id},
             )
+        elif check:
+            api(repo, f"actions/workflows/{workflow}.yml/dispatches", "POST", ref=ref)
         else:
             local = {
                 k: r["steps"][k]["artifact"]["sha256"]
@@ -308,7 +322,14 @@ def reconcile(engine, r, s):
         state = "cancelled"
     extra = ""
     if state == "success":
-        if publish:
+        if check:
+            if not any(
+                j["name"] == "chrome" and j["conclusion"] == "success" for j in jobs
+            ):
+                state, extra = "failed", "Missing Chrome test evidence"
+            else:
+                extra = "Safe Chrome integration passed"
+        elif publish:
             from .publication import publish as publish_signed
 
             try:
