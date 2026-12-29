@@ -8,7 +8,7 @@ import re
 import shutil
 
 from .base import OWNER, api, run
-from .profiles import PRODUCTS, build_root, script
+from .profiles import PRODUCTS, build_root, chrome_path, script
 
 
 def digest(file):
@@ -58,8 +58,6 @@ def collect(task, source, out, key):
 
 
 def valid_manifest(repo, info):
-    if PRODUCTS[repo]["adapter"] == "capture":
-        return True
     manifest = dict(info)
     sha = manifest.pop("sha256", None)
     if sha != hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest():
@@ -134,7 +132,7 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     file = script(repo, k, host)
     if cfg["mobile"] and "PERECIX_PART" not in (path / file).read_text(encoding="utf8"):
         raise ValueError("Requires a split build script")
-    if "input-$id-$part" not in (path / ".github/workflows/build.yml").read_text(
+    if "inputs.local" not in (path / ".github/workflows/build.yml").read_text(
         encoding="utf8"
     ):
         raise ValueError("Missing package receiver")
@@ -161,12 +159,23 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
             d = home / name
             d.mkdir()
             env[name] = str(d)
+    source = root / repo / "out"
+    if k == "extension":
+        env["CHROME"] = str(chrome_path(host))
+        source = home / "out"
+    elif cfg["adapter"] == "capture":
+        env["CAPTURE_RUN"] = task["id"]
+        parallel = root / repo / ("parallel-" + host)
+        before = set(parallel.glob("run.*/ready.json"))
     report("Isolated " + k + " build and tests")
     failure = invoke([bash, file, "--no-hand"], path, env, stop, report)
     if failure:
         return failure
     out = home / "packages"
-    info = collect(task, root / repo / "out", out, key)
+    if cfg["adapter"] == "capture" and k != "extension":
+        (ready,) = set(parallel.glob("run.*/ready.json")) - before
+        source = ready.parent
+    info = collect(task, source, out, key)
     if stop.is_set():
         return dict(state="cancelled")
     if not task.get("local_only"):

@@ -1,6 +1,5 @@
 """Only fixed commands from a trusted source revision are allowed."""
 
-import hashlib
 import json
 import os
 import platform
@@ -16,7 +15,7 @@ from pathlib import Path
 
 from websockets.sync.client import connect
 
-from .base import HOME, OWNER, PORT, PRODUCTS, api, clean, run, tls
+from .base import HOME, OWNER, PORT, PRODUCTS, clean, run, tls
 from .packages import execute_packages
 from .profiles import capabilities
 
@@ -111,11 +110,6 @@ def execute(task, host, stop, report):
         if os.name == "nt"
         else "/bin/bash"
     )
-    command = [
-        bash,
-        ".github/scripts/build-here.sh",
-        "--no-hand" if task.get("local_only") else "--hand",
-    ]
     env = {
         k: v
         for k, v in os.environ.items()
@@ -131,95 +125,7 @@ def execute(task, host, stop, report):
             )
         )
     }
-    if PRODUCTS[repo]["adapter"] == "packages":
-        return execute_packages(task, host, stop, report, bash, path, env, invoke)
-    env["CAPTURE_RUN"] = task["id"]
-    root = (
-        Path(env.get("PERECIX_BUILD", Path.home() / ".perecix-build"))
-        / repo
-        / ("parallel-" + host)
-    )
-    # A previous interrupted handoff may have finished uploading. Reuse it only
-    # when the local manifest, exact revision and every uploaded digest match.
-    key = run(bash, ".github/scripts/tested.sh", "key", cwd=path)
-    name = "capture-setup.exe" if host == "windows" else "perecix-capture"
-    tag = f"local-capture-{host}-{key}"
-
-    def staged():
-        return [
-            x
-            for x in api(repo, "releases?per_page=100")
-            if x["draft"] and x["tag_name"] == tag
-        ]
-
-    def verified(manifest, drafts):
-        info = json.loads(manifest.read_bytes())
-        if info.get("commit") != sha:
-            return None
-        payload = manifest.parent / name
-        if not payload.exists():
-            return None
-        digest = hashlib.sha256(payload.read_bytes()).hexdigest()
-        if info != {
-            "key": key,
-            "commit": sha,
-            "platform": host,
-            "file": name,
-            "sha256": digest,
-        }:
-            return None
-        if drafts is not None:
-            if len(drafts) != 1:
-                return None
-            checks = manifest.parent / "checks.json"
-            files = [name, "ready.json"]
-            if (path / ".github/scripts/local-tests.py").exists():
-                if not checks.exists():
-                    return None
-                check = json.loads(checks.read_bytes())
-                if (check["commit"], check["key"], check["platform"]) != (
-                    sha,
-                    key,
-                    host,
-                ):
-                    return None
-                files += ["checks.json"] + [
-                    f + (".exe" if host == "windows" else "")
-                    for f in ("drive", "record")
-                ]
-            expected = {
-                f: "sha256:"
-                + hashlib.sha256((manifest.parent / f).read_bytes()).hexdigest()
-                for f in files
-            }
-            got = {
-                a["name"]: a.get("digest")
-                for a in drafts[0]["assets"]
-                if a["state"] == "uploaded"
-            }
-            if got != expected:
-                return None
-        return info
-
-    before = set(root.glob("run.*/ready.json"))
-    if command[-1] == "--hand":
-        drafts = staged()
-        if drafts:
-            for manifest in before:
-                if info := verified(manifest, drafts):
-                    report("Verified staged input for " + sha)
-                    return dict(state="success", code=0, artifact=info)
-            raise ValueError(
-                "Existing draft is incomplete or inconsistent. Inspect it before retry."
-            )
-    failure = invoke(command, path, env, stop, report)
-    if failure:
-        return failure
-    drafts = staged() if command[-1] == "--hand" else None
-    for manifest in set(root.glob("run.*/ready.json")) - before:
-        if info := verified(manifest, drafts):
-            return dict(state="success", code=0, artifact=info)
-    raise ValueError("Missing or inconsistent artifact manifest")
+    return execute_packages(task, host, stop, report, bash, path, env, invoke)
 
 
 def worker(address, listen=False):

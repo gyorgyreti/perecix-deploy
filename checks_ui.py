@@ -80,6 +80,8 @@ with sync_playwright() as pw:
         send()
         page.wait_for_timeout(200)
         assert page.inner_text(".selected small") == "00:00.3"
+        if state == "failed":
+            assert page.locator("#copyIssue").count() == 1
     page.keyboard.press("Escape")
     for tab in [1, 2, 3, 4, 0]:
         page.click(f'[data-tab="{tab}"]')
@@ -98,6 +100,7 @@ with sync_playwright() as pw:
         h: dict(
             online=True,
             capabilities=["app", "notes", "safe", "capture"]
+            + ["extension"]
             + (["android"] if h == "mac" else []),
         )
         for h in ["mac", "windows"]
@@ -113,7 +116,6 @@ with sync_playwright() as pw:
             assert js("Array.from($('host-android').options,x=>x.value)") == [
                 "auto",
                 "mac",
-                "github",
             ]
         page.click('[data-tab="0"]')
         assert not errors, errors

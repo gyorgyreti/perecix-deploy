@@ -41,7 +41,7 @@ document.body.classList.toggle('dark',localStorage.theme=='dark'||(!localStorage
 $('lang').textContent=en?'HU':'EN'
 $('lang').onclick=()=>{localStorage.lang=en?'hu':'en';location.reload()}
 $('theme').onclick=()=>{localStorage.theme=document.body.classList.toggle('dark')?'dark':'light'}
-const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Build és tesztek','Build and tests'),publish:T('Aláírás és kiadás','Sign and publish')}
+const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
 let D,repo='',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
 const prod=()=>D.products[repo],current=()=>D.runs[rid],historyFor=()=>Object.values(D.runs).filter(x=>x.repo==repo).reverse()
 async function api(op,args){
@@ -116,19 +116,20 @@ function choices(k){
  const hosts=profile().stages[k]?.hosts||[]
  return hosts.filter(h=>{
   const w=D.workers[h]
-  return w?.online&&w.capabilities.includes(repo.slice(8))&&(k!=='android'||w.capabilities.includes('android'))
+  return w?.online&&w.capabilities.includes(repo.slice(8))&&(!['android','extension'].includes(k)||w.capabilities.includes(k))
  }).concat('github')
 }
 function hostOptions(k){
- const options=choices(k)
+ const options=choices(k).filter(x=>x!=='github')
  if(profile().stages[k]?.hosts.length>1)options.unshift('auto')
+ if(!options.length)options.push('github')
  const chosen=options.includes(settings()[k])?settings()[k]:options[0]
  return options.map(x=>'<option value="'+x+'" '+(x===chosen?'selected':'')+'>'+(x==='auto'?T('Automatikus','Automatic'):names[x])+'</option>').join('')
 }
 function previewPlan(){
  const p=profile(),keys=platforms()
  return Object.fromEntries([...keys,'build','publish'].map(k=>{
-  const stage=p.stages[k],where=settings()[k]||(stage?.hosts.length===1?stage.hosts[0]:choices(k)[0])
+  const stage=p.stages[k],where=choices(k).find(x=>x!=='github'&&x===settings()[k])||choices(k)[0]
   return [k,{step:k,state:'waiting',where,command:p[k]||(where==='github'?p.build:stage.script||p.stages[where].script),needs:stage?.needs||(k==='publish'?['build']:keys)}]
  }))
 }
@@ -165,7 +166,7 @@ function draw(){
   node.classList.toggle('selected',step===k)
   const clock=node.querySelector('small'),key=[s.start,s.end].join('/')
   if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
-  const short=current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
+  const short=s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
   label('info-'+k,(k=='source'?'':names[s.where]+' · ')+(short||''))
  }
  const scale=zoom||Math.max(.73,Math.min(1,($('view').clientWidth-8)/1020))
@@ -195,7 +196,7 @@ function inspect(k,refresh=false){
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
  patch($('detail'),'<p>'+E(names[s.where])+' · '+status[disconnected(s)?'offline':s.state]+'</p>'+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':s.state==='fallback'?'<p class="route">'+T('A helyi gép vagy a forrás nem volt elérhető. A GitHub végzi ezt a lépést.','Worker or source unavailable. GitHub handles this step.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
- $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
+ $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,k,s.where,s.reason||'',s.remote||'',s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
  if($('retry'))$('retry').onclick=async()=>{await api('retry_step',{run_id:rid,step_id:k});$('modal').close()}
  }
  if(!refresh)$('modal').showModal()
@@ -221,6 +222,11 @@ function render(){
  $('zoom').classList.toggle('hidden',tab!=0)
  plan=r?.steps||previewPlan()
  let items=Object.values(plan)
+ let issue=$('issue')
+ if(!issue){issue=document.createElement('div');issue.id='issue';$('band').after(issue)}
+ const failure=items.find(s=>s.state==='failed')
+ patch(issue,r&&failure?'<div class="panel" style="border-left:4px solid var(--red);overflow-wrap:anywhere"><b>'+T('Hibajegy','Failure')+' · '+E(titles[failure.step])+' · '+E(names[failure.where])+'</b><p>SHA '+E(r.sha)+' · Run ID '+E(r.id)+'</p><button data-step="'+E(failure.step)+'">'+T('Hibanapló','View error')+'</button> <button id="copyIssue">'+T('Diagnosztika másolása','Copy diagnostics')+'</button></div>':'')
+ if($('copyIssue'))$('copyIssue').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,failure.step,failure.where,failure.remote||'',failure.command,failure.code,failure.log].join('\n'))
  if(!tab)draw()
  else if(tab==1){
  const scale=Math.max(1,...items.map(s=>(s.end||now)-(r?.start||now)))
@@ -236,7 +242,7 @@ function render(){
  const key=repo+p.sha+JSON.stringify([settings(),hosts.map(choices)])
  if($('preferences')?.dataset.key!==key){
  const pending=Object.fromEntries(hosts.filter(k=>$('host-'+k)?.dataset.edited).map(k=>[k,$('host-'+k).value]))
- patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+(hosts.some(k=>profile().stages[k].hosts.length>1)?'<p class="route">'+T('Az automatikus Android-feladat egyetlen elérhető gépen fut. Ha egyik gép sem alkalmas, a teljes próbánál és kiadásnál a GitHub veszi át.','Automatic Android routing picks one available machine. If neither is eligible, full trials and releases use GitHub.')+'</p>':'')+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
+ patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+(hosts.includes('android')?'<p class="route">'+T('Az automatikus Android-feladat egyetlen elérhető gépen fut. Ha egyik gép sem alkalmas, a teljes próbánál és kiadásnál a GitHub veszi át.','Automatic Android routing picks one available machine. If neither is eligible, full trials and releases use GitHub.')+'</p>':'')+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
  $('preferences').dataset.key=key
  for(const k of hosts){
   const el=$('host-'+k)
@@ -252,8 +258,8 @@ function render(){
  $('fresh').textContent='SSE · '+new Date().toLocaleTimeString()
  patch($('portfolio'),Object.values(D.products).map(p=>'<button data-repo="'+p.repo+'" class="entry row" style="background:transparent"><b>'+p.repo+'</b><span>main · '+p.version+'</span><span class="mono">'+p.sha.slice(0,8)+'</span><span class="tag">'+(p.pending?T('Kiadásra vár','Pending'):T('Kiadva','Released'))+'</span><small>'+E(p.latest)+'</small></button>').join(''))
  if(!tab&&r?.steps.build.jobs?.length){
- const jobs=r.steps.build.jobs
- patch($('jobs'),'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote)+' ↗</a></div>'+jobs.map(j=>'<button class="entry row" data-step="build"><span>'+E(j.name)+'</span><small>'+E(j.phase)+'</small><span style="color:'+color(j.status=='in_progress'?'running':j.status=='failure'?'failed':j.status)+'">'+E(j.status)+'</span></button>').join('')+'</div>')
+ const jobs=r.steps.build.jobs.filter(j=>j.status!=='skipped')
+ patch($('jobs'),'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote)+' ↗</a></div>'+jobs.map(j=>'<button class="entry row" data-step="build"><span>'+E(j.name)+'</span><small>'+E([j.runner||j.labels?.join(' '),j.phase,j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):''].filter(Boolean).join(' · '))+'</small><span style="color:'+color(j.status=='in_progress'?'running':j.status=='failure'?'failed':j.status)+'">'+E(j.status)+'</span></button>').join('')+'</div>')
  }else patch($('jobs'),'')
  if($('modal').open&&step&&r)inspect(step,true)
 }

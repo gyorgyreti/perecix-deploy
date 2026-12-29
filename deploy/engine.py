@@ -67,6 +67,22 @@ def new_run(product, config):
     )
 
 
+def route(repo, name, workers, preferred, exclude=()):
+    hosts = PRODUCTS[repo]["stages"][name]["hosts"]
+    if preferred not in [*hosts, "auto", "github", None]:
+        raise ValueError("Incompatible platform")
+    return next(
+        (
+            h
+            for h in sorted(hosts, key=lambda h: h != preferred)
+            if h not in exclude
+            and time.time() - workers.get(h, {}).get("seen", 0) < 15
+            and capable(repo, name, workers[h])
+        ),
+        None,
+    )
+
+
 def advance(r, workers):
     steps = r["steps"]
     if r["state"] != "running":
@@ -86,24 +102,17 @@ def advance(r, workers):
                 time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
                 or not capable(r["repo"], name, workers.get(s["where"], {}))
             ) and time.time() - r["start"] > 15:
-                # Only unclaimed automatic work may move between local machines.
-                if name in r.get("automatic", []):
-                    alternative = next(
-                        (
-                            h
-                            for h in PRODUCTS[r["repo"]]["stages"][name]["hosts"]
-                            if time.time() - workers.get(h, {}).get("seen", 0) <= 15
-                            and capable(r["repo"], name, workers[h])
-                        ),
-                        None,
+                alternative = route(
+                    r["repo"], name, workers, None, s.get("excluded", [])
+                )
+                if alternative:
+                    s.update(
+                        where=alternative,
+                        command=script(r["repo"], name, alternative),
+                        reason="other_local",
                     )
-                    if alternative:
-                        s.update(
-                            where=alternative,
-                            command=script(r["repo"], name, alternative),
-                            log=f"Reassigned from {s['where']} before execution",
-                        )
-                        continue
+                    continue
+                s["reason"] = "offline"
                 finish(
                     s,
                     "failed" if r.get("local_only") else "fallback",
@@ -211,6 +220,25 @@ class Engine:
                 if r["state"] == "cancelled":
                     state = "cancelled"
                 elif state == "infra":
+                    excluded = s.setdefault("excluded", [])
+                    excluded.append(h)
+                    alt = route(r["repo"], s["step"], self.workers, None, excluded)
+                    if alt:
+                        s["history"].append(
+                            {k: v for k, v in s.items() if k != "history"}
+                        )
+                        s.update(
+                            id=uid(),
+                            where=alt,
+                            command=script(r["repo"], s["step"], alt),
+                            reason="fetch",
+                            state="waiting",
+                            attempt=s["attempt"] + 1,
+                        )
+                        s.pop("start", None)
+                        self.save()
+                        return {"ack": result["id"]}
+                    s["reason"] = "fetch"
                     state = "failed" if r.get("local_only") else "fallback"
                     if state == "fallback":
                         s["where"] = PRODUCTS[r["repo"]]["fallback"]
@@ -258,12 +286,7 @@ class Engine:
                     and s["where"] == h
                     and s["state"] == "waiting"
                 ):
-                    s["command"] = s["command"].split(" ")[0] + (
-                        " --no-hand"
-                        if r.get("local_only")
-                        or PRODUCTS[r["repo"]]["adapter"] == "packages"
-                        else " --hand"
-                    )
+                    s["command"] = s["command"].split(" ")[0] + " --no-hand"
                     s.update(state="running", start=time.time())
                     self.save()
                     return {"task": self.task(r, s)}
@@ -349,28 +372,28 @@ class Engine:
                 specs = PRODUCTS[repo]["stages"]
                 if set(cfg) - set(specs) - {"dry", "local_only"}:
                     raise ValueError("Unknown configuration")
-                automatic = []
+                reasons = {}
                 for k, spec in specs.items():
-                    if len(spec["hosts"]) > 1 and cfg.get(k) == "auto":
-                        cfg.pop(k)
-                    online = [
-                        h
-                        for h in spec["hosts"]
-                        if self.hosts()[h]["online"]
-                        and capable(repo, k, self.workers[h])
-                    ]
-                    if k not in cfg and len(spec["hosts"]) > 1 and op != "configure":
-                        automatic.append(k)
-                        cfg[k] = next(iter(online), PRODUCTS[repo]["fallback"])
-                    if (
-                        k in a.get("configuration", {})
-                        and k in cfg
-                        and cfg[k] != "github"
-                        and cfg[k] not in online
-                        and op != "get_release_plan"
-                    ):
-                        raise ValueError("Unavailable worker: " + k)
+                    pref = cfg.get(k)
+                    if pref == "auto" and len(spec["hosts"]) == 1:
+                        raise ValueError("Incompatible platform")
+                    host = route(repo, k, self.workers, pref)
+                    if op == "configure":
+                        if pref in ("auto", "github"):
+                            cfg.pop(k)
+                        continue
+                    if host:
+                        cfg[k] = host
+                        if pref in HOSTS and host != pref:
+                            reasons[k] = "other_local"
+                    elif mode == "local":
+                        raise ValueError("Local trial needs an available worker: " + k)
+                    else:
+                        cfg[k] = "github"
+                        reasons[k] = "offline"
                 steps = plan(repo, cfg)
+                for k, v in reasons.items():
+                    steps[k]["reason"] = v
                 if op == "get_release_plan":
                     return steps
                 if op == "configure" and web:
@@ -382,8 +405,11 @@ class Engine:
                 if op not in ("start_deploy", "verify_candidate"):
                     raise PermissionError()
                 r = new_run(p, cfg)
+                r["steps"] = steps
+                for item in steps.values():
+                    item["queued"] = r["start"]
                 r.update(
-                    automatic=automatic,
+                    routing=2,
                     mode=mode,
                     branch=a["branch"] if candidate_product else "main",
                     approved=mode == "release",
@@ -425,13 +451,14 @@ class Engine:
                         raise ValueError("Already active")
                 if not r["dry"] and not p["pending"]:
                     raise ValueError("Version already published")
-                if mode == "release":
+                if mode != "local":
                     source = next(
                         (
                             x
                             for x in reversed(list(runs.values()))
                             if x["repo"] == repo
-                            and x.get("branch", "main") != "main"
+                            and x["dry"]
+                            and not x.get("local_only")
                             and x["version"] == r["version"]
                             and x["state"] == "success"
                             and x["steps"]["build"].get("artifacts")
@@ -472,6 +499,9 @@ class Engine:
                 if op == "get_error_log":
                     return dict(
                         repo=r["repo"],
+                        run_id=r["id"],
+                        step_id=s["step"],
+                        where=s["where"],
                         sha=r["sha"],
                         command=s["command"],
                         code=s.get("code"),
@@ -507,10 +537,7 @@ class Engine:
                 ):
                     s.pop(key, None)
                 s.update(id=uid(), attempt=s["attempt"] + 1, state="waiting", log="")
-                if (
-                    s["step"] == "build"
-                    and PRODUCTS[r["repo"]]["adapter"] == "packages"
-                ):
+                if s["step"] == "build":
                     # Local drafts are bound to this ID and may already have been consumed.
                     s["id"] = previous["id"]
                     if previous.get("remote"):
@@ -537,6 +564,22 @@ class Engine:
             reused=r.get("reused"),
             state=r["state"],
             dry=r["dry"],
+            measurements={
+                k: dict(
+                    where=s["where"],
+                    reason=s.get("reason"),
+                    seconds=round(s.get("end", time.time()) - s["start"], 2)
+                    if s.get("start")
+                    else 0,
+                    wait=round(
+                        s.get("start", s.get("end", time.time())) - s["queued"], 2
+                    )
+                    if s.get("queued")
+                    else None,
+                    jobs=s.get("jobs", []),
+                )
+                for k, s in r["steps"].items()
+            },
             locations={k: s["where"] for k, s in r["steps"].items()},
             artifacts={
                 k: s["artifact"] for k, s in r["steps"].items() if "artifact" in s
@@ -574,7 +617,7 @@ class Engine:
                     if k == "publish":
                         continue
                     src = old["steps"][k]
-                    for field in ("remote", "artifacts", "url"):
+                    for field in ("remote", "artifacts", "url", "artifact"):
                         if field in src:
                             s[field] = src[field]
                     s["where"] = src["where"]
