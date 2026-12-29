@@ -16,6 +16,15 @@ def digest(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def emulator_evidence(tests):
+    return (
+        isinstance(tests, list)
+        and bool(tests)
+        and all(isinstance(t, str) and t.strip() for t in tests)
+        and len(set(tests)) == len(tests)
+    )
+
+
 def collect(task, source, out, key):
     repo, k = task["repo"], task["step"]
     raw = json.loads((source / "ready.json").read_bytes())
@@ -41,11 +50,7 @@ def collect(task, source, out, key):
     info = dict(commit=task["sha"], key=key, platform=k, files=files)
     if k == "android":
         tests = raw["android"]
-        if (
-            not isinstance(tests, list)
-            or not tests
-            or not all(isinstance(t, str) and t for t in tests)
-        ):
+        if not emulator_evidence(tests):
             raise ValueError("No emulator test evidence")
         info["android"] = tests
     (out / "ready.json").write_text(json.dumps(info, sort_keys=True), encoding="utf8")
@@ -64,12 +69,13 @@ def valid_manifest(repo, info):
     return (
         isinstance(files, dict)
         and len(files) == len(patterns)
+        and all(re.fullmatch(r"[a-zA-Z0-9_+.()-]+", f) for f in files)
         and all(any(fnmatch.fnmatchcase(f, p) for f in files) for p in patterns)
         and all(
             isinstance(d, str) and re.fullmatch("[a-f0-9]{64}", d)
             for d in files.values()
         )
-        and (info["platform"] != "android" or bool(info.get("android")))
+        and (info["platform"] != "android" or emulator_evidence(info.get("android")))
     )
 
 

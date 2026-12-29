@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from deploy.engine import Engine, advance, finish
 from deploy.github import complete
-from deploy.packages import collect, digest, handoff
+from deploy.packages import collect, digest, handoff, valid_manifest
 from deploy.profiles import PRODUCTS, build_ref
 
 
@@ -171,6 +171,21 @@ class Profiles(unittest.TestCase):
                 [x.args[1] for x in api.call_args_list if "POST" in x.args],
                 ["actions/runs/7/rerun-failed-jobs"],
             )
+
+    def test_malformed_evidence_with_correct_checksum(self):
+        def verify(**info):
+            sha = hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
+            return valid_manifest("perecix-safe", dict(info, sha256=sha))
+
+        for tests in (True, "ok", [], [False], [" "], ["start", "start"]):
+            self.assertFalse(
+                verify(
+                    platform="android", files={"unsigned.apk": "a" * 64}, android=tests
+                )
+            )
+        self.assertFalse(
+            verify(platform="windows", files={"../bad-setup.exe": "a" * 64})
+        )
 
     def test_inputs(self):
         for repo, spec in PRODUCTS.items():
