@@ -16,6 +16,7 @@ from pathlib import Path
 from websockets.sync.client import connect
 
 from .base import HOME, OWNER, PORT, PRODUCTS, clean, run, tls
+from .isolation import capability
 from .packages import execute_packages
 from .profiles import capabilities
 
@@ -130,7 +131,7 @@ def execute(task, host, stop, report):
 
 def worker(address, listen=False):
     host = {"darwin": "mac", "win32": "windows"}[sys.platform]
-    caps = capabilities(host)
+    caps = capabilities(host) + [capability(host)]
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)
     stop = threading.Event()
@@ -140,8 +141,10 @@ def worker(address, listen=False):
     def launch(t, p):
         data = {"id": t["id"], "state": "running", "log": ""}
 
-        def report(line):
+        def report(line, *, guest_state=None):
             with lock:
+                if guest_state:
+                    data["guest_state"] = guest_state
                 data["log"] = (data["log"] + "\n" + line)[-4000:]
                 persist(p, data)
 

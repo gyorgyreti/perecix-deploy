@@ -32,11 +32,11 @@ The controller scans main about every two minutes. Capture, App, Notes and Safe 
 
 The banner targets current main. History opens older runs, Settings chooses compatible hosts. Graph selection and viewport persist across snapshots. Timers interpolate server timestamps locally every 100 ms.
 
-- Local trial runs all required steps locally with --no-hand. It never uploads installers or dispatches Build.
+- Local trial runs only the safe worker steps locally with --no-hand. It never uploads installers or dispatches Build.
 - Full trial (default) may stage unpublished drafts and dispatch Build on a temporary branch pinned to the selected SHA. GitHub minutes may apply.
 - Start release authorizes the displayed repository, version and full main SHA up front. Successful checks automatically trigger protected GitHub signing and publication by the controller via the Releases API. A changed main, failed check or existing tag blocks a new tag. Protect main and tags.
 
-The paired workers fetch the exact revision in distinct directories. Capture's existing script reuses a locked platform-specific build cache. A pre-assignment outage or failed fetch can transfer the missing build to GitHub. Hosted workflows own their internal jobs and always perform their required clean-machine checks. A failed command stops the pipeline. A disconnected active worker retains its assignment and reports after reconnecting. If a worker process itself dies, inspect the prior job and its build lock before retrying. Do not remove a lock while a build is active. Uncertain remote dispatches fail closed rather than automatically dispatching twice. Inspect the unique deploy branch, draft and Actions run before recovery. Cancellation after publication submission is unavailable. The UI shows the last 4,000 characters per step and attempt. Inspect hosted logs in GitHub for more information. Never put secrets in command output.
+The paired workers fetch the exact revision in distinct directories. Capture's existing script reuses a locked platform-specific build cache. A pre-assignment outage or failed fetch can transfer the missing build to GitHub. Full trials require the clean OS jobs below. A failed command stops the pipeline. A disconnected active worker retains its assignment and reports after reconnecting. If a worker process itself dies, inspect the prior job and its build lock before retrying. Do not remove a lock while a build is active. Uncertain remote dispatches fail closed rather than automatically dispatching twice. Inspect the unique deploy branch, draft and Actions run before recovery. Cancellation after publication submission is unavailable. The UI shows the last 4,000 characters per step and attempt. Inspect hosted logs in GitHub for more information. Never put secrets in command output.
 
 ## Optional MCP
 
@@ -71,7 +71,7 @@ Run git pull --ff-only on main on both machines when idle. Restart the Windows c
 
 ## Product profiles and handoff
 
-The controller, settings, graph and worker share a trusted registry in deploy/profiles.py. No API accepts a command. Each step declares compatible hosts, dependencies, expected files and hosted outputs. The platform script performs compilation and tests together. The Build workflow validates its inputs and runs clean-machine trials. Only the existing Release workflow publishes.
+The controller, settings, graph and worker share a trusted registry in deploy/profiles.py. No API accepts a command. Each step declares compatible hosts, dependencies, expected files and hosted outputs. The platform script performs compilation and tests together. The Build workflow validates its inputs and covers missing isolated trials. Only the existing Release workflow publishes.
 
 | Profile | Windows | Mac | Android |
 | --- | --- | --- | --- |
@@ -80,7 +80,7 @@ The controller, settings, graph and worker share a trusted registry in deploy/pr
 | Notes | NSIS and notes-core | DMG, archive and workspace tests | APK and emulator trials |
 | Safe | NSIS and vault-core | DMG, archive, vault-core and compiled keychain test | APK and emulator trials |
 
-App runs the build-here pair under .github. Notes and Safe use .github/scripts with PERECIX_PART set to windows, mac or android. The adapter always invokes these three products with --no-hand. A unique checkout and test home are used per task. The existing per-product build caches and machine lock remain. Safe keychain execution, real install and upgrade trials stay on disposable GitHub hosts. Android uses a product-specific emulator directory and a separate ADB server. Only start jobs from trusted source. A separate profile is not an OS sandbox.
+App runs the build-here pair under .github. Notes and Safe use .github/scripts with PERECIX_PART set to windows, mac or android. The adapter always invokes these three products with --no-hand. A unique checkout and test home are used per task. The existing per-product build caches and machine lock remain. Only disposable machines may exercise credential stores and installers. Android uses a product-specific emulator directory and a separate ADB server. Only start jobs from trusted source. A separate profile is not an OS sandbox.
 
 For Notes or Safe, configure {"mode":"trial","windows":"windows","mac":"mac","android":"auto"}. Android selects one capable worker (Mac first, then Windows) or GitHub. Settings express a preference. A compatible local worker takes precedence even over a legacy github selection. Local trial needs local capacity for all steps. An unavailable machine before assignment can fall back in trial or release mode. A failing command, incorrect manifest or emulator assertion stops the run. Use list_workers to check capabilities and get_release_plan for routing. Verify that the existing build root contains the product toolchain, build-time OAuth client configuration for mobile products, JDK, NDK, SDK tools and the API 35 emulator image for the host. Keep signing credentials on GitHub.
 
@@ -92,6 +92,17 @@ If the automatically selected Android host disconnects before claiming its task,
 
 Run fast checks on the development machine and review the diff before merging. Only explicit dispatch starts Actions. A pull request, push, tag or timer does not start a runner. Deploy discovers main and keeps the queue in SQLite. A busy host waits. Before assignment or after a source-fetch outage, another compatible worker takes priority over GitHub. A failed test or bad manifest stops publication. Local mode forbids hosted work.
 
-Capture tests Chrome in a temporary profile. Windows prepares the package in the isolated build shell and runs the browser checks directly with native pipe handles. The package is accepted only after the checks pass. Notes and Safe run one Android task, including emulator tests. Hosted exceptions in a full trial are disposable Windows and macOS installation, upgrade and integration checks (including real desktop capture and credential stores), App Linux checks without a Linux worker, and protected Android or macOS signing where needed. No disposable desktop VM adapter is configured. Only missing platforms use hosted compilation.
+Capture tests Chrome in a temporary profile. Windows prepares the package in the isolated build shell and runs the browser checks directly with native pipe handles. The package is accepted only after the checks pass. Notes and Safe run one Android task, including emulator tests. The Worker does not provision or start VMs. The [experimental drivers](GUESTS.md) are disabled in production, including when a guest configuration exists. Local mode never dispatches, and cannot certify a clean installation.
 
-A release requires prior authorization for the exact main revision and version. The signing workflow checks the successful Build run, tree and receipt. The controller checks the signed archive digest and release assets, then publishes via the Releases API. No signing key is copied. Inspect the dashboard or get_deploy_status for step timings, execution hosts and hosted jobs. Copy the failure ticket before fixing a failed commit. Start a new run for the corrected SHA.
+### Hosted work with all workers available
+
+| Product | Build jobs | Why they remain |
+| --- | --- | --- |
+| App | windows-trial, macos-trial | Install, upgrade and exercise the hub with the other installed applications. |
+| App | linux-and-missing-windows (ubuntu-latest) | Native Linux dependencies, web integration and workspace tests. The Windows matrix entry is omitted. |
+| Capture | windows, macos | Use verified binaries for installer, real screen, clipboard and recording tests. macOS also needs LaunchServices, the signing certificate, final DMG packaging and a launch check. Sample screens and Chrome stay local. |
+| Notes | windows-trial, macos-trial | Migrate legacy Post-it data, start and check the installed application in a clean profile. |
+| Safe | windows-trial, macos-trial | Exercise the OS credential store, settings, installation and legacy upgrade. The browser bridge is tested locally. |
+| Notes, Safe | android-sign | Sign the verified APK with a protected key. No hosted emulator or second compilation. |
+
+Full trials do not run Release. Authorized publication uses the protected Release job to sign and verify updater files, then the Controller publishes via the Releases API. App list and mobile workflows are independent manual operations. An unavailable platform can add its missing work only. Busy workers wait, failed tests stop. The Controller checks actual job and step evidence against the local handoff before accepting Build. Inspect web or MCP `trial_routes` and Build jobs for observed locations, reasons and timings. Skipped jobs do not represent runner use.

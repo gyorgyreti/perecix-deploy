@@ -18,4 +18,4 @@ perecix-deploy = "deploy.cli:main"
 packages = ["deploy"]
 
 [tool.setuptools.package-data]
-deploy = ["*.html", "*.js"]
+deploy = ["*.html", "*.js", "*.ps1"]

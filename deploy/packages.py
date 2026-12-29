@@ -8,6 +8,8 @@ import re
 import shutil
 
 from .base import OWNER, api, run
+from . import isolation
+from .isolation import FLAGS, Unavailable, exercise, verify_receipt
 from .profiles import PRODUCTS, build_root, chrome_path, script
 
 
@@ -65,7 +67,8 @@ def valid_manifest(repo, info):
     files = info.get("files", {})
     patterns = PRODUCTS[repo]["stages"][info["platform"]]["files"]
     return (
-        isinstance(files, dict)
+        verify_receipt(repo, info)
+        and isinstance(files, dict)
         and len(files) == len(patterns)
         and all(re.fullmatch(r"[a-zA-Z0-9_+.()-]+", f) for f in files)
         and all(any(fnmatch.fnmatchcase(f, p) for f in files) for p in patterns)
@@ -208,9 +211,47 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     info = collect(task, source, out, key)
     if stop.is_set():
         return dict(state="cancelled")
+    extra = {}
+    if k in FLAGS and not isolation.GUEST_PROTOCOL:
+        extra["guest_reason"] = isolation.CLEAN_OS[repo]
+    elif k in FLAGS and task.get("guest_protocol") == 1:
+        workflow = (path / ".github/workflows/build.yml").read_text(encoding="utf8")
+        try:
+            if FLAGS[k] not in workflow:
+                raise Unavailable("guest_protocol")
+            info["trial"] = exercise(task, path, out, info, stop, report)
+            if not verify_receipt(repo, info) or any(
+                digest(out / name) != sha for name, sha in info["files"].items()
+            ):
+                raise ValueError("Guest package or evidence mismatch")
+            (out / "ready.json").write_text(
+                json.dumps(info, sort_keys=True), encoding="utf8"
+            )
+            report("Verified isolated desktop trial", guest_state="passed")
+        except Unavailable as exc:
+            extra["guest_reason"] = str(exc)
+            report("Isolated trial unavailable: " + str(exc))
+        except InterruptedError:
+            return dict(state="cancelled")
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as exc:
+            return dict(
+                state="failed",
+                code=1,
+                guest_failed=True,
+                log="Isolated trial stopped: " + str(exc)[:280],
+            )
+    if stop.is_set():
+        return dict(state="cancelled")
     if not task.get("local_only"):
         report("Checking draft and uploading verified packages")
         handoff(task, out, info)
     info["sha256"] = digest(out / "ready.json")
     report("Verified " + ", ".join(info["files"]))
-    return dict(state="success", code=0, artifact=info)
+    return dict(state="success", code=0, artifact=info, **extra)

@@ -100,7 +100,7 @@ document.body.classList.toggle('dark',localStorage.theme=='dark'||(!localStorage
 $('lang').textContent=en?'HU':'EN'
 $('lang').onclick=()=>{localStorage.lang=en?'hu':'en';location.reload()}
 $('theme').onclick=()=>{localStorage.theme=document.body.classList.toggle('dark')?'dark':'light'}
-const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={not_run:T('Nem futott','Not run'),offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={chrome:T('Chrome-bővítményteszt','Chrome extension test'),extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
+const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={passed:T('Sikeres','Passed'),starting:T('VM indul','Starting VM'),in_progress:T('Fut','Running'),failure:T('Hiba','Failed'),queued:T('Sorban','Queued'),not_run:T('Nem futott','Not run'),offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={chrome:T('Chrome-bővítményteszt','Chrome extension test'),extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
 let D,repo='',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
 const prod=()=>D.products[repo],current=()=>D.runs[rid],historyFor=()=>Object.values(D.runs).filter(x=>x.repo==repo).reverse()
 async function api(op,args){
@@ -425,7 +425,42 @@ function evidence(s){
  const tests=a?.android?.length?'<div>'+T('Emulátorteszt','Emulator checks')+' · '+E(a.android.join(' · '))+'</div>':''
  return '<div class="evidence"><div class="heading">'+T('Ellenőrzött fájlok','Verified files')+' · '+rows.length+'</div>'+rows.map(([name,d])=>'<div><b>'+E(name)+'</b><code>sha256: '+E((d||'—').replace(/^sha256:/,''))+'</code></div>').join('')+tests+'</div>'
 }
+function trialReason(k){
+ const reasons={
+ installed_apps:T('A négy telepített alkalmazás együttműködése tiszta rendszeren.','Integration of four installed apps on a clean OS.'),
+ credential_upgrade:T('Rendszerkulcstár és frissítés a korábbi Safe-ről.','OS credential store and legacy Safe upgrade.'),
+ legacy_migration:T('Korábbi Post-it adatok átvétele és telepítési próba.','Legacy Post-it migration and installation trial.'),
+ screen_install:T('Telepítés vagy fájltársítás, valódi képernyő és vágólap.','Installation or file association, real screen and clipboard.'),
+ android_sign:T('Ellenőrzött APK aláírása védett kulccsal.','Verified APK signing with a protected key.'),
+ linux_native:T('Natív Linux-tesztekhez Linux szükséges.','Native Linux tests require Linux.'),
+ guest_missing:T('Nincs beállítva eldobható virtuális gép.','No disposable VM configured.'),
+ guest_worker:T('A Worker nem adott helyi VM-igazolást.','Worker supplied no local VM evidence.'),
+ guest_protocol:T('A forrás még nem támogatja a helyi VM-próbát.','This revision lacks VM trial support.'),
+ guest_config:T('Hiányos VM-beállítás vagy hiányzó virtualizációs eszköz.','Missing VM configuration or virtualization tools.'),
+ guest_incompatible:T('A vendéggép verziója, architektúrája vagy eszközei nem megfelelőek.','Incompatible guest version, architecture or tools.'),
+ guest_boot:T('A vendéggép a teszt előtt nem volt elérhető.','Guest unreachable before test start.'),
+ guest_failed:T('A VM-próba megszakadt. Nincs automatikus átvétel.','Guest trial stopped. No automatic fallback.'),
+ mac_package:T('A végleges Capture-csomag aláírása és indítási próbája.','Final Capture package signing and launch test.'),
+ offline:T('Nincs elérhető kompatibilis Worker.','No compatible worker online.'),
+ fetch:T('A helyi forrásletöltés meghiúsult.','Local source fetch failed.')
+ }
+ return reasons[k]||''
+}
+function trialTable(r){
+ const routes=D.trial_routes?.[r.id]||{}
+ const rows=Object.entries(routes).map(([k,t])=>{
+   const title=k==='android_sign'?'Android':k==='linux_native'?'Linux':k==='mac-package'?T('Mac-csomag','Mac package'):k==='mac'?'macOS':'Windows'
+   const host=t.where==='github'?'GitHub Actions · '+(t.job?.labels?.join(' ')||t.job?.runner||t.job?.name||''):t.provider==='hyperv'?'Windows · Hyper-V':t.provider==='tart'?'Mac · Tart':'—'
+   const checks=t.checks||t.job?.checks||[]
+   const info=checks.length?'<details><summary>'+T('Lépések','Steps')+' ('+checks.length+')</summary>'+checks.map(x=>'<div>'+E(x.name)+' · '+E(status[x.status]||x.status)+(x.seconds!=null?' · '+seconds(x.seconds):'')+'</div>').join('')+'</details>':''
+   return [E(title),E(host),E(status[t.status]||t.status),E(trialReason(t.reason)||t.image||'')+info]
+ })
+ return rows.length?'<div class="panel"><b>'+T('Izolált próbák','Isolated trials')+'</b>'+table([T('Próba','Trial'),T('Gép','Host'),T('Állapot','Status'),T('Részletek','Details')],rows)+'</div>':''
+}
 function reason(s){
+ if(s.guest_reason&&s.reason!=='other_local')return trialReason(s.guest_reason)
+ if(s.artifact?.trial)return E(s.artifact.trial.provider+' · '+s.artifact.trial.image)
+
  if(s.reason==='fetch')return T('A forrás letöltése nem sikerült.','Source fetch failed.')
  if(s.reason==='offline'||s.state==='fallback')return T('Nincs elérhető, kompatibilis helyi gép.','No compatible local worker is online.')
  if(s.reason==='other_local')return T('Másik kompatibilis helyi gép vette át.','Routed to another compatible local worker.')
@@ -539,8 +574,8 @@ function render(){
  patch($('band'),'<span>'+(!r?T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
  if(!tab&&r&&(r.steps.chrome?.jobs?.length||r.steps.build.jobs?.length||r.steps.publish.jobs?.length)){
  const jobs=['chrome','build','publish'].filter(k=>r.steps[k]).flatMap(k=>(r.steps[k].jobs||[]).filter(j=>j.status!=='skipped').map(j=>({...j,k})))
- patch($('jobs'),'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+' ↗</a></div>'+table([T('Feladat','Job'),T('Gép','Host'),T('Fázis','Phase'),T('Állapot','Status'),T('Időtartam','Duration')],jobs.map(j=>['<button data-step="'+j.k+'">'+E(j.name)+'</button>',E(j.labels?.join(' ')||j.runner),E(j.phase),E(j.status),j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):'—']),[4])+'</div>')
- }else patch($('jobs'),'')
+ patch($('jobs'),trialTable(r)+'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+' ↗</a></div>'+table([T('Feladat','Job'),T('Gép','Host'),T('Fázis','Phase'),T('Állapot','Status'),T('Időtartam','Duration')],jobs.map(j=>['<button data-step="'+j.k+'">'+E(j.name)+'</button>',E(j.labels?.join(' ')||j.runner),E(j.phase),E(j.status),j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):'—']),[4])+'</div>')
+ }else patch($('jobs'),!tab&&r?trialTable(r):'')
  if($('modal').open&&step&&r)inspect(step,true)
 }
 readPath()

@@ -29,7 +29,7 @@ from deploy.engine import Engine
 cli.PORT=int(os.environ["TEST_PORT"])
 cli.issue("controller","127.0.0.1")
 def scan(self):
-    msg=dict(os="test",capabilities=["capture","notes","app","safe","android","extension"])
+    msg=dict(os="test",capabilities=["capture","notes","app","safe","android","extension","chrome"])
     for h in ("mac","windows"):self.heartbeat(h,msg)
     for name in ("capture","app","notes","safe"):
         repo="perecix-"+name
@@ -37,7 +37,7 @@ def scan(self):
         while not any(r["repo"]==repo for r in self.data["runs"].values()):cli.time.sleep(.05)
         task=self.heartbeat("windows",msg)["task"]
         child=subprocess.run([sys.executable,"-c","assert False, 'broken check'"],text=True,capture_output=True)
-        self.heartbeat("windows",msg|dict(result=dict(id=task["id"],code=child.returncode,state="failed",log=child.stderr+"\\nsecret=placeholder")))
+        self.heartbeat("windows",msg|dict(result=dict(id=task["id"],code=child.returncode,state="failed",guest_failed=(name=="safe"),log=child.stderr+"\\nsecret=placeholder")))
 Engine.scan=scan
 cli.controller("127.0.0.1")
 """
@@ -93,6 +93,17 @@ cli.controller("127.0.0.1")
                     self.assertTrue(status["dry"])
                     self.assertEqual(status["branch"], "topic")
                     self.assertEqual(status["commit_sha"], "b" * 40)
+                    if name == "safe":
+                        self.assertEqual(
+                            status["trial_routes"]["windows"],
+                            dict(
+                                where="windows",
+                                provider="hyperv",
+                                status="failed",
+                                reason="guest_failed",
+                            ),
+                        )
+                        self.assertEqual(status["steps"]["build"], "waiting")
                     if name in ("safe", "notes"):
                         self.assertEqual(status["locations"]["android"], "mac")
                 with self.assertRaises(urllib.error.HTTPError) as err:

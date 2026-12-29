@@ -206,6 +206,8 @@ def reconcile(engine, r, s):
         elif check:
             api(repo, f"actions/workflows/{workflow}.yml/dispatches", "POST", ref=ref)
         else:
+            from .isolation import flags
+
             local = {
                 k: r["steps"][k]["artifact"]["sha256"]
                 for k in s["needs"]
@@ -217,7 +219,8 @@ def reconcile(engine, r, s):
                 "POST",
                 ref=ref,
                 **{
-                    "inputs[local]": ",".join(local) or "none",
+                    "inputs[local]": ",".join([*local, *flags(repo, r["steps"])])
+                    or "none",
                     **{f"inputs[{k}]": v for k, v in local.items()},
                 },
             )
@@ -280,6 +283,17 @@ def reconcile(engine, r, s):
             dict(
                 name=j["name"],
                 runner=j.get("runner_name") or "",
+                job_id=j.get("id"),
+                checks=[
+                    dict(
+                        name=x["name"],
+                        status=x.get("conclusion") or x.get("status"),
+                        start=x.get("started_at"),
+                        end=x.get("completed_at"),
+                    )
+                    for x in j.get("steps") or []
+                    if x.get("conclusion") != "skipped"
+                ],
                 labels=j.get("labels", []),
                 status=j["conclusion"] or j["status"],
                 phase=next(
@@ -349,7 +363,12 @@ def reconcile(engine, r, s):
             keys = {
                 x["artifact"]["key"] for x in r["steps"].values() if x.get("artifact")
             }
-            if not complete(repo, {a["name"] for a in valid}) or not any(
+            from .isolation import check_handoff, hosted_conflict
+
+            conflict = hosted_conflict(r, jobs) or check_handoff(r, jobs)
+            if conflict:
+                state, extra = "failed", conflict
+            elif not complete(repo, {a["name"] for a in valid}) or not any(
                 re.fullmatch("tested-[a-f0-9]{40}", a["name"])
                 and (not keys or a["name"] == "tested-" + next(iter(keys)))
                 for a in valid

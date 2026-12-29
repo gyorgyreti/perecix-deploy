@@ -66,6 +66,24 @@ with sync_playwright() as pw:
         s = live["steps"]["windows"]
         s.update(state="running", start=time.time(), log="line\n" * 150)
         send()
+        data["trial_routes"] = {
+            live["id"]: {
+                "windows": dict(where="windows", provider="hyperv", status="waiting"),
+                "mac": dict(
+                    where="github",
+                    job=dict(name="macos-trial", labels=["macos-15-intel"]),
+                    reason="guest_missing",
+                    status="running",
+                ),
+            }
+        }
+        send()
+        trials = page.inner_text("#jobs")
+        assert (
+            "Hyper-V" in trials and "macos-15-intel" in trials and "eldobható" in trials
+        )
+        data.pop("trial_routes")
+        send()
         assert page.locator("#banner.running").count() == 1
         assert not page.locator("#action button,#trials,#test,#local").count()
         assert "Windows" in page.inner_text("#revision")

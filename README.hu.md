@@ -45,7 +45,7 @@ A deploy/profiles.py tartalmazza a támogatott gépeket, a rögzített parancsok
 
 A Notes és Safe esetén a {"mode":"trial","windows":"windows","mac":"mac","android":"auto"} egyetlen Android-lépést indít. Az automatikus sorrend Mac, Windows, majd GitHub. A kiválasztott gép elsőbbséget kap. A korábbi github beállítás mellett is a kompatibilis helyi gép az első. A helyi próba minden szükséges platformhoz saját gépet igényel. A list_workers mutatja a képességeket, a get_release_plan a kiosztást. Az Androidhoz szükséges a meglévő JDK, SDK, NDK, a megfelelő API 35 emulátorkép és a termék buildhez használt klienskonfigurációja.
 
-A Worker minden feladathoz külön forrásmappát és tesztprofilt használ. A fordítási gyorsítótár termékenként elkülönül. Az emulátor saját adatkönyvtárban, külön ADB-kiszolgálóval fut. A valódi telepítési és frissítési próbák, a Safe kulcskarika-tesztjének végrehajtása és az éles aláírás GitHubon maradnak. A tesztprofil nem operációs rendszer szintű elszigetelés, ezért csak saját ellenőrzött kódot futtass.
+A Worker minden feladathoz külön forrásmappát és tesztprofilt használ. A fordítási gyorsítótár termékenként elkülönül. Az emulátor saját adatkönyvtárban, külön ADB-kiszolgálóval fut. Telepítést, frissítést és kulcstártesztet csak eldobható rendszeren végzünk. A tesztprofil nem operációs rendszer szintű elszigetelés, ezért csak saját ellenőrzött kódot futtass.
 
 Először a termékek Build munkafolyamatát frissítsd. Az App, Notes és Safe helyi szkriptjei feltöltés nélkül dolgoznak. Teljes próbánál és kiadásnál a Worker a csomagokat platformonként külön, nem publikált vázlatba tölti, utoljára a jegyzéket. Ellenőrzi a commitot és a fájlok SHA-256 értékeit. A GitHub az átvett csomagoknál kihagyja az adott fordítást, ellenőrzi a fájlokat és az emulátorteszteket, majd törli a felhasznált vázlatokat. Hibás teszt vagy eltérő csomag megállítja a futást. A Capture is ezt a csomagátadást használja.
 
@@ -57,4 +57,17 @@ A fejlesztő a módosítás gyors próbáit helyben végzi el. A PR, a push, a c
 
 A Capture Chrome-próbája külön ideiglenes profilban fut. Windowson a csomag elkészítése után a Worker közvetlenül indítja a tesztet. Csak sikeres próba után adja át a csomagot. A Notes és Safe androidos próbái egyetlen helyi feladathoz tartoznak.
 
-A valódi telepítés, frissítés, kulcstár és képernyőrögzítés tiszta, eldobható gépet igényel. Ehhez jelenleg nincs beállított helyi virtuális gép. A GitHub biztosítja ezeket a gépeket, az App Linux-próbáját, valamint szükség esetén a védett Android- és Mac-aláírást. Csak hiányzó platform fordítása kerülhet át. Élesben a frissítőcsomagok aláírása is GitHubon marad. A vezérlő ellenőrzi a csomagokat, és a Releases API-val publikál. A lépések helye, ideje és a GitHub-feladatok a felületen és a get_deploy_status válaszában látszanak.
+A Worker nem hoz létre és nem indít virtuális gépet. A [kísérleti megoldás](GUESTS.md) meglévő VM-beállítás esetén is le van tiltva. Helyi próbában nincs GitHub-futtatás és tiszta telepítési igazolás.
+
+### GitHub-feladatok, amikor minden Worker elérhető
+
+| Termék | Build-feladatok | Indok |
+| --- | --- | --- |
+| App | windows-trial, macos-trial | Telepítés, frissítés és a központ együttműködése a többi telepített alkalmazással. |
+| App | linux-and-missing-windows (ubuntu-latest) | Natív Linux-függőségek, webes integráció és platformtesztek. A Windows-változat kimarad. |
+| Capture | windows, macos | Az ellenőrzött binárisokkal telepítés, valódi képernyő, vágólap és felvétel. Macen fájltársítás, tanúsítvány, végleges DMG és indítási próba is kell. A mintaképes és Chrome-tesztek helyiek. |
+| Notes | windows-trial, macos-trial | Post-it adatok átvétele és a telepített alkalmazás próbája tiszta profillal. |
+| Safe | windows-trial, macos-trial | Rendszerkulcstár, beállítások, telepítés és korábbi változat frissítése. A böngészőkapcsolat próbája helyi. |
+| Notes, Safe | android-sign | Az igazolt APK aláírása védett kulccsal. Nincs újrafordítás vagy felhős emulátor. |
+
+Teljes próbában nincs Release. Jóváhagyott kiadáskor a védett Release feladat aláírja és ellenőrzi a frissítőfájlokat. A Controller a Releases API-val publikál. Az App lista- és mobilfolyamata külön kézi művelet. Kieséskor csak a hiányzó platform munkája kerülhet át. Foglalt gépre várunk, teszthibánál megállunk. A Controller a helyi átadás alapján ellenőrzi a GitHub-feladatok tényleges lépéseit. A webes felület és az MCP `trial_routes` mezője, valamint a Build feladatlistája mutatja a helyeket, indokokat és időket. A kihagyott feladat nem jelent géphasználatot.

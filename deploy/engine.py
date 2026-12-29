@@ -10,9 +10,11 @@ import time
 import uuid
 
 from .base import HOSTS, PRODUCTS, api, clean, discover
+from . import isolation
+from .isolation import trial_routes
 from .packages import valid_manifest
-from .publication import resume_blocker
 from .profiles import capable, script
+from .publication import resume_blocker
 
 
 def uid():
@@ -329,6 +331,13 @@ class Engine:
                 if r["state"] == "cancelled" and result["state"] == "running":
                     return {"cancel": s["id"]}
                 s["log"] = clean(result.get("log", ""))
+                if result.get("guest_state") in (
+                    "waiting",
+                    "starting",
+                    "running",
+                    "passed",
+                ):
+                    s["guest_state"] = result["guest_state"]
                 state = result["state"]
                 if state == "running":
                     self.save()
@@ -377,6 +386,7 @@ class Engine:
                         not re.fullmatch("[a-f0-9]{40}", a.get("key", ""))
                         or a.get("commit") != r["sha"]
                         or a.get("platform") != s["step"]
+                        or ("trial" in a and not isolation.GUEST_PROTOCOL)
                         or not valid_manifest(r["repo"], a)
                         or not re.fullmatch("[a-f0-9]{64}", a.get("sha256", ""))
                         or any(
@@ -389,8 +399,14 @@ class Engine:
                         s["log"] = "Artifact identity mismatch"
                     else:
                         s["artifact"] = a
+                        if s["step"] in HOSTS and "trial" not in a:
+                            s["guest_reason"] = result.get(
+                                "guest_reason", isolation.CLEAN_OS[r["repo"]]
+                            )
                 else:
                     state = "failed"
+                if result.get("guest_failed"):
+                    s.update(guest_failed=True, uncertain=True)
                 finish(s, state, code=result.get("code"))
                 self.save()
                 return {"ack": s["id"]}
@@ -431,6 +447,7 @@ class Engine:
         return {k: r[k] for k in ("repo", "sha", "dry", "version")} | dict(
             id=s["id"],
             batch=r["steps"]["build"]["id"],
+            guest_protocol=isolation.GUEST_PROTOCOL,
             step=s["step"],
             local_only=r.get("local_only", False),
         )
@@ -460,6 +477,7 @@ class Engine:
                     json.dumps(
                         self.data
                         | dict(
+                            trial_routes={k: trial_routes(r) for k, r in runs.items()},
                             server_time=time.time(),
                             workers=self.hosts(),
                             profiles=PRODUCTS,
@@ -604,6 +622,13 @@ class Engine:
                         and x["dry"]
                         and not x.get("local_only")
                         and not x.get("reused")
+                        and (
+                            isolation.GUEST_PROTOCOL
+                            or not any(
+                                s.get("artifact", {}).get("trial")
+                                for s in x["steps"].values()
+                            )
+                        )
                         and x["version"] == r["version"]
                         and x["state"] == "success"
                         and x["steps"]["build"].get("artifacts")
@@ -725,6 +750,8 @@ class Engine:
                     "phase",
                     "next",
                     "jobs",
+                    "guest_state",
+                    "guest_reason",
                 ):
                     s.pop(key, None)
                 s.update(id=uid(), attempt=s["attempt"] + 1, state="waiting", log="")
@@ -756,6 +783,7 @@ class Engine:
             verifying=bool(r["steps"]["publish"].get("verifying")),
             state=r["state"],
             dry=r["dry"],
+            trial_routes=trial_routes(r),
             measurements={
                 k: dict(
                     where=s["where"],
@@ -769,6 +797,9 @@ class Engine:
                     if s.get("queued")
                     else None,
                     jobs=s.get("jobs", []),
+                    trial=s.get("artifact", {}).get("trial"),
+                    guest_reason=s.get("guest_reason"),
+                    guest_failed=s.get("guest_failed", False),
                 )
                 for k, s in r["steps"].items()
             },
@@ -831,7 +862,15 @@ class Engine:
                     if k == "publish":
                         continue
                     src = old["steps"][k]
-                    for field in ("remote", "artifacts", "url", "artifact"):
+                    for field in (
+                        "remote",
+                        "artifacts",
+                        "url",
+                        "artifact",
+                        "jobs",
+                        "guest_reason",
+                        "reason",
+                    ):
                         if field in src:
                             s[field] = src[field]
                     s["where"] = src["where"]
