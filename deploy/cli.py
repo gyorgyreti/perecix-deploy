@@ -4,6 +4,7 @@ import http.server
 import ipaddress
 import json
 import os
+import re
 import ssl
 import threading
 import time
@@ -28,6 +29,46 @@ OPS = {
     "retry_step": ["run_id", "step_id"],
     "cancel_deploy": ["run_id"],
 }
+
+
+# A branch with three nodes on the same 200-unit grid as the Perecix marks.
+DEPLOY_LINE = (
+    "M68 100a15 15 0 1 1-30 0a15 15 0 1 1 30 0Z"
+    "M68 100H91M91 100V78Q91 62 107 62H124"
+    "M91 100V122Q91 138 107 138H124"
+    "M124 138a18 18 0 1 1 36 0a18 18 0 1 1-36 0Z"
+    "M126 54a18 18 0 0 0 25 24"
+)
+FAVICON = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 220 220">
+<rect width="200" height="200" rx="46" fill="#141414"/>
+<g transform="translate(100 100) scale(1.25) translate(-99 -100)">
+<path d="{DEPLOY_LINE}" fill="none" stroke="#fff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="158" cy="47" r="13" fill="#1FA971"/></g></svg>"""
+
+
+def ui_html():
+    # Keep the existing inline-only script policy and serve the component offline.
+    here = Path(__file__).parent
+    return (
+        here.joinpath("ui.html")
+        .read_text(encoding="utf8")
+        .replace("__DEPLOY_LINE__", DEPLOY_LINE)
+        .replace(
+            "/* PERECIX_COMPONENT */",
+            here.joinpath("perecix-logo.js").read_text(encoding="utf8"),
+        )
+    )
+
+
+def ui_path(path):
+    path = path.partition("?")[0]
+    return path == "/" or bool(
+        re.fullmatch(
+            r"/apps/perecix-(?:app|capture|notes|safe)"
+            r"(?:/runs/[a-f0-9]{32})?(?:/(?:timeline|logs|history|settings|plan))?/?",
+            path,
+        )
+    )
 
 
 def controller(addr):
@@ -76,13 +117,12 @@ def controller(addr):
                     ).encode()
                 )
                 return
-            if self.path == "/":
+            if self.path == "/favicon.svg":
+                return self.respond("image/svg+xml", FAVICON)
+            if ui_path(self.path):
                 return self.respond(
                     "text/html",
-                    Path(__file__)
-                    .with_name("ui.html")
-                    .read_text(encoding="utf8")
-                    .replace("__AUTH__", ui),
+                    ui_html().replace("__AUTH__", ui),
                 )
             if (
                 self.path != "/events"

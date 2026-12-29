@@ -1,10 +1,11 @@
 """Offline browser regression check. All network traffic is intercepted."""
 
 import time
-from pathlib import Path
+import sys
 
 from playwright.sync_api import sync_playwright
 
+from deploy.cli import ui_path, ui_html, FAVICON, DEPLOY_LINE
 from deploy.engine import new_run
 from deploy.profiles import PRODUCTS
 
@@ -20,7 +21,8 @@ data = dict(
     workers={},
     errors={},
 )
-html = Path("deploy/ui.html").read_text(encoding="utf-8")
+html = ui_html()
+assert DEPLOY_LINE in FAVICON and DEPLOY_LINE in html
 with sync_playwright() as pw:
     browser = pw.chromium.launch(channel="msedge")
     page = browser.new_page(viewport={"width": 920, "height": 850})
@@ -28,7 +30,7 @@ with sync_playwright() as pw:
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
     page.add_init_script("""window.EventSource=class{constructor(){window.streamMock=this}}
-    window.fetch=async (url,args)=>{window.sent=JSON.parse(args.body);return {json:async()=>({result:{run_id:'demo'}})}}
+    window.fetch=async (url,args)=>{window.sent=JSON.parse(args.body);return {json:async()=>({result:{run_id:'0123456789abcdef0123456789abcdef'}})}}
     """)
     page.goto("http://localhost/")
     js = page.evaluate
@@ -38,176 +40,319 @@ with sync_playwright() as pw:
         js("d=>window.streamMock.onmessage({data:JSON.stringify(d)})", data)
         assert not errors, errors
 
-    send()
-    assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid===''")
-    baseline = page.locator("#hostsTitle").bounding_box()["y"]
-    assert page.inner_text("#notice") == "Kiadásra vár"
-    page.set_default_timeout(3000)
-    assert not page.locator(".node").count()
-    page.click("#plan")
-    assert page.locator("#canvas").is_visible()
-    page.click("#closeRun")
-    page.on("dialog", lambda d: d.accept())
-    page.click("#start")
-    assert js(
-        "sent.configuration.mode==='release' && sent.commit_sha===prod().sha && sent.configuration.version===prod().version"
-    )
-    live = new_run(p, {"dry": False})
-    live.update(id="demo", branch="main")
-    data["runs"]["demo"] = live
-    s = live["steps"]["windows"]
-    s.update(state="running", start=time.time(), log="line\n" * 150)
-    send()
-    assert page.locator("#banner.running").count() == 1
-    assert not page.locator("#action button,#trials,#test,#local").count()
-    assert "Windows" in page.inner_text("#revision")
-    clock = page.inner_text("#action strong")
-    assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
-    for _ in range(4):
-        page.click('[data-zoom="1"]')
-    page.click('[data-step="windows"]')
-    js("""()=>{
-        window.refs=[document.querySelector('.selected'),document.querySelector('.links path'),document.querySelector('pre'),document.activeElement]
-        $('canvas').scrollLeft=75;refs[2].scrollTop=50
-        window.initial=[$('canvas').scrollLeft,refs[2].scrollTop,zoom]
-    }""")
-    first = page.inner_text(".selected small")
-    page.wait_for_timeout(330)
-    assert clock != page.inner_text("#action strong")
-    assert first != page.inner_text(".selected small")
-    p.update(version="1.5.3", sha="b" * 40)
-    s["log"] += "more"
-    send()
-    assert js(
-        """refs[0]===document.querySelector('.selected')&&refs[1]===document.querySelector('.links path')&&refs[2]===document.querySelector('pre')&&refs[3]===document.activeElement&&initial[0]>0&&initial[0]===$('canvas').scrollLeft&&initial[1]===refs[2].scrollTop&&initial[2]===zoom&&rid==='demo'"""
-    )
-    assert "1.5.2" in page.inner_text("#target") and "1.5.3" in page.inner_text(
-        "#subtitle"
-    )
-    data["workers"]["windows"] = dict(online=False, capabilities=[])
-    send()
-    assert js("$('node-windows').dataset.state === 'offline'")
-    data["workers"]["windows"]["online"] = True
-    send()
-    assert js("$('node-windows').dataset.state === 'running'")
-    for state in ("success", "cancelled", "failed"):
-        s.update(end=s["start"] + 0.3, state=state)
+    if "--dashboard" not in sys.argv:
         send()
-        page.wait_for_timeout(200)
-        assert page.inner_text(".selected small") == "00:00.3"
-        if state == "failed":
-            assert page.locator("#copyIssue").count() == 1
-    page.keyboard.press("Escape")
-    for tab in [1, 2, 3, 4, 0]:
-        page.click(f'[data-tab="{tab}"]')
+        assert page.locator(".tile").count() == 4
+        page.click('[data-app="perecix-capture"]')
+        assert page.url.endswith("/apps/perecix-capture")
+        assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid===''")
+        baseline = page.locator("#hostsTitle").bounding_box()["y"]
+        assert page.inner_text("#notice") == "Kiadásra vár"
+        page.set_default_timeout(3000)
+        assert not page.locator(".node").count()
+        page.click("#plan")
+        assert page.locator("#canvas").is_visible()
+        page.click("#closeRun")
+        page.on("dialog", lambda d: d.accept())
+        page.click("#start")
+        assert js(
+            "sent.configuration.mode==='release' && sent.commit_sha===prod().sha && sent.configuration.version===prod().version"
+        )
+        live = new_run(p, {"dry": False})
+        live.update(id="0123456789abcdef0123456789abcdef", branch="main")
+        data["runs"]["0123456789abcdef0123456789abcdef"] = live
+        s = live["steps"]["windows"]
+        s.update(state="running", start=time.time(), log="line\n" * 150)
         send()
-        if tab == 2:
-            page.fill("#search", "more")
+        assert page.locator("#banner.running").count() == 1
+        assert not page.locator("#action button,#trials,#test,#local").count()
+        assert "Windows" in page.inner_text("#revision")
+        clock = page.inner_text("#action strong")
+        assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
+        for _ in range(4):
+            page.click('[data-zoom="1"]')
+        page.click('[data-step="windows"]')
+        js("""()=>{
+            window.refs=[document.querySelector('.selected'),document.querySelector('.links path'),document.querySelector('pre'),document.activeElement]
+            $('canvas').scrollLeft=75;refs[2].scrollTop=50
+            window.initial=[$('canvas').scrollLeft,refs[2].scrollTop,zoom]
+        }""")
+        first = page.inner_text(".selected small")
+        page.wait_for_timeout(330)
+        assert clock != page.inner_text("#action strong")
+        assert first != page.inner_text(".selected small")
+        p.update(version="1.5.3", sha="b" * 40)
+        s["log"] += "more"
+        send()
+        assert js(
+            """refs[0]===document.querySelector('.selected')&&refs[1]===document.querySelector('.links path')&&refs[2]===document.querySelector('pre')&&refs[3]===document.activeElement&&initial[0]>0&&initial[0]===$('canvas').scrollLeft&&initial[1]===refs[2].scrollTop&&initial[2]===zoom&&rid==='0123456789abcdef0123456789abcdef'"""
+        )
+        assert "1.5.2" in page.inner_text("#target") and "1.5.3" in page.inner_text(
+            "#subtitle"
+        )
+        data["workers"]["windows"] = dict(online=False, capabilities=[])
+        send()
+        assert js("$('node-windows').dataset.state === 'offline'")
+        data["workers"]["windows"]["online"] = True
+        send()
+        assert js("$('node-windows').dataset.state === 'running'")
+        for state in ("success", "cancelled", "failed"):
+            s.update(end=s["start"] + 0.3, state=state)
             send()
-            assert js(
-                "document.activeElement===$('search')&&$('search').value==='more'"
-            )
-    p.update(version="1.5.2", sha="a" * 40)
-    live.update(state="failed", end=time.time())
-    send()
-    assert page.locator("#banner.failed").count()
-    assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
-    page.click("[data-error]")
-    assert page.locator("#modal").is_visible()
-    page.keyboard.press("Escape")
-    page.click("[data-retry]")
-    assert js("sent.run_id==='demo' && sent.step_id==='windows'")
-    live.update(state="running")
-    live.pop("end")
-    s.update(state="success")
-    live["steps"]["publish"].update(state="running", verifying=True)
-    send()
-    assert page.inner_text("#revision") == "Publikálás ellenőrzése"
-    live.update(state="success", end=time.time())
-    live["steps"]["publish"].update(state="success", verifying=False)
-    p.update(latest="v1.5.2", pending=False)
-    send()
-    assert not page.locator("#banner").is_visible()
-    assert not page.locator(".node").count()
-    assert "1.5.2" in page.inner_text("#context")
-    page.click("#trials")
-    assert page.locator("#test").is_visible() and page.locator("#local").is_visible()
-    page.keyboard.press("Escape")
-    page.click('[data-tab="3"]')
-    assert (
-        page.locator("#view th").count()
-        == page.locator("#view tr").last.locator("td").count()
-    )
-    page.click('#view [data-run="demo"]')
-    assert page.locator("#canvas").is_visible()
-    page.click('[data-tab="1"]')
-    assert page.locator("#view th").count() == 5
-    page.click('[data-tab="2"]')
-    assert "more" in page.inner_text("#matches")
-    page.click("#closeRun")
-    p.update(version="1.5.3", sha="b" * 40, pending=True)
-    trial = new_run(p, {})
-    trial.update(state="success", end=time.time())
-    data["runs"][trial["id"]] = trial
-    send()
-    assert page.locator("#start").is_enabled()
-    for width in (390, 1280):
-        page.set_viewport_size({"width": width, "height": 850})
-        trial.update(state="success")
+            page.wait_for_timeout(200)
+            assert page.inner_text(".selected small") == "00:00.3"
+            if state == "failed":
+                assert page.locator("#copyIssue").count() == 1
+        page.keyboard.press("Escape")
+        for tab in [1, 2, 3, 4, 0]:
+            page.click(f'[data-tab="{tab}"]')
+            send()
+            if tab == 2:
+                page.fill("#search", "more")
+                send()
+                assert js(
+                    "document.activeElement===$('search')&&$('search').value==='more'"
+                )
+        p.update(version="1.5.2", sha="a" * 40)
+        live.update(state="failed", end=time.time())
         send()
-        y = page.locator("#hostsTitle").bounding_box()["y"]
-        trial.update(state="running")
-        trial.pop("end", None)
+        assert page.locator("#banner.failed").count()
+        assert page.locator("#hostsTitle").bounding_box()["y"] == baseline
+        page.click("[data-error]")
+        assert page.locator("#modal").is_visible()
+        page.keyboard.press("Escape")
+        page.click("[data-retry]")
+        assert js(
+            "sent.run_id==='0123456789abcdef0123456789abcdef' && sent.step_id==='windows'"
+        )
+        live.update(state="running")
+        live.pop("end")
+        s.update(state="success")
+        live["steps"]["publish"].update(state="running", verifying=True)
         send()
-        assert page.locator("#hostsTitle").bounding_box()["y"] == y
-        assert js("$('banner').scrollWidth <= $('banner').clientWidth")
+        assert page.inner_text("#revision") == "Publikálás ellenőrzése"
+        live.update(state="success", end=time.time())
+        live["steps"]["publish"].update(state="success", verifying=False)
+        p.update(latest="v1.5.2", pending=False)
+        send()
+        assert not page.locator("#banner").is_visible()
+        assert not page.locator(".node").count()
+        assert "1.5.2" in page.inner_text("#context")
+        assert page.locator("#tabs button").count() == 5
+        assert not page.locator("#closeRun,#portfolio").count()
+        page.click("#trials")
+        assert (
+            page.locator("#test").is_visible() and page.locator("#local").is_visible()
+        )
+        page.keyboard.press("Escape")
+        page.click('[data-tab="3"]')
+        assert (
+            page.locator("#view th").count()
+            == page.locator("#view tr").last.locator("td").count()
+        )
+        page.click('#view [data-run="0123456789abcdef0123456789abcdef"]')
+        assert page.locator("#canvas").is_visible()
+        page.click('[data-tab="1"]')
+        assert page.locator("#view th").count() == 5
+        page.click('[data-tab="2"]')
+        assert "more" in page.inner_text("#matches")
+        assert page.url.endswith("/runs/" + live["id"] + "/logs")
+        assert ui_path(js("location.pathname"))
+        page.go_back()
+        assert page.url.endswith("/timeline") and page.locator("#view th").count() == 5
+        page.go_forward()
+        page.reload()
+        send()
+        assert "more" in page.inner_text("#matches") and js("rid") == live["id"]
+        page.click("#back")
+        page.click('[data-app="perecix-capture"]')
+        p.update(version="1.5.3", sha="b" * 40, pending=True)
+        trial = new_run(p, {})
         trial.update(state="success", end=time.time())
-    js("localStorage.theme='dark'")
-    js("localStorage.lang='en'")
+        data["runs"][trial["id"]] = trial
+        send()
+        assert page.locator("#start").is_enabled()
+        for width in (390, 1280):
+            page.set_viewport_size({"width": width, "height": 850})
+            trial.update(state="success")
+            send()
+            y = page.locator("#hostsTitle").bounding_box()["y"]
+            trial.update(state="running")
+            trial.pop("end", None)
+            send()
+            assert page.locator("#hostsTitle").bounding_box()["y"] == y
+            assert js("$('banner').scrollWidth <= $('banner').clientWidth")
+            trial.update(state="success", end=time.time())
+        js("localStorage.theme='dark'")
+        js("localStorage.lang='en'")
+        page.reload()
+        send()
+        assert page.inner_text("#notice") == "Pending release" and js(
+            "document.body.classList.contains(\u0027dark\u0027)"
+        )
+        data["workers"] = {
+            h: dict(
+                online=True,
+                capabilities=["app", "notes", "safe", "capture"]
+                + ["extension"]
+                + (["android", "chrome"] if h == "mac" else []),
+            )
+            for h in ["mac", "windows"]
+        }
+        for name, spec in PRODUCTS.items():
+            data["products"][name] = {**p, "repo": name}
+            send()
+            page.click("#back")
+            page.click(f'[data-app="{name}"]')
+            assert page.url.endswith("/apps/" + name) and ui_path(
+                js("location.pathname")
+            )
+            page.click("#plan")
+            assert page.locator(".node").count() == len(spec["stages"]) + 3
+            assert page.locator(".links path").count() == 2 * len(spec["stages"]) + 1
+            page.click('[data-tab="4"]')
+            if spec["mobile"]:
+                assert js("Array.from($('host-android').options,x=>x.value)") == [
+                    "auto",
+                    "mac",
+                ]
+            page.click('[data-tab="0"]')
+            if name == "perecix-safe":
+                page.click("#plan")
+                assert "Mac" in page.inner_text("#node-chrome")
+                old = new_run(data["products"][name], {})
+                del old["steps"]["chrome"]
+                old["steps"]["build"]["needs"].remove("chrome")
+                old.update(state="success", end=time.time())
+                data["runs"][old["id"]] = old
+                send()
+                page.click('[data-tab="3"]')
+                assert page.locator("#view td").nth(7).inner_text() == "—"
+                page.click("#view [data-run]")
+                assert not page.locator("#node-chrome").count()
+                page.click('[data-tab="1"]')
+                assert (
+                    "—"
+                    in page.locator("#view tr").filter(has_text="Chrome").inner_text()
+                )
+            assert not errors, errors
+        page.click("#back")
+    data["products"] = {
+        name: {**p, "repo": name, "version": "1.5.3"} for name in PRODUCTS
+    }
+    data["workers"] = {
+        k: {"online": True, "busy": False, "capabilities": []}
+        for k in ("mac", "windows")
+    }
+    data["runs"] = {}
+    page.set_default_timeout(3500)
+    for x in data["products"].values():
+        x.update(pending=False, latest="v1.5.3")
+    data["products"]["perecix-safe"].update(pending=True, latest="v1.5.2")
+    for k in ("app", "capture", "notes"):
+        product = data["products"]["perecix-" + k]
+        run = new_run(product, {"dry": False})
+        data["runs"][run["id"]] = run
+        if k == "notes":
+            run.update(state="failed", end=time.time())
+            run["steps"]["mac"].update(state="failed", log="Fixture failure")
+        if k == "capture":
+            run["steps"]["windows"].update(state="running", start=time.time())
+            run["steps"]["mac"].update(state="running", start=time.time())
+    send()
+    assert page.locator(".host").count() == 3
+    assert "Offline" in page.inner_text('[data-worker="github"]')
+    assert all(
+        any(v in page.inner_text(f'[data-worker="{h}"]') for v in ("Busy", "Foglalt"))
+        for h in ("mac", "windows")
+    )
+    assert page.locator(".tile.running .detail small").count() == 3
+    assert js(
+        "Array.from(document.querySelectorAll('.tile perecix-logo'),el=>el.variant)"
+    ) == ["mark", "capture", "notes", "safe"]
+    assert js(
+        "Array.from(document.querySelectorAll('.tile perecix-logo')).every(el=>el.shadowRoot.querySelector('svg[data-sized] path.l'))"
+    )
+    assert js("document.querySelector('.tile.failed perecix-logo').status==='error'")
+    assert page.locator(".tile.waiting").count() == 1
+    assert page.locator(".tile.pending").count() == 1
+    assert "Fixture failure" in page.inner_text(".tile.failed")
+    assert all(x in page.inner_text(".tile.running") for x in ("Windows", "Mac"))
+    js("window.cards=[...document.querySelectorAll('.tile')]")
+    clock = page.inner_text(".tile.running [data-clock]")
+    page.wait_for_timeout(225)
+    send()
+    assert page.inner_text(".tile.running [data-clock]") != clock
+    assert js("cards.every((x,i)=>x===document.querySelectorAll('.tile')[i])")
+    assert not page.locator("#canvas:visible,#matches:visible").count()
+    # A missing host and a late heartbeat must not move any tiles.
+    before = js("cards.map(el=>el.offsetTop)")
+    data["workers"]["github"] = {"online": True, "busy": False}
+    data["workers"]["mac"]["online"] = False
+    send()
+    assert "Offline" in page.inner_text('[data-worker="mac"]')
+    assert js("document.querySelector('.tile.running perecix-logo').status==='offline'")
+    data["workers"]["mac"]["online"] = True
+    safe = new_run(data["products"]["perecix-safe"], {"dry": True})
+    data["runs"][safe["id"]] = safe
+    send()
+    assert before == js("cards.map(el=>el.offsetTop)")
+    assert page.locator('[data-app="perecix-safe"] .detail small').count() == 4
+    for width in (1280, 390, 320):
+        page.set_viewport_size({"width": width, "height": 850})
+        for theme in ("light", "dark"):
+            js("theme=>document.body.classList.toggle('dark',theme==='dark')", theme)
+            send()
+            assert js("document.documentElement.scrollWidth<=innerWidth")
+            assert js("new Set(cards.map(el=>el.offsetHeight)).size===1")
+            assert js("cards.every(x=>x.scrollWidth<=x.clientWidth)")
+            assert js(
+                "cards.every(x=>x.querySelector('.detail').getBoundingClientRect().bottom<=x.querySelector('.meta').getBoundingClientRect().top)"
+            )
+            assert (
+                js("document.querySelector('.brand path').getAttribute('d')")
+                == DEPLOY_LINE
+            )
+    previous = js("document.documentElement.lang")
+    page.click("#lang")
+    page.wait_for_function("old=>document.documentElement.lang!==old", arg=previous)
+    send()
+    assert js("document.documentElement.scrollWidth<=innerWidth")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.click('[data-app="perecix-capture"]')
+    assert page.locator("#canvas").is_visible()
+    assert page.locator("#tabs button").count() == 5
+    assert len(page.inner_text("#revision").splitlines()) == 3
+    assert js(
+        "getComputedStyle(document.querySelector('#revision')).whiteSpace==='pre-line'"
+    )
+    for i, slug in enumerate(["timeline", "logs", "history", "settings"], 1):
+        page.click(f'[data-tab="{i}"]')
+        path = "/apps/perecix-capture/" + slug
+        assert ui_path(path) and page.url.endswith(path)
+        page.goto("http://localhost" + path)
+        send()
+        assert page.locator(f'[data-tab="{i}"].on').count() == 1
+    page.go_back()
+    send()
+    page.click('[data-tab="3"]')
+    page.locator("#view [data-run]").first.click()
+    page.click('[data-tab="2"]')
+    url = page.url
+    assert "/runs/" in url and url.endswith("/logs")
+    page.go_back()
+    assert page.locator("#canvas").is_visible()
+    page.go_forward()
+    assert page.url == url
     page.reload()
     send()
-    assert page.inner_text("#notice") == "Pending release" and js(
-        "document.body.classList.contains(\u0027dark\u0027)"
-    )
-    data["workers"] = {
-        h: dict(
-            online=True,
-            capabilities=["app", "notes", "safe", "capture"]
-            + ["extension"]
-            + (["android", "chrome"] if h == "mac" else []),
-        )
-        for h in ["mac", "windows"]
-    }
-    for name, spec in PRODUCTS.items():
-        data["products"][name] = {**p, "repo": name}
-        send()
-        page.select_option("#repo", name)
-        page.click("#plan")
-        assert page.locator(".node").count() == len(spec["stages"]) + 3
-        assert page.locator(".links path").count() == 2 * len(spec["stages"]) + 1
-        page.click('[data-tab="4"]')
-        if spec["mobile"]:
-            assert js("Array.from($('host-android').options,x=>x.value)") == [
-                "auto",
-                "mac",
-            ]
-        page.click('[data-tab="0"]')
-        if name == "perecix-safe":
-            assert "Mac" in page.inner_text("#node-chrome")
-            old = new_run(data["products"][name], {})
-            del old["steps"]["chrome"]
-            old["steps"]["build"]["needs"].remove("chrome")
-            old.update(state="success", end=time.time())
-            data["runs"][old["id"]] = old
-            send()
-            page.click('[data-tab="3"]')
-            assert page.locator("#view td").nth(7).inner_text() == "—"
-            page.click("#view [data-run]")
-            assert not page.locator("#node-chrome").count()
-            page.click('[data-tab="1"]')
-            assert (
-                "—" in page.locator("#view tr").filter(has_text="Chrome").inner_text()
-            )
-        assert not errors, errors
+    assert page.locator("#search").is_visible() and js("rid") in url
+    for invalid in [
+        "/api/foo",
+        "/events",
+        "/apps/perecix-home",
+        "/apps/perecix-app/runs/../logs",
+    ]:
+        assert not ui_path(invalid)
     browser.close()
     print("UI checks passed")
