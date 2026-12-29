@@ -92,6 +92,8 @@ def controller(addr):
             self.respond("text/event-stream", "")
             try:
                 while True:
+                    with engine.events:
+                        revision = engine.revision
                     self.wfile.write(
                         (
                             "data: "
@@ -100,7 +102,10 @@ def controller(addr):
                         ).encode()
                     )
                     self.wfile.flush()
-                    time.sleep(2)
+                    with engine.events:
+                        engine.events.wait_for(
+                            lambda seen=revision: engine.revision != seen, timeout=2
+                        )
             except OSError:
                 pass
 

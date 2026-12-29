@@ -365,4 +365,7 @@ def reconcile(engine, r, s):
             extra += "\nTemporary branch retained: " + ref
     with engine.lock:
         s["log"] += "\n" + extra
-        finish(s, state, code=0 if state == "success" else 1)
+        if not publish or state != "success":
+            finish(s, state, code=0 if state == "success" else 1)
+            return
+    engine.verify_publication(r, s)

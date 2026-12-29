@@ -223,11 +223,21 @@ class Tests(unittest.TestCase):
                 ],
             ) as api,
             patch("deploy.publication.publish", return_value="test"),
+            patch(
+                "deploy.engine.api",
+                return_value={"tag_name": ref, "draft": False, "prerelease": False},
+            ) as lookup,
         ):
             self.e.tick()
             thread.return_value.start.assert_called_once()
             self.assertEqual(steps["publish"]["state"], "running")
+            revision = self.e.revision
             reconcile(self.e, self.r, steps["publish"])
+            lookup.assert_called_once_with(self.repo, "releases/tags/" + ref)
+            product = self.e.data["products"][self.repo]
+            self.assertEqual(product["latest"], ref)
+            self.assertFalse(product["pending"])
+            self.assertEqual(self.e.revision - revision, 2)
             self.e.tick()
             self.assertEqual(self.r["state"], "success")
             self.assertEqual(
@@ -244,6 +254,56 @@ class Tests(unittest.TestCase):
                 ),
                 self.id,
             )
+
+    def test_verify_restart_and_retry(self):
+        steps = self.start(mode="release", version="1.0.1")
+        for k in ("windows", "mac", "build"):
+            finish(steps[k], "success")
+        s = steps["publish"]
+        s.update(state="running", start=time.time())
+        with patch("deploy.engine.api", side_effect=TimeoutError()):
+            self.e.verify_publication(self.r, s)
+        self.assertGreater(s["next"], time.time())
+        self.e.db.close()
+        self.e = Engine(self.path)
+        r = self.e.data["runs"][self.r["id"]]
+        s = r["steps"]["publish"]
+        public = {"tag_name": "v1.0.1", "draft": False, "prerelease": False}
+        with (
+            patch("deploy.github.reconcile") as dispatch,
+            patch(
+                "deploy.engine.api",
+                side_effect=[
+                    dict(public, draft=True),
+                    dict(public, tag_name="v1.0.0"),
+                    public,
+                ],
+            ) as lookup,
+        ):
+            self.e.remote(r, s)
+            self.assertEqual(r["state"], "running")
+            self.e.remote(r, s)
+            self.assertEqual(r["state"], "failed")
+            self.assertEqual(lookup.call_count, 2)
+            p = self.e.data["products"][self.repo]
+            p.update(sha="b" * 40, pending=True)
+            args = {
+                "repo": self.repo,
+                "commit_sha": p["sha"],
+                "configuration": {"mode": "release", "version": p["version"]},
+            }
+            with self.assertRaisesRegex(ValueError, "already published"):
+                self.e.call("start_deploy", args)
+            self.e.call("retry_step", {"run_id": r["id"], "step_id": "publish"})
+            p.update(version="1.0.2")
+            self.e.remote(r, s)
+            self.assertEqual(r["state"], "success")
+            self.assertTrue(p["pending"])
+            self.assertEqual(p["latest"], "v1.0.1")
+            dispatch.assert_not_called()
+            p.update(version="1.0.1", latest=None, pending=True)
+            with self.assertRaisesRegex(ValueError, "already published"):
+                self.e.call("start_deploy", args)
 
     def test_failed_release(self):
         steps = self.start(mode="release", version="1.0.1")

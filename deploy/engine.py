@@ -4,11 +4,12 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
 
-from .base import HOSTS, PRODUCTS, clean, discover
+from .base import HOSTS, PRODUCTS, api, clean, discover
 from .packages import valid_manifest
 from .profiles import capable, script
 
@@ -147,6 +148,17 @@ def advance(r, workers):
         r["end"] = time.time()
 
 
+def version_key(tag):
+    return tuple(map(int, tag.lstrip("v").split("."))) if tag else ()
+
+
+def mark_published(product, tag):
+    if tag and version_key(tag) >= version_key(product.get("latest")):
+        product.update(
+            latest=tag, pending=version_key(product["version"]) > version_key(tag)
+        )
+
+
 class Engine:
     def __init__(self, path):
         self.lock = threading.RLock()
@@ -160,6 +172,58 @@ class Engine:
         self.pending = set()
         self.cloud_seen = 0
         self.errors = {}
+        self.events = threading.Condition(self.lock)
+        self.revision = 0
+
+    def notify(self):
+        self.save()
+        self.revision += 1
+        self.events.notify_all()
+
+    def released(self, product, version):
+        return version_key(product.get("latest")) >= version_key(version) or any(
+            old["repo"] == product["repo"]
+            and not old["dry"]
+            and old["version"] == version
+            and (old["state"] == "success" or old["steps"]["publish"].get("verifying"))
+            for old in self.data["runs"].values()
+        )
+
+    def verify_publication(self, r, s):
+        # Persist the read-only phase before I/O. Restarting must never dispatch again.
+        with self.lock:
+            if not s.get("verifying"):
+                s.update(verifying=True, checks=0)
+                self.notify()
+        tag = "v" + r["version"]
+        try:
+            release = api(r["repo"], "releases/tags/" + tag)
+            if release["tag_name"] != tag or release["draft"] or release["prerelease"]:
+                raise ValueError("No matching public release")
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            subprocess.SubprocessError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            with self.lock:
+                s["checks"] += 1
+                s["log"] += "\nRelease lookup: " + clean(exc)[:300]
+                if s["checks"] >= 3:
+                    finish(s, "failed", code=-1)
+                    advance(r, self.workers)
+                else:
+                    s["next"] = time.time() + 2 ** s["checks"]
+                self.notify()
+            return
+        with self.lock:
+            mark_published(self.data["products"][r["repo"]], tag)
+            s.pop("verifying")
+            finish(s, "success", code=0)
+            advance(r, self.workers)
+            self.notify()
 
     def save(self):
         with self.db:
@@ -340,6 +404,7 @@ class Engine:
                             server_time=time.time(),
                             workers=self.hosts(),
                             profiles=PRODUCTS,
+                            max_attempts=int(os.getenv("DEPLOY_ATTEMPTS", "3")),
                             errors=self.errors,
                         )
                     )
@@ -461,8 +526,12 @@ class Engine:
                         s["state"] == "running" for s in old["steps"].values()
                     ):
                         raise ValueError("Already active")
-                if not r["dry"] and not p["pending"]:
-                    raise ValueError("Version already published")
+                if not r["dry"] and (
+                    not p["pending"] or self.released(p, r["version"])
+                ):
+                    raise ValueError(
+                        "Version already published or awaiting confirmation"
+                    )
                 if mode != "local":
                     sources = [
                         x["id"]
@@ -479,7 +548,7 @@ class Engine:
                         r["reuse_pending"] = sources[0]
                         r["reuse_sources"] = sources
                 runs[r["id"]] = r
-                self.save()
+                self.notify()
                 return {"run_id": r["id"]}
             r = runs[a["run_id"]]
             steps = r["steps"]
@@ -504,6 +573,8 @@ class Engine:
             ):
                 if products[r["repo"]]["sha"] != r["sha"]:
                     raise ValueError("Refresh main before publication")
+                if self.released(products[r["repo"]], r["version"]):
+                    raise ValueError("Version already published")
                 r.update(approved=True, state="running")
             elif op in ("retry_step", "get_error_log"):
                 s = steps[a["step_id"]]
@@ -518,6 +589,20 @@ class Engine:
                         code=s.get("code"),
                         log=s["log"][-1800:],
                     )
+                if (
+                    s.get("verifying")
+                    and s["state"] == "failed"
+                    and r["state"] == "failed"
+                ):
+                    s.update(state="running", checks=0, next=0)
+                    s.pop("end", None)
+                    s.pop("code", None)
+                    r.pop("end", None)
+                    r.update(state="running")
+                    self.notify()
+                    return self.summary(r)
+                if not r["dry"] and self.released(products[r["repo"]], r["version"]):
+                    raise ValueError("Version already published")
                 if (
                     r["state"] != "failed"
                     or s.get("uncertain")
@@ -561,7 +646,7 @@ class Engine:
                 r.update(state="running", start_retry=time.time())
             else:
                 raise ValueError("Unavailable action")
-            self.save()
+            self.notify()
             return self.summary(r)
 
     def summary(self, r):
@@ -573,6 +658,7 @@ class Engine:
             mode=r.get("mode"),
             branch=r.get("branch", "main"),
             reused=r.get("reused"),
+            verifying=bool(r["steps"]["publish"].get("verifying")),
             state=r["state"],
             dry=r["dry"],
             measurements={
@@ -604,6 +690,10 @@ class Engine:
                 try:
                     p = discover(repo)
                     with self.lock:
+                        # A scan started before publication may return a stale release list.
+                        mark_published(
+                            p, self.data["products"].get(repo, {}).get("latest")
+                        )
                         self.data["products"][repo] = p
                         self.errors.pop(repo, None)
                         self.cloud_seen = time.time()
@@ -704,7 +794,10 @@ class Engine:
         from .github import reconcile
 
         try:
-            reconcile(self, r, s)
+            if s.get("verifying"):
+                self.verify_publication(r, s)
+            else:
+                reconcile(self, r, s)
         except Exception as e:
             with self.lock:
                 s["log"] = clean(e)
@@ -713,5 +806,6 @@ class Engine:
         finally:
             with self.lock:
                 self.pending.discard(s["id"])
-                s["next"] = time.time() + 10
+                if not s.get("verifying"):
+                    s["next"] = time.time() + 10
                 self.save()
