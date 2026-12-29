@@ -124,6 +124,19 @@ def handoff(task, out, info):
         raise ValueError("Draft digest mismatch")
 
 
+def check_extension(path, home, env, stop, report, invoke):
+    # Chrome has its own disposable --user-data-dir. Keep Windows known folders
+    # consistent for the pipe helper and launch Node outside the build shell.
+    report("Chrome: isolated extension checks")
+    return invoke(
+        ["node", "test/extension.mjs", str(home / "screens")],
+        path / "app",
+        dict(env, CHROME=str(chrome_path("windows"))),
+        stop,
+        report,
+    )
+
+
 def execute_packages(task, host, stop, report, bash, path, env, invoke):
     repo, k = task["repo"], task["step"]
     cfg = PRODUCTS[repo]
@@ -142,6 +155,7 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     root = build_root().resolve()
     home = path.parent / ("profile-" + task["id"])
     home.mkdir()
+    browser_env = env.copy() if k == "extension" and host == "windows" else None
     env.update(
         PERECIX_BUILD=str(root),
         PERECIX_PART=k,
@@ -168,7 +182,16 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
         parallel = root / repo / ("parallel-" + host)
         before = set(parallel.glob("run.*/ready.json"))
     report("Isolated " + k + " build and tests")
-    failure = invoke([bash, file, "--no-hand"], path, env, stop, report)
+    if browser_env is not None and "--prepare" not in (path / file).read_text(
+        encoding="utf8"
+    ):
+        raise ValueError("Update Capture extension adapter before testing")
+    mode = "--prepare" if browser_env is not None else "--no-hand"
+    failure = invoke([bash, file, mode], path, env, stop, report)
+    if not failure and browser_env is not None:
+        if stop.is_set():
+            return dict(state="cancelled")
+        failure = check_extension(path, home, browser_env, stop, report, invoke)
     if failure:
         return failure
     out = home / "packages"

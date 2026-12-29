@@ -183,6 +183,14 @@ function evidence(s){
  const tests=a?.android?.length?'<div>'+T('Emulátorteszt','Emulator checks')+' · '+E(a.android.join(' · '))+'</div>':''
  return '<div class="evidence"><div class="heading">'+T('Ellenőrzött fájlok','Verified files')+' · '+rows.length+'</div>'+rows.map(([name,d])=>'<div><b>'+E(name)+'</b><code>sha256: '+E((d||'—').replace(/^sha256:/,''))+'</code></div>').join('')+tests+'</div>'
 }
+function reason(s){
+ if(s.reason==='fetch')return T('A forrás letöltése nem sikerült.','Source fetch failed.')
+ if(s.reason==='offline'||s.state==='fallback')return T('Nincs elérhető, kompatibilis helyi gép.','No compatible local worker is online.')
+ if(s.reason==='other_local')return T('Másik kompatibilis helyi gép vette át.','Routed to another compatible local worker.')
+ if(s.step==='build')return T('Tiszta gépes próbák és szükség esetén védett aláírás.','Clean-machine checks and protected signing when required.')
+ if(s.step==='publish')return T('Aláírás védett környezetben, közzététel a vezérlőről a Release API-val.','Protected signing, then publication by the controller via the Release API.')
+ return ''
+}
 function inspect(k,refresh=false){
  step=k
  if(!refresh&&!tab)draw()
@@ -195,7 +203,7 @@ function inspect(k,refresh=false){
  $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
- patch($('detail'),'<p>'+E(names[s.where])+' · '+status[disconnected(s)?'offline':s.state]+'</p>'+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':s.state==='fallback'?'<p class="route">'+T('A helyi gép vagy a forrás nem volt elérhető. A GitHub végzi ezt a lépést.','Worker or source unavailable. GitHub handles this step.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha.slice(0,10))+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
+ patch($('detail'),'<p>'+E(names[s.where])+' · '+status[disconnected(s)?'offline':s.state]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state=='failed'&&!s.uncertain&&k!='publish'?'<button id="retry">'+T('Újra','Retry')+'</button>':'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,k,s.where,s.reason||'',s.remote||'',s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
  if($('retry'))$('retry').onclick=async()=>{await api('retry_step',{run_id:rid,step_id:k});$('modal').close()}
  }
@@ -257,9 +265,9 @@ function render(){
  $('portfolioTitle').textContent=T('Tárolók','Repositories')
  $('fresh').textContent='SSE · '+new Date().toLocaleTimeString()
  patch($('portfolio'),Object.values(D.products).map(p=>'<button data-repo="'+p.repo+'" class="entry row" style="background:transparent"><b>'+p.repo+'</b><span>main · '+p.version+'</span><span class="mono">'+p.sha.slice(0,8)+'</span><span class="tag">'+(p.pending?T('Kiadásra vár','Pending'):T('Kiadva','Released'))+'</span><small>'+E(p.latest)+'</small></button>').join(''))
- if(!tab&&r?.steps.build.jobs?.length){
- const jobs=r.steps.build.jobs.filter(j=>j.status!=='skipped')
- patch($('jobs'),'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote)+' ↗</a></div>'+jobs.map(j=>'<button class="entry row" data-step="build"><span>'+E(j.name)+'</span><small>'+E([j.runner||j.labels?.join(' '),j.phase,j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):''].filter(Boolean).join(' · '))+'</small><span style="color:'+color(j.status=='in_progress'?'running':j.status=='failure'?'failed':j.status)+'">'+E(j.status)+'</span></button>').join('')+'</div>')
+ if(!tab&&r&&(r.steps.build.jobs?.length||r.steps.publish.jobs?.length)){
+ const jobs=['build','publish'].flatMap(k=>(r.steps[k].jobs||[]).filter(j=>j.status!=='skipped').map(j=>({...j,k})))
+ patch($('jobs'),'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote)+' ↗</a></div>'+jobs.map(j=>'<button class="entry row" data-step="'+j.k+'"><span>'+E(j.name)+'</span><small>'+E([j.labels?.join(' ')||j.runner,j.phase,j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):''].filter(Boolean).join(' · '))+'</small><span style="color:'+color(j.status=='in_progress'?'running':j.status=='failure'?'failed':j.status)+'">'+E(j.status)+'</span></button>').join('')+'</div>')
  }else patch($('jobs'),'')
  if($('modal').open&&step&&r)inspect(step,true)
 }

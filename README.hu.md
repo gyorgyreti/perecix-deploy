@@ -18,7 +18,7 @@ A **Helyi próba** a két saját gépen futtatja a kiválasztott termék helyi l
 
 A felső sáv mindig a legfrissebb main verziót jelzi. Az Előzmények alatt nyithatod meg a régi futásokat. A Beállítások alatt vagy a tervben egy csomópontra kattintva módosíthatod a futás helyét. A futás közben az adott lépés állapota és naplója nyílik meg. A rendszer a legutóbbi 4000 karaktert tárolja lépésenként és próbálkozásonként. A Naplók nézetben kereshetsz, a diagnosztikát átmásolhatod a fejlesztői beszélgetésbe.
 
-Ha a gép még a kiosztás előtt offline, a teljes próbában a GitHub veszi át a hiányzó részt. Futás közbeni hálózati hibánál a Worker megőrzi az állapotot. Ha maga a Worker áll le, ellenőrizd a korábbi folyamatot és a zárolást újrapróbálás előtt. Bizonytalan GitHub-indításnál a rendszer biztonsági okból nem indít új példányt. A már elindított publikálás nem vonható vissza a felületen.
+Ha a gép még a kiosztás előtt offline, a teljes próbában először másik kompatibilis helyi gépet keres a vezérlő, majd szükség esetén a GitHub veszi át a hiányzó részt. Futás közbeni hálózati hibánál a Worker megőrzi az állapotot. Ha maga a Worker áll le, ellenőrizd a korábbi folyamatot és a zárolást újrapróbálás előtt. Bizonytalan GitHub-indításnál a rendszer biztonsági okból nem indít új példányt. A már elindított publikálás nem vonható vissza a felületen.
 
 ## Claude Code és Codex
 
@@ -26,7 +26,7 @@ Az [MCP-példák](README.md#optional-mcp) a vezérlő gépén futó klienshez va
 
 Az ellenőrző tesztek parancsa `python -m unittest -v`.
 
-A verify_candidate(repo, branch, commit_sha, configuration) a saját tárolóba feltöltött, megbízható fejlesztői ág legutolsó commitját ellenőrzi. A .github mappa egyezzen a main ággal. Csak local vagy trial választható. Nincs automatikus beolvasztás vagy kiadás. Az eredményhez használd a get_deploy_status és get_failed_steps eszközöket, a hiba részleteihez a get_error_log(run_id, step_id) hívást. Éles indításkor az azonos verzió legutóbbi sikeres fejlesztői buildje csak azonos Git-forrásfa, igazolt GitHub-futás, érvényes csomagazonosítók, egyező SHA-256 értékek és tesztjelölő esetén használható újra. Egyébként új ellenőrzés indul.
+A verify_candidate(repo, branch, commit_sha, configuration) a saját tárolóba feltöltött, megbízható fejlesztői ág legutolsó commitját ellenőrzi. A .github mappa egyezzen a main ággal. Csak local vagy trial választható. Nincs automatikus beolvasztás vagy kiadás. Az eredményhez használd a get_deploy_status és get_failed_steps eszközöket, a hiba részleteihez a get_error_log(run_id, step_id) hívást. Éles indításkor az azonos verzió sikeres fejlesztői vagy main buildje csak azonos Git-forrásfa, igazolt GitHub-futás, érvényes csomagazonosítók, egyező SHA-256 értékek és tesztjelölő esetén használható újra. Egyébként új ellenőrzés indul.
 
 ## Frissítés
 
@@ -43,10 +43,18 @@ A deploy/profiles.py tartalmazza a támogatott gépeket, a rögzített parancsok
 | Notes | NSIS és notes-core | DMG, archívum és helyi tesztek | APK és emulátorpróbák |
 | Safe | NSIS és vault-core | DMG, archívum, vault-core és a kulcskarika tesztprogramja | APK és emulátorpróbák |
 
-A Notes és Safe esetén a {"mode":"trial","windows":"windows","mac":"mac","android":"auto"} egyetlen Android-lépést indít. Az automatikus sorrend Mac, Windows, majd GitHub. A kézi lehetőségek mac, windows és github. A helyi próba minden szükséges platformhoz saját gépet igényel. A list_workers mutatja a képességeket, a get_release_plan a kiosztást. Az Androidhoz szükséges a meglévő JDK, SDK, NDK, a megfelelő API 35 emulátorkép és a termék buildhez használt klienskonfigurációja.
+A Notes és Safe esetén a {"mode":"trial","windows":"windows","mac":"mac","android":"auto"} egyetlen Android-lépést indít. Az automatikus sorrend Mac, Windows, majd GitHub. A kiválasztott gép elsőbbséget kap. A korábbi github beállítás mellett is a kompatibilis helyi gép az első. A helyi próba minden szükséges platformhoz saját gépet igényel. A list_workers mutatja a képességeket, a get_release_plan a kiosztást. Az Androidhoz szükséges a meglévő JDK, SDK, NDK, a megfelelő API 35 emulátorkép és a termék buildhez használt klienskonfigurációja.
 
 A Worker minden feladathoz külön forrásmappát és tesztprofilt használ. A fordítási gyorsítótár termékenként elkülönül. Az emulátor saját adatkönyvtárban, külön ADB-kiszolgálóval fut. A valódi telepítési és frissítési próbák, a Safe kulcskarika-tesztjének végrehajtása és az éles aláírás GitHubon maradnak. A tesztprofil nem operációs rendszer szintű elszigetelés, ezért csak saját ellenőrzött kódot futtass.
 
-Először a termékek Build munkafolyamatát frissítsd. Az App, Notes és Safe helyi szkriptjei feltöltés nélkül dolgoznak. Teljes próbánál és kiadásnál a Worker a csomagokat platformonként külön, nem publikált vázlatba tölti, utoljára a jegyzéket. Ellenőrzi a commitot és a fájlok SHA-256 értékeit. A GitHub az átvett csomagoknál kihagyja az adott fordítást, ellenőrzi a fájlokat és az emulátorteszteket, majd törli a felhasznált vázlatokat. Hibás teszt vagy eltérő csomag megállítja a futást. A Capture átadása változatlan.
+Először a termékek Build munkafolyamatát frissítsd. Az App, Notes és Safe helyi szkriptjei feltöltés nélkül dolgoznak. Teljes próbánál és kiadásnál a Worker a csomagokat platformonként külön, nem publikált vázlatba tölti, utoljára a jegyzéket. Ellenőrzi a commitot és a fájlok SHA-256 értékeit. A GitHub az átvett csomagoknál kihagyja az adott fordítást, ellenőrzi a fájlokat és az emulátorteszteket, majd törli a felhasznált vázlatokat. Hibás teszt vagy eltérő csomag megállítja a futást. A Capture is ezt a csomagátadást használja.
 
 Automatikus Android-kiosztásnál, ha a kiválasztott gép a feladat átvétele előtt elérhetetlenné válik, a vezérlő előbb a másik alkalmas helyi gépet keresi. A már futó feladat a gépén marad, és újracsatlakozáskor jelenti az eredményét. A két gépet a próba végéig tartsd ébren.
+
+## Helyi végrehajtás és kivételek
+
+A fejlesztő a módosítás gyors próbáit helyben végzi el. A PR, a push, a címke és az időzítő önmagában nem indít futtatógépet. A Deploy észleli a main változását, és az indítás után önállóan kezeli a sort. Foglalt gépre vár. Forrásletöltési hibánál másik kompatibilis gépet keres. Teszthiba vagy hibás csomag megállítja a kiadást.
+
+A Capture Chrome-próbája külön ideiglenes profilban fut. Windowson a csomag elkészítése után a Worker közvetlenül indítja a tesztet. Csak sikeres próba után adja át a csomagot. A Notes és Safe androidos próbái egyetlen helyi feladathoz tartoznak.
+
+A valódi telepítés, frissítés, kulcstár és képernyőrögzítés tiszta, eldobható gépet igényel. Ehhez jelenleg nincs beállított helyi virtuális gép. A GitHub biztosítja ezeket a gépeket, az App Linux-próbáját, valamint szükség esetén a védett Android- és Mac-aláírást. Csak hiányzó platform fordítása kerülhet át. Élesben a frissítőcsomagok aláírása is GitHubon marad. A vezérlő ellenőrzi a csomagokat, és a Releases API-val publikál. A lépések helye, ideje és a GitHub-feladatok a felületen és a get_deploy_status válaszában látszanak.

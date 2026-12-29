@@ -97,7 +97,15 @@ def advance(r, workers):
             continue
         if name in steps["build"]["needs"]:
             if s["where"] == "github":
-                finish(s, "hosted")
+                alternate = route(r["repo"], name, workers, None, s.get("excluded", []))
+                if alternate and s.get("reason") == "offline":
+                    s.update(
+                        where=alternate,
+                        command=script(r["repo"], name, alternate),
+                        reason="other_local",
+                    )
+                else:
+                    finish(s, "hosted")
             elif (
                 time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
                 or not capable(r["repo"], name, workers.get(s["where"], {}))
@@ -286,7 +294,11 @@ class Engine:
                     and s["where"] == h
                     and s["state"] == "waiting"
                 ):
-                    s["command"] = s["command"].split(" ")[0] + " --no-hand"
+                    s["command"] = s["command"].split(" ")[0] + (
+                        " --prepare + node test/extension.mjs"
+                        if h == "windows" and s["step"] == "extension"
+                        else " --no-hand"
+                    )
                     s.update(state="running", start=time.time())
                     self.save()
                     return {"task": self.task(r, s)}
@@ -452,21 +464,20 @@ class Engine:
                 if not r["dry"] and not p["pending"]:
                     raise ValueError("Version already published")
                 if mode != "local":
-                    source = next(
-                        (
-                            x
-                            for x in reversed(list(runs.values()))
-                            if x["repo"] == repo
-                            and x["dry"]
-                            and not x.get("local_only")
-                            and x["version"] == r["version"]
-                            and x["state"] == "success"
-                            and x["steps"]["build"].get("artifacts")
-                        ),
-                        None,
-                    )
-                    if source:
-                        r["reuse_pending"] = source["id"]
+                    sources = [
+                        x["id"]
+                        for x in reversed(list(runs.values()))
+                        if x["repo"] == repo
+                        and x["dry"]
+                        and not x.get("local_only")
+                        and not x.get("reused")
+                        and x["version"] == r["version"]
+                        and x["state"] == "success"
+                        and x["steps"]["build"].get("artifacts")
+                    ]
+                    if sources:
+                        r["reuse_pending"] = sources[0]
+                        r["reuse_sources"] = sources
                 runs[r["id"]] = r
                 self.save()
                 return {"run_id": r["id"]}
@@ -605,13 +616,31 @@ class Engine:
     def check_reuse(self, r):
         from .github import reusable
 
-        old = self.data["runs"][r["reuse_pending"]]
         try:
-            ok = reusable(r["repo"], r["sha"], old)
-        except Exception:
-            ok = False
+            old = next(
+                (
+                    x
+                    for sid in r.get("reuse_sources", [r["reuse_pending"]])
+                    if reusable(r["repo"], r["sha"], (x := self.data["runs"][sid]))
+                ),
+                None,
+            )
+        except Exception as exc:
+            with self.lock:
+                r["reuse_checks"] = r.get("reuse_checks", 0) + 1
+                b = r["steps"]["build"]
+                b["log"] = clean(exc)
+                if r["reuse_checks"] >= 3:
+                    finish(b, "failed", code=-1, uncertain=True)
+                    r.pop("reuse_pending", None)
+                    advance(r, self.workers)
+                else:
+                    r["reuse_after"] = time.time() + 15
+                self.pending.discard(r["id"])
+                self.save()
+            return
         with self.lock:
-            if ok and r["state"] == "running":
+            if old and r["state"] == "running":
                 r["reused"] = old["id"]
                 for k, s in r["steps"].items():
                     if k == "publish":
@@ -637,7 +666,9 @@ class Engine:
             before = json.dumps(self.data)
             for r in self.data["runs"].values():
                 if r.get("reuse_pending") and r["state"] == "running":
-                    if r["id"] not in self.pending:
+                    if r["id"] not in self.pending and time.time() >= r.get(
+                        "reuse_after", 0
+                    ):
                         self.pending.add(r["id"])
                         threading.Thread(
                             target=self.check_reuse, args=(r,), daemon=True
