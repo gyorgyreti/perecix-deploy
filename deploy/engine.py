@@ -11,8 +11,8 @@ import uuid
 
 from . import isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
+from .home_evidence import SOURCE_CHECKS, valid_result
 from .isolation import trial_routes
-from .home_evidence import valid_result
 from .packages import valid_manifest
 from .profiles import DEPLOYABLE, capable, script
 from .publication import resume_blocker
@@ -79,16 +79,18 @@ def finish(s, state, **data):
 
 
 def new_run(product, config):
+    mode = config.get("mode") if product["repo"] == "perecix-home" else None
     return dict(
         id=uid(),
-        local_only=config.get("local_only") is True,
+        **({"mode": mode} if mode else {}),
+        local_only=config.get("local_only") is True or mode == "local",
         repo=product["repo"],
         version=product["version"],
         sha=product["sha"],
-        dry=config.get("dry", True) is not False,
+        dry=mode != "release" and config.get("dry", True) is not False,
         state="running",
         start=time.time(),
-        steps=plan(product["repo"], config),
+        steps=plan(product["repo"], config, ci=mode == "ci"),
     )
 
 
@@ -108,6 +110,121 @@ def route(repo, name, workers, preferred, exclude=()):
     )
 
 
+def home_block(r, s, reason):
+    finish(s, "failed", reason=reason, code=-1)
+    finish(r, "failed")
+
+
+def advance_home(r, workers):
+    steps = r["steps"]
+    ci = r.get("mode", "ci" if "build" not in steps else "trial") == "ci"
+    specs = plan_specs(r["repo"], ci)
+    if steps.keys() != specs.keys():
+        finish(r, "failed", reason="invalid_home_plan")
+        return
+    now = time.time()
+    complete = True
+    for name, spec in specs.items():
+        s = steps[name]
+        if s["step"] != name or s["needs"] != list(spec["needs"]):
+            return home_block(r, s, "invalid_home_plan")
+        if "hosts" not in spec:
+            if s["state"] != "waiting" or s["where"] != spec["where"]:
+                return home_block(r, s, "unsupported_release_stage")
+            continue
+        ready = all(steps[k]["state"] == "success" for k in s["needs"])
+        host = s["where"]
+        if host not in spec["hosts"] or s["state"] not in (
+            "waiting",
+            "running",
+            "success",
+        ):
+            return home_block(r, s, "invalid_home_route")
+        if s["state"] == "success":
+            if (
+                not ready
+                or s.get("uncertain")
+                or not valid_result(Engine.task(r, s), s, host)
+            ):
+                return home_block(r, s, "invalid_home_evidence")
+            continue
+        complete = False
+        if s["state"] == "running":
+            if not ready:
+                return home_block(r, s, "invalid_home_dependencies")
+            if now - workers.get(host, {}).get("seen", 0) >= 15:
+                s.update(uncertain=True, reason="awaiting_worker")
+            continue
+        if not ready:
+            continue
+        chosen = route(r["repo"], name, workers, host, s.get("excluded", ()))
+        if chosen:
+            s.pop("blocker", None)
+            if chosen != host:
+                s.update(
+                    where=chosen,
+                    command=script(r["repo"], name, chosen),
+                    reason="other_local",
+                )
+            elif s.get("reason") in ("offline", "missing_capability"):
+                s.pop("reason")
+            continue
+        if now - r.get("reconnected", 0) < 15 or (
+            now - r["start"] < 15 and not s.get("excluded")
+        ):
+            continue
+        reason = (
+            "missing_infrastructure"
+            if s.get("excluded")
+            else (
+                "offline"
+                if now - workers.get(host, {}).get("seen", 0) >= 15
+                else "missing_capability"
+            )
+        )
+        if name == "update" and reason != "offline":
+            return home_block(r, s, "isolated_kernel_required")
+        if r.get("local_only") or r.get("mode") == "local":
+            return home_block(r, s, reason)
+        # Only independent source checks can eventually run without a cache transfer.
+        if name not in SOURCE_CHECKS:
+            s["blocker"] = (
+                "local_cache_required"
+                if name != "native"
+                else "windows_runtime_required"
+            )
+            return home_block(r, s, reason)
+        s.update(reason=reason, blocker="hosted_workflow_pending")
+    if complete:
+        if ci or (r["dry"] and r.get("mode") != "release"):
+            finish(r, "success")
+        else:
+            r["blocker"] = "signing_unavailable"
+
+
+def home_infra(r, s, h, result, workers):
+    if (
+        result.get("not_started") is not True
+        or result.get("uncertain")
+        or result.get("guest_failed")
+    ):
+        s["uncertain"] = True
+        return home_block(r, s, "unconfirmed_execution")
+    finish(s, "infra", code=result.get("code"), reason="missing_infrastructure")
+    history = s["history"] + [{k: v for k, v in s.items() if k != "history"}]
+    retry = step(s["step"], h, s["needs"], s["command"])
+    retry.update(
+        history=history,
+        attempt=s["attempt"] + 1,
+        required=True,
+        excluded=[*s.get("excluded", []), h],
+        queued=time.time(),
+    )
+    s.clear()
+    s.update(retry)
+    advance(r, workers)
+
+
 def advance(r, workers):
     steps = r["steps"]
     if r["state"] != "running":
@@ -115,10 +232,8 @@ def advance(r, workers):
     if any(s["state"] == "failed" for s in steps.values()):
         r.update(state="failed", end=time.time())
         return
-    # Home builds are worker jobs. Desktop hosted fallback and local trial
-    # completion would dispatch or skip the build before evidence arrives.
     if r["repo"] == "perecix-home":
-        return
+        return advance_home(r, workers)
     for name, s in steps.items():
         if s["state"] != "waiting" or not all(
             steps[k]["state"] in ("success", "fallback", "hosted") for k in s["needs"]
@@ -203,6 +318,9 @@ class Engine:
         row = self.db.execute("SELECT body FROM state WHERE id=1").fetchone()
         self.data = json.loads(row[0]) if row else dict(runs={}, products={}, config={})
         self.workers = {}
+        for run in self.data["runs"].values():
+            if run["repo"] == "perecix-home" and run["state"] == "running":
+                run["reconnected"] = time.time()
         self.pending = set()
         self.cloud_seen = 0
         self.errors = {}
@@ -219,7 +337,10 @@ class Engine:
             old["repo"] == product["repo"]
             and not old["dry"]
             and old["version"] == version
-            and (old["state"] == "success" or old["steps"]["publish"].get("verifying"))
+            and (
+                old["state"] == "success"
+                or old["steps"].get("publish", {}).get("verifying")
+            )
             for old in self.data["runs"].values()
         )
 
@@ -340,6 +461,12 @@ class Engine:
             )
             runs = self.data["runs"].values()
             for r in runs:
+                if r["repo"] == "perecix-home" and r["state"] == "running":
+                    before = json.dumps(r)
+                    advance(r, self.workers)
+                    if before != json.dumps(r):
+                        self.save()
+            for r in runs:
                 s = next(
                     (
                         x
@@ -355,11 +482,22 @@ class Engine:
                         finish(s, "cancelled")
                         self.save()
                         return {}
+                    if r["repo"] == "perecix-home" and (
+                        r["state"] != "running"
+                        or not capable(r["repo"], s["step"], self.workers[h])
+                    ):
+                        return {}
                     return {"task": self.task(r, s)}
                 if s["id"] != result["id"]:
                     continue
                 if r["state"] == "cancelled" and result["state"] == "running":
                     return {"cancel": s["id"]}
+                if r["repo"] == "perecix-home":
+                    if s.get("reason") == "awaiting_worker":
+                        s.pop("reason")
+                        s.pop("uncertain", None)
+                    if result.get("uncertain"):
+                        s["uncertain"] = True
                 s["log"] = clean(result.get("log", ""))
                 s["network_wait"] = result.get("network_wait", 0)
                 if result.get("cache_sha"):
@@ -379,10 +517,15 @@ class Engine:
                     return {}
                 if r["state"] == "cancelled":
                     state = "cancelled"
-                elif state == "infra" and r["repo"] == "perecix-home":
-                    s["reason"] = "missing_infrastructure"
-                    state = "failed"
-                elif state == "infra":
+                elif (
+                    state == "infra"
+                    and r["repo"] == "perecix-home"
+                    and r["state"] == "running"
+                ):
+                    home_infra(r, s, h, result, self.workers)
+                    self.save()
+                    return {"ack": result["id"]}
+                elif state == "infra" and r["repo"] != "perecix-home":
                     excluded = s.setdefault("excluded", [])
                     excluded.append(h)
                     alt = route(r["repo"], s["step"], self.workers, None, excluded)
@@ -415,7 +558,11 @@ class Engine:
                             self.save()
                             return {"ack": result["id"]}
                 elif state == "success" and r["repo"] == "perecix-home":
-                    if valid_result(self.task(r, s), result, h):
+                    if (
+                        not s.get("uncertain")
+                        and not result.get("guest_failed")
+                        and valid_result(self.task(r, s), result, h)
+                    ):
                         s["evidence"] = result["evidence"]
                     else:
                         state = "failed"
@@ -459,12 +606,18 @@ class Engine:
             if result:
                 return {"ack": result["id"]}
             for r in runs:
+                if r["state"] != "running":
+                    continue
                 s = next(
                     (
                         x
                         for x in r["steps"].values()
                         if x["where"] == h
                         and x["state"] == "waiting"
+                        and (
+                            r["repo"] != "perecix-home"
+                            or h not in x.get("excluded", [])
+                        )
                         and (
                             not x.get("cache_id")
                             or "resume-handoff-v1" in msg["capabilities"]
@@ -481,13 +634,14 @@ class Engine:
                     and s["where"] == h
                     and s["state"] == "waiting"
                 ):
-                    s["command"] = s["command"].split(" ")[0] + (
-                        " --prepare + node test/extension.mjs"
-                        if h == "windows" and s["step"] == "extension"
-                        else ""
-                        if s.get("workflow")
-                        else " --no-hand"
-                    )
+                    if r["repo"] != "perecix-home":
+                        s["command"] = s["command"].split(" ")[0] + (
+                            " --prepare + node test/extension.mjs"
+                            if h == "windows" and s["step"] == "extension"
+                            else ""
+                            if s.get("workflow")
+                            else " --no-hand"
+                        )
                     s.update(state="running", start=time.time())
                     if s.get("cache_id"):
                         s["command"] = "Verify and transfer cached packages"
@@ -495,16 +649,18 @@ class Engine:
                     return {"task": self.task(r, s)}
             return {}
 
-    def task(self, r, s):
+    @staticmethod
+    def task(r, s):
         task = {k: r[k] for k in ("repo", "sha", "dry", "version")} | dict(
             id=s["id"],
-            batch=r["steps"]["build"]["id"],
             guest_protocol=isolation.GUEST_PROTOCOL,
             **{k: s[k] for k in ("cache_id", "cache_sha", "cache_key") if k in s},
             step=s["step"],
             local_only=r.get("local_only", False),
         )
 
+        if "build" in r["steps"]:
+            task["batch"] = r["steps"]["build"]["id"]
         if r["repo"] == "perecix-home":
             task["run_id"] = r["id"]
             if s["step"] in ("arm64", "build", "integration", "update", "native"):
@@ -557,7 +713,8 @@ class Engine:
                             publication_blocks={
                                 x["id"]: resume_blocker(self.data, x)
                                 for x in runs.values()
-                                if x["steps"]["publish"]["state"] == "failed"
+                                if x["steps"].get("publish", {}).get("state")
+                                == "failed"
                             },
                             max_attempts=int(os.getenv("DEPLOY_ATTEMPTS", "3")),
                             errors=self.errors,
@@ -737,7 +894,7 @@ class Engine:
             if op == "cancel_deploy":
                 if r["state"] not in ("running", "approval"):
                     return self.summary(r)
-                if steps["publish"]["state"] == "running":
+                if steps.get("publish", {}).get("state") == "running":
                     raise ValueError("Publication already authorized and submitted")
                 r.update(state="cancelled", end=time.time())
                 for s in steps.values():
@@ -966,15 +1123,16 @@ class Engine:
             version=r["version"],
             commit_sha=r["sha"],
             mode=r.get("mode"),
+            **({"blocker": r["blocker"]} if r.get("blocker") else {}),
             branch=r.get("branch", "main"),
             reused=r.get("reused"),
-            verifying=bool(r["steps"]["publish"].get("verifying")),
+            verifying=bool(r["steps"].get("publish", {}).get("verifying")),
             state=r["state"],
             dry=r["dry"],
             trial_routes=trial_routes(r),
             problems={k: network.problem(s) for k, s in r["steps"].items()},
             publication_block=resume_blocker(self.data, r)
-            if r["steps"]["publish"]["state"] == "failed"
+            if r["steps"].get("publish", {}).get("state") == "failed"
             else None,
             measurements={
                 k: dict(
@@ -992,6 +1150,7 @@ class Engine:
                     )
                     else s["where"],
                     reason=s.get("reason"),
+                    **({"blocker": s["blocker"]} if s.get("blocker") else {}),
                     seconds=round(s.get("end", time.time()) - s["start"], 2)
                     if s.get("start")
                     else 0,
@@ -1099,6 +1258,9 @@ class Engine:
         with self.lock:
             before = json.dumps(self.data)
             for r in self.data["runs"].values():
+                if r["repo"] == "perecix-home":
+                    advance(r, self.workers)
+                    continue
                 if r.get("reuse_pending") and r["state"] == "running":
                     if r["id"] not in self.pending and time.time() >= r.get(
                         "reuse_after", 0
@@ -1109,8 +1271,6 @@ class Engine:
                         ).start()
                     continue
                 advance(r, self.workers)
-                if r["repo"] == "perecix-home":
-                    continue
                 for k, s in r["steps"].items():
                     if k not in ("build", "publish") and not (
                         s.get("workflow") and s["where"] == "github"

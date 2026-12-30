@@ -227,7 +227,9 @@ def execute_home(step, host, path, env, stop, report, invoke):
     else:
         raise ValueError("Invalid Home stage")
     if not tools:
-        return dict(state="infra", code=-1, log="Home tools unavailable")
+        return dict(
+            state="infra", not_started=True, code=-1, log="Home tools unavailable"
+        )
     launcher, npm = tools
     if step == "native":
         env.update(
@@ -250,7 +252,12 @@ def execute_home(step, host, path, env, stop, report, invoke):
         commands.extend(trial_commands(step, python, env, npm))
     elif step == "build":
         if not arm_docker(env):
-            return {"state": "infra", "code": -1, "log": "Missing ARM64 Docker"}
+            return {
+                "state": "infra",
+                "not_started": True,
+                "code": -1,
+                "log": "Missing ARM64 Docker",
+            }
         commands, python = prepare(False, env, launcher)
         commands.extend(
             [python, "devtool/python/build_runtime.py", "--platform", target]
@@ -267,6 +274,7 @@ def execute_home(step, host, path, env, stop, report, invoke):
         if not commands:
             return {
                 "state": "infra",
+                "not_started": True,
                 "code": -1,
                 "log": "Missing Home web inputs or ARM64 Docker",
             }

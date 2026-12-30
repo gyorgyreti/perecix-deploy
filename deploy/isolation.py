@@ -494,6 +494,8 @@ def hosted_conflict(run, jobs):
 
 def trial_routes(run):
     """Report observed outcomes separately from intent, including older Build jobs."""
+    if run.get("repo") == "perecix-home":
+        return {}
     routes = {}
     steps = run["steps"]
     build = steps["build"]

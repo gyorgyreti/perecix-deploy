@@ -96,12 +96,14 @@ def execute(task, host, stop, report):
             if not chrome_path(host).is_file():
                 return {
                     "state": "infra",
+                    "not_started": True,
                     "code": -1,
                     "log": "Missing Google Chrome channel",
                 }
         if task["step"] == "update" and not trial_runner():
             return {
                 "state": "infra",
+                "not_started": True,
                 "code": -1,
                 "log": "Missing disposable ARM64 kernel isolation",
             }
@@ -111,7 +113,12 @@ def execute(task, host, stop, report):
                 try:
                     runner = home_linux.probe(host, task["step"], env)
                 except home_linux.Unavailable as error:
-                    return {"state": "infra", "code": -1, "log": str(error)}
+                    return {
+                        "state": "infra",
+                        "not_started": True,
+                        "code": -1,
+                        "log": str(error),
+                    }
                 return checkout_job(task, host, stop, report, env, runner)
             return checkout_job(task, host, stop, report, env)
     return checkout_job(task, host, stop, report)
@@ -140,7 +147,7 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
         )
         git("git", "-c", "core.autocrlf=false", "checkout", "--detach", sha, cwd=path)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
-        return dict(state="infra", log=clean(e), code=-1)
+        return dict(state="infra", log=clean(e), code=-1, not_started=True)
     if (
         git("git", "rev-parse", "HEAD", cwd=path) != sha
         or parse_version(
@@ -295,6 +302,7 @@ def worker(address, listen=False):
                     result.update(
                         state="failed",
                         code=-1,
+                        uncertain=True,
                         log="Worker restarted. Verify previous subprocess before retry.",
                     )
             ws.send(

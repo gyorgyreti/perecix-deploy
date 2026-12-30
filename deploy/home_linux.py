@@ -140,7 +140,12 @@ def execute(runner, task, path, env, stop, report, invoke):
     name = "home-ci-" + uuid.uuid4().hex
     source = path.resolve() / ".git"
     if "," in str(source):
-        return {"state": "infra", "code": -1, "log": "Unsupported Docker mount path"}
+        return {
+            "state": "infra",
+            "code": -1,
+            "not_started": True,
+            "log": "Unsupported Docker mount path",
+        }
     command = [
         *base,
         "--name",
@@ -172,7 +177,12 @@ def execute(runner, task, path, env, stop, report, invoke):
     try:
         result = invoke(command, path.parent, env, stop, capture)
     except (OSError, subprocess.SubprocessError):
-        return {"state": "infra", "code": -1, "log": "Docker invocation failed"}
+        return {
+            "state": "infra",
+            "code": -1,
+            "uncertain": True,
+            "log": "Docker invocation failed",
+        }
     finally:
         if stop.is_set():
             try:

@@ -384,7 +384,9 @@ class HomeWorker(unittest.TestCase):
 
     @patch("deploy.home.arm_docker", return_value="docker")
     def test_controller_handoff(self, docker):
-        from deploy.engine import Engine, new_run
+        from copy import deepcopy
+
+        from deploy.engine import Engine, advance, new_run
         from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
         from deploy.windows_smoke import RUNTIME
@@ -560,8 +562,6 @@ class HomeWorker(unittest.TestCase):
         self.assertEqual(cmd[-1], proof["windows_inventory"])
         self.assertEqual(env["PIP_NO_INDEX"], "1")
         for state in ("skipped", "fallback"):
-            from copy import deepcopy
-
             rejected = dict(smoke, state=state, id=native["id"])
             self.assertFalse(valid_result(native, rejected))
             isolated = Engine(":memory:")
@@ -594,6 +594,14 @@ class HomeWorker(unittest.TestCase):
         )
         engine.heartbeat("mac", dict(msg, result=dict(result, id=gui["id"])))
         self.assertNotIn("task", engine.heartbeat("mac", msg))
+
+        missing = deepcopy(engine.data["runs"][run_data["id"]])
+        missing.update(start=0, reconnected=0, local_only=False)
+        advance(missing, engine.workers)
+        self.assertEqual(
+            missing["steps"]["update"]["reason"], "isolated_kernel_required"
+        )
+        self.assertEqual(missing["state"], "failed")
         msg["capabilities"].append("home-disposable-arm64")
         update = engine.heartbeat("mac", msg)["task"]
         self.assertEqual(update["step"], "update")
@@ -638,6 +646,54 @@ class HomeWorker(unittest.TestCase):
                 saved[stage]["evidence"]["build_manifest_sha256"],
                 proof["manifest_sha256"],
             )
+        from deploy.home_evidence import record
+
+        run = engine.data["runs"][run_data["id"]]
+        engine.tick()
+        self.assertEqual(run["state"], "running")
+        msg["capabilities"].extend(["python311", "python313"])
+        for key in ("python311", "python313"):
+            check = engine.heartbeat("windows", msg)["task"]
+            self.assertEqual(check["step"], key)
+            receipt = record(
+                None,
+                check,
+                None,
+                None,
+                runtime={
+                    "host": "windows",
+                    "kernel": "6.1",
+                    "python": "3." + key[-2:] + ".1",
+                    "arch": "x86_64",
+                    "image": "sha256:" + "a" * 64,
+                },
+            )
+            engine.heartbeat(
+                "windows",
+                msg
+                | {
+                    "result": {
+                        "id": check["id"],
+                        "state": "success",
+                        "code": 0,
+                        "evidence": receipt,
+                    }
+                },
+            )
+        for mode in ("trial", "release", "local"):
+            candidate = deepcopy(run)
+            candidate.update(
+                mode=mode, local_only=mode == "local", dry=mode != "release"
+            )
+            engine.data["runs"][run["id"]] = candidate
+            engine.tick()
+            self.assertEqual(
+                candidate["state"], "running" if mode == "release" else "success"
+            )
+            self.assertEqual(candidate["steps"]["sign"]["state"], "waiting")
+            self.assertEqual(candidate["steps"]["publish"]["state"], "waiting")
+            if mode == "release":
+                self.assertEqual(candidate["blocker"], "signing_unavailable")
         engine.db.close()
         destination = self.root / "unsigned"
         destination.mkdir()
