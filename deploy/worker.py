@@ -81,6 +81,23 @@ def execute(task, host, stop, report):
         and re.fullmatch("[a-f0-9]{40}", sha)
     ):
         raise ValueError("Invalid source")
+    if repo == "perecix-home" and task["step"] == "sign":
+        from . import home_sign_worker
+
+        home_sign_worker.validate(task, host)
+        try:
+            if home_sign_worker.waiting(HOME, task):
+                return dict(
+                    state="success",
+                    code=0,
+                    binding=task["snapshot"]["steps"]["sign"]["binding"],
+                )
+            with tempfile.TemporaryDirectory() as root:
+                return checkout_job(
+                    task, host, stop, report, home_environment(Path(root))
+                )
+        except Exception:
+            return dict(state="failed", code=-1, log="Home verification failed")
     stage = PRODUCTS[repo]["stages"].get(task["step"], {})
     if host not in stage.get("hosts", []) or not re.fullmatch(
         "[a-f0-9]{32}", task["id"]
@@ -129,7 +146,9 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
     git = partial(run, env=home_env) if home_env else run
     if task.get("cache_id"):
         return resume_handoff(task, host, stop, report)
-    path = (Path(home_env["HOME"]) if runner else HOME / "work") / task["id"]
+    path = (
+        Path(home_env["HOME"]) if runner or task["step"] == "sign" else HOME / "work"
+    ) / task["id"]
     path.mkdir(parents=True, exist_ok=False)
     report("git fetch " + sha)
     try:
@@ -158,6 +177,10 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
         raise ValueError("Source mismatch")
     if stop.is_set():
         return dict(state="cancelled")
+    if repo == "perecix-home" and task["step"] == "sign":
+        from . import home_sign_worker
+
+        return home_sign_worker.check(HOME, path, task, home_env)
     if runner:
         result = home_linux.execute(runner, task, path, home_env, stop, report, invoke)
         if result["state"] == "success":
@@ -207,6 +230,8 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
 def worker(address, listen=False):
     host = {"darwin": "mac", "win32": "windows"}[sys.platform]
     caps = capabilities(host) + [capability(host), "resume-handoff-v1"]
+    if host == "mac" and "home" in caps:
+        caps.append("home-sign-v1")
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)
     stop = threading.Event()

@@ -124,7 +124,10 @@ def advance_home(r, workers):
         return
     sign = steps.get("sign", {})
     release = r.get("mode") == "release" and r.get("dry") is False
-    if "request" in sign or "binding" in sign:
+    if (
+        sign.keys() & {"request", "binding", "poll", "evidence"}
+        or sign.get("state") == "success"
+    ):
         if (
             not release
             or "request" not in sign
@@ -142,7 +145,8 @@ def advance_home(r, workers):
         if s["step"] != name or s["needs"] != list(spec["needs"]):
             return home_block(r, s, "invalid_home_plan")
         if "hosts" not in spec:
-            if s["state"] != "waiting" or s["where"] != spec["where"]:
+            allowed = ("waiting", "success") if name == "sign" else ("waiting",)
+            if s["state"] not in allowed or s["where"] != spec["where"]:
                 return home_block(r, s, "unsupported_release_stage")
             continue
         ready = all(steps[k]["state"] == "success" for k in s["needs"])
@@ -391,6 +395,8 @@ class Engine:
             pins = sign.get("request")
             if (
                 run["state"] != "running"
+                or sign["state"] != "waiting"
+                or "poll" in sign
                 or not pins
                 or pins["request_id"] != request_id
             ):
@@ -545,6 +551,45 @@ class Engine:
                     advance(r, self.workers)
                     if before != json.dumps(r):
                         self.save()
+            # A poll is a separate spool job. The logical stage waits across polls.
+            for r in runs:
+                if r["repo"] != "perecix-home" or r["state"] != "running":
+                    continue
+                sign = r["steps"].get("sign", {})
+                if sign.get("state") != "waiting" or "request" not in sign:
+                    continue
+                if result and result["id"] == sign.get("poll") and "poll" in sign:
+                    if h != "mac":
+                        return {}
+                    if result["state"] == "running":
+                        return {}
+                    sign.pop("poll")
+                    try:
+                        bound = "binding" in sign
+                        if home_signing.accept(r, result):
+                            sign.pop("next_poll", None)
+                            finish(sign, "success", code=0)
+                        elif bound:
+                            sign["next_poll"] = time.time() + 30
+                        advance(r, self.workers)
+                    except (KeyError, TypeError, ValueError):
+                        home_block(r, sign, "invalid_signing_result")
+                    self.notify()
+                    return {"ack": result["id"]}
+                if (
+                    not result
+                    and h == "mac"
+                    and "home-sign-v1" in msg["capabilities"]
+                    and time.time() >= sign.get("next_poll", 0)
+                ):
+                    sign.setdefault("poll", uid())
+                    self.save()
+                    try:
+                        return {"task": home_signing.assignment(r)}
+                    except ValueError:
+                        home_block(r, sign, "oversized_signing_task")
+                        self.notify()
+                        return {}
             for r in runs:
                 s = next(
                     (

@@ -131,7 +131,7 @@ class HomeWorker(unittest.TestCase):
         return self.enterContext(patch("deploy.home_linux.inspect_output"))
 
     def test_linux_ci(self):
-        from deploy.home_evidence import valid_result, seal
+        from deploy.home_evidence import seal, valid_result
 
         probe = self.docker_fixture()
         for host, key, version in (
@@ -407,13 +407,62 @@ class HomeWorker(unittest.TestCase):
 
     @patch("deploy.home.arm_docker", return_value="docker")
     def test_controller_handoff(self, docker):
+        import json
         from copy import deepcopy
 
+        from deploy import cli
         from deploy.engine import Engine, advance, new_run
         from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
         from deploy.windows_smoke import RUNTIME
 
+        # A tiny pinned contract exercises the real isolated interpreter.
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "__init__.py").touch()
+        (tools / "release_artifacts.py").write_text(r"""
+import sys
+assert sys.flags.isolated
+PAYLOAD = "data/boot/payload.tar.gz"
+class sig:
+    KEYS_FILE = "fixture.json"
+    @staticmethod
+    def load_keys(path):
+        return path.read_bytes()
+class package:
+    MAX_HEAD = 262144
+    MACHINE = "linux-arm64"
+    MAGIC = b"perecix-home update 1\n"
+    @staticmethod
+    def file_name(version):
+        return f"perecix-home-{version}-linux-arm64.update"
+def statements(*args, **kwargs):
+    return "controller", "machine"
+def verify_outputs(folder, *args, **kwargs):
+    assert (folder / "RELEASE.json").read_bytes() == b"x"*100
+""")
+        (self.root / "controller").mkdir()
+        (self.root / "controller/fixture.json").write_bytes(b"fixture")
+        env = home_environment(self.root)
+        from deploy.base import run as git_run
+
+        git_run("git", "add", "tools", "controller", cwd=self.root, env=env)
+        git_run(
+            "git",
+            "-c",
+            "user.name=Perecix",
+            "-c",
+            "user.email=info@perecix.hu",
+            "commit",
+            "-qm",
+            "Fixture contract",
+            cwd=self.root,
+            env=env,
+        )
+        self.task["sha"] = git_run("git", "rev-parse", "HEAD", cwd=self.root, env=env)
+        store = self.root / "home-signing"
+        store.mkdir()
+        (store / "approved-public.json").write_bytes(b"fixture")
         content = b"bundle" * 14000
         asset = "edge/frontend/dist/assets/main.js"
 
@@ -706,7 +755,12 @@ class HomeWorker(unittest.TestCase):
         for mode in ("trial", "release", "local"):
             candidate = deepcopy(run)
             candidate.update(
-                mode=mode, local_only=mode == "local", dry=mode != "release"
+                mode=mode,
+                local_only=mode == "local",
+                dry=mode != "release",
+                approved=mode == "release",
+                branch="main",
+                request_id="release",
             )
             engine.data["runs"][run["id"]] = candidate
             engine.tick()
@@ -720,10 +774,64 @@ class HomeWorker(unittest.TestCase):
                 sign = candidate["steps"]["sign"]
                 pins = sign["request"]
                 self.assertEqual(pins["manifest_sha256"], proof["manifest_sha256"])
-                args = (run["id"], pins["request_id"], "a" * 64, "b" * 64)
+                args = (
+                    run["id"],
+                    pins["request_id"],
+                    *(
+                        hashlib.sha256(v).hexdigest()
+                        for v in (b"controller", b"machine")
+                    ),
+                )
                 with self.assertRaises(ValueError):
                     engine.bind_home_statements(run["id"], "0" * 64, *args[2:])
-                output = engine.bind_home_statements(*args)
+                from deploy import home_sign_worker, home_signing
+
+                for change in (
+                    {"approved": False},
+                    {"dry": True},
+                    {"branch": "other"},
+                    {"request_id": "trial"},
+                ):
+                    unauthorized = deepcopy(candidate)
+                    unauthorized.update(change)
+                    advance(unauthorized, {})
+                    self.assertEqual(unauthorized["state"], "failed")
+                msg["capabilities"].append("home-sign-v1")
+                ws = Mock()
+                ws.request.path = "/"
+                ws.__iter__ = Mock(
+                    return_value=iter([json.dumps(dict(msg, host="mac"))])
+                )
+                relay = Mock()
+                relay.pending.is_set.return_value = False
+                with patch.object(cli, "peer_host", return_value="mac"):
+                    cli.handle_worker(ws, engine, relay)
+                first = json.loads(ws.send.call_args.args[0])["task"]
+                self.assertNotIn("binding", first["snapshot"]["steps"]["sign"])
+                home_sign_worker.validate(first, "mac")
+                with self.assertRaises(ValueError):
+                    worker.execute(first, "windows", threading.Event(), Mock())
+                bad = deepcopy(first)
+                bad["snapshot"]["steps"]["native"]["evidence"]["manifest_sha256"] = (
+                    "0" * 64
+                )
+                with self.assertRaises(ValueError):
+                    worker.execute(bad, "mac", threading.Event(), Mock())
+                binding = home_signing.binding(pins, *args[2:])
+                output = binding["output_id"]
+
+                def execute_sign(job):
+                    return dict(
+                        worker.execute(deepcopy(job), "mac", threading.Event(), Mock()),
+                        id=job["id"],
+                    )
+
+                result = execute_sign(first)
+                self.assertEqual(result.get("binding"), binding, result)
+                self.assertFalse((store / "inputs").exists())
+                engine.heartbeat("windows", dict(msg, result=result))
+                self.assertNotIn("binding", sign)
+                engine.heartbeat("mac", dict(msg, result=result))
                 engine.db.close()
                 engine = Engine(db)
                 engine.tick()
@@ -750,6 +858,54 @@ class HomeWorker(unittest.TestCase):
                     self.assertEqual(broken["state"], "failed")
                 broken = deepcopy(saved_run)
                 broken["steps"]["native"]["state"] = "waiting"
+                advance(broken, {})
+                self.assertEqual(broken["state"], "failed")
+                poll = engine.heartbeat("mac", msg)["task"]
+                self.assertNotEqual(poll["id"], first["id"])
+                self.assertEqual(poll["snapshot"]["steps"]["sign"]["binding"], binding)
+                engine.db.close()
+                engine = Engine(db)
+                self.assertEqual(engine.heartbeat("mac", msg)["task"], poll)
+                result = execute_sign(poll)
+                self.assertEqual(result.get("binding"), binding, result)
+                self.assertNotIn("payload", json.dumps(result))
+                self.assertTrue((store / "inputs" / (output + ".json")).is_file())
+                engine.heartbeat("mac", dict(msg, result=result))
+                self.assertEqual(engine.heartbeat("mac", msg), {})
+                saved = engine.data["runs"][run["id"]]["steps"]["sign"]
+                saved["next_poll"] = 0
+                final = engine.heartbeat("mac", msg)["task"]
+                with patch.object(worker, "checkout_job", side_effect=AssertionError):
+                    self.assertEqual(execute_sign(final)["binding"], binding)
+                folder = store / "outputs" / output
+                folder.mkdir()
+                (folder / "RELEASE.json").write_bytes(b"x" * 100)
+                self.assertEqual(execute_sign(final)["state"], "failed")
+                for name in (
+                    "perecix-home-linux-arm64.json",
+                    f"perecix-home-{run['version']}-linux-arm64.update",
+                ):
+                    (folder / name).write_bytes(b"x" * 100)
+                result = execute_sign(final)
+                self.assertIn("evidence", result)
+                forged = deepcopy(result)
+                forged["evidence"]["files"]["RELEASE.json"]["sha256"] = "0" * 64
+                with self.assertRaises(ValueError):
+                    home_signing.accept(
+                        deepcopy(engine.data["runs"][run["id"]]), forged
+                    )
+                engine.heartbeat("mac", dict(msg, result=result))
+                engine.db.close()
+                engine = Engine(db)
+                engine.tick()
+                done = engine.data["runs"][run["id"]]
+                self.assertEqual(done["steps"]["sign"]["state"], "success")
+                self.assertEqual(done["steps"]["publish"]["state"], "waiting")
+                self.assertEqual(done["blocker"], "awaiting_publication")
+                broken = deepcopy(done)
+                broken["steps"]["sign"]["evidence"]["files"]["RELEASE.json"][
+                    "size"
+                ] += 1
                 advance(broken, {})
                 self.assertEqual(broken["state"], "failed")
             else:

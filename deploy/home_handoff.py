@@ -106,3 +106,54 @@ def handoff(home, root, run, host, trusted_keys):
             file.write(raw)
     ev.require(ev.checked(receipt, False).read_bytes() == raw)
     return {"binding": binding, "evidence": evidence}
+
+
+def local_exchange(home, root, run):
+    """Only public statements go into the owner's local inbox."""
+    from tools import release_artifacts as contract
+
+    store = ev.directory(home, ("home-signing",))
+    trust = ev.checked(store / "approved-public.json", False)
+    keys = contract.sig.load_keys(trust)
+    result = handoff(home, root, run, "mac", keys)
+    if "payload" in result:
+        inbox = ev.directory(store, ("inputs",), True)
+        output = result["binding"]["output_id"]
+        target = inbox / (output + ".json")
+        body = dict(
+            request=run["steps"]["sign"]["request"],
+            binding=result["binding"],
+            controller=result["controller"],
+            machine=result["machine"],
+        )
+        raw = json.dumps(body, sort_keys=True).encode()
+        if not present(target):
+            with target.open("xb") as stream:
+                stream.write(raw)
+        ev.require(ev.checked(target, False).read_bytes() == raw)
+        return {"binding": result["binding"]}
+    return result
+
+
+def child():
+    import sys
+    from pathlib import Path
+
+    home, root = map(Path, sys.argv[2:4])
+    run = json.load(sys.stdin)
+    sys.path.insert(0, str(root))
+    # The Mac kernel releases the lock even if verification is interrupted.
+    store = ev.directory(ev.checked(home, True), ("home-signing",))
+    if sys.platform == "darwin":
+        import fcntl
+        import os
+
+        descriptor = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = local_exchange(home, root, run)
+        finally:
+            os.close(descriptor)
+    else:
+        result = local_exchange(home, root, run)
+    print(json.dumps(result))
