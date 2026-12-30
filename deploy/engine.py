@@ -507,16 +507,16 @@ class Engine:
 
         if r["repo"] == "perecix-home":
             task["run_id"] = r["id"]
-            if s["step"] in ("arm64", "build", "integration", "update"):
+            if s["step"] in ("arm64", "build", "integration", "update", "native"):
                 mac = r["steps"]["mac"]
                 task.update(web_id=mac["id"], web=mac.get("evidence"))
-            if s["step"] in ("integration", "update"):
+            if s["step"] in ("integration", "update", "native"):
                 build = r["steps"]["build"]
                 task.update(build_id=build["id"], build=build.get("evidence"))
                 if s["step"] == "integration":
                     win = r["steps"]["windows"]
                     task.update(windows_id=win["id"], windows=win.get("evidence"))
-            if s["step"] in ("build", "integration", "update"):
+            if s["step"] in ("build", "integration", "update", "native"):
                 arm = r["steps"]["arm64"]
                 task.update(payload_id=arm["id"], payload=arm.get("evidence"))
         return task

@@ -145,6 +145,8 @@ def checkout_job(task, host, stop, report, home_env=None):
     if stop.is_set():
         return dict(state="cancelled")
     if home_env:
+        if task["step"] == "native":
+            home_evidence.prepare_native(HOME, task, home_env)
         if task["step"] in ("integration", "update"):
             home_evidence.prepare_trial(HOME, task, path, home_env, trial_runner())
         if task["step"] in ("arm64", "build", "integration"):

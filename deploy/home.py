@@ -235,6 +235,7 @@ def execute_home(step, host, path, env, stop, report, invoke):
     elif (step, host) in (
         ("api", "mac"),
         ("windows", "windows"),
+        ("native", "windows"),
         ("mac", "mac"),
         ("arm64", "mac"),
         ("build", "mac"),
@@ -247,7 +248,23 @@ def execute_home(step, host, path, env, stop, report, invoke):
     if not tools:
         return dict(state="infra", code=-1, log="Home tools unavailable")
     launcher, npm = tools
-    if step in ("integration", "update"):
+    if step == "native":
+        env.update(
+            PIP_NO_INDEX="1",
+            PIP_ONLY_BINARY=":all:",
+            PIP_NO_CACHE_DIR="1",
+            PIP_DISABLE_PIP_VERSION_CHECK="1",
+        )
+        commands = [
+            [
+                *launcher,
+                "-I",
+                str(Path(__file__).with_name("windows_smoke.py").resolve()),
+                env["HOME_RUNTIME"],
+                env["HOME_INVENTORY"],
+            ]
+        ]
+    elif step in ("integration", "update"):
         commands, python = prepare(False, env, launcher)
         commands.extend(trial_commands(step, python, env, npm))
     elif step == "build":

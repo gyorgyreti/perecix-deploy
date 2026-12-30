@@ -152,6 +152,14 @@ PRODUCTS = {
                 "outputs": list(BUILD_PARTS),
                 "required": True,
             },
+            "native": {
+                "hosts": ["windows"],
+                "script": "windows-runtime-smoke",
+                "needs": ["build"],
+                "files": [],
+                "outputs": [],
+                "required": True,
+            },
             "integration": {
                 "hosts": ["mac"],
                 "script": "simulated-integration-gui",
@@ -169,7 +177,7 @@ PRODUCTS = {
                 "required": True,
             },
             "sign": planned_stage(
-                "local", "ed25519", "integration", "update", *PYTHONS
+                "local", "ed25519", "integration", "update", "native", *PYTHONS
             ),
             "publish": planned_stage("github", "github-release", "sign"),
         },

@@ -280,6 +280,14 @@ class HomeWorker(unittest.TestCase):
                 self.assertEqual((path / asset).read_bytes(), b"bundle")
                 names = PI_OUTPUTS
             elif command[-1] == "tools.controller_packages":
+                for item in (
+                    "requirements-controller.txt",
+                    "dist/windows-x64/python.tar.gz",
+                    "dist/windows-x64/wheels/example.whl",
+                ):
+                    file = path / item
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_bytes(b"fixture")
                 names = [
                     name for name in BUILD_FILES if name.startswith("data/controller/")
                 ]
@@ -411,6 +419,42 @@ class HomeWorker(unittest.TestCase):
             engine.data["runs"][run_data["id"]]["steps"]["build"]["evidence"], proof
         )
         self.invoke.reset_mock()
+        from deploy.windows_smoke import RUNTIME
+
+        native = engine.heartbeat("windows", msg)["task"]
+        self.assertEqual(native["step"], "native")
+        with self.assertRaises(FileNotFoundError):
+            self.job(**dict(native, id="a" * 32))
+        incoming = self.root / "home-inputs" / native["run_id"] / build["id"] / RUNTIME
+        incoming.parent.mkdir(parents=True)
+        incoming.write_bytes(b"broken")
+        with self.assertRaises(ValueError):
+            self.job(**dict(native, id="e" * 32))
+        self.invoke.assert_not_called()
+        incoming.write_bytes(b"bundle")
+        smoke = self.job(**native)
+        self.assertTrue(valid_result(native, smoke))
+        self.invoke.assert_called_once()
+        cmd, _, env, *_ = self.invoke.call_args.args
+        self.assertEqual(Path(cmd[-3]).name, "windows_smoke.py")
+        self.assertEqual(cmd[-1], proof["windows_inventory"])
+        self.assertEqual(env["PIP_NO_INDEX"], "1")
+        for state in ("skipped", "fallback"):
+            from copy import deepcopy
+
+            rejected = dict(smoke, state=state, id=native["id"])
+            self.assertFalse(valid_result(native, rejected))
+            isolated = Engine(":memory:")
+            self.addCleanup(isolated.db.close)
+            failed = deepcopy(engine.data["runs"][native["run_id"]])
+            isolated.data["runs"][failed["id"]] = failed
+            isolated.heartbeat("windows", dict(msg, result=rejected))
+            self.assertEqual(failed["state"], "failed")
+            self.assertEqual(failed["steps"]["native"]["state"], "failed")
+        for key in ("run_id", "build_id", "batch", "id", "sha", "version", "repo"):
+            self.assertFalse(valid_result(native | {key: "0" * 32}, smoke))
+        engine.heartbeat("windows", dict(msg, result=dict(smoke, id=native["id"])))
+        self.invoke.reset_mock()
         gui = engine.heartbeat("mac", msg)["task"]
         self.assertEqual(gui["step"], "integration")
         result = self.job("mac", **gui)
@@ -469,7 +513,7 @@ class HomeWorker(unittest.TestCase):
         engine.db.close()
         engine = Engine(db)
         saved = engine.data["runs"][run_data["id"]]["steps"]
-        for stage in ("integration", "update"):
+        for stage in ("integration", "update", "native"):
             self.assertEqual(
                 saved[stage]["evidence"]["build_manifest_sha256"],
                 proof["manifest_sha256"],

@@ -21,6 +21,7 @@ from .home import (
     WINDOWS_CHECKS,
 )
 from .packages import digest
+from .windows_smoke import IMPORTS, RUNTIME, fingerprint
 
 KINDS = {
     **{key: ("linux", "ruff-full-" + v) for key, v in PYTHONS.items()},
@@ -29,6 +30,7 @@ KINDS = {
     "mac": ("mac", "web-dist"),
     "arm64": ("linux-arm64", "pi-payload"),
     "build": ("multi", "unsigned-build"),
+    "native": ("windows-x64", "offline-runtime"),
     "integration": ("mac", "simulated-gui"),
     "update": ("linux-arm64", "synthetic-rollback"),
 }
@@ -101,7 +103,9 @@ def trial_origin(task):
         "build_manifest_sha256": build["manifest_sha256"],
         "web_manifest_sha256": task["web"]["manifest_sha256"],
     }
-    if task["step"] == "integration":
+    if task["step"] == "native":
+        result.update(runtime=build["files"][RUNTIME], checks=[IMPORTS])
+    elif task["step"] == "integration":
         validate(dict(task, step="windows", id=task["windows_id"]), task["windows"])
         result.update(
             windows_id=task["windows_id"],
@@ -118,6 +122,21 @@ def trial_origin(task):
             checks=[*MIGRATIONS, "synthetic-good-crash-silent-power-cuts"],
         )
     return result
+
+
+def prepare_native(home, task, env):
+    trial_origin(task)
+    source = directory(home, ("home-inputs", task["run_id"], task["build_id"]))
+    expected = {RUNTIME: task["build"]["files"][RUNTIME]}
+    require(set(inventory(source, hashes=False)) == {RUNTIME})
+    require(inventory(source) == expected)
+    stage = directory(Path(env["HOME"]), ("input",), True)
+    copy_files(source, stage, expected)
+    require(inventory(stage) == expected)
+    env.update(
+        HOME_RUNTIME=str(stage / RUNTIME),
+        HOME_INVENTORY=task["build"]["windows_inventory"],
+    )
 
 
 def prepare_trial(home, task, path, env, runner):
@@ -155,7 +174,7 @@ SOURCE_CHECKS = {
 def validate(task, evidence):
     body = identity(task)
     step = task["step"]
-    if step in ("integration", "update"):
+    if step in ("integration", "update", "native"):
         body.update(trial_origin(task))
     elif step in SOURCE_CHECKS:
         body.update(tested=task["sha"], checks=SOURCE_CHECKS[step])
@@ -181,7 +200,9 @@ def validate(task, evidence):
             )
         body.update(files=files)
         if step == "build":
-            body.update(build_origin(task, files))
+            pin = evidence["windows_inventory"]
+            require(re.fullmatch("[a-f0-9]{64}", pin))
+            body.update(build_origin(task, files), windows_inventory=pin)
         if step == "arm64":
             web = task["web"]
             validate(dict(task, step="mac", id=task["web_id"]), web)
@@ -198,7 +219,8 @@ def validate(task, evidence):
 def valid_result(task, result):
     try:
         require(
-            type(result["code"]) is int
+            result["state"] == "success"
+            and type(result["code"]) is int
             and result["code"] == 0
             and "artifact" not in result
         )
@@ -271,7 +293,7 @@ def web_names(path):
 
 def record(home, task, path, env):
     body = identity(task)
-    if task["step"] in ("integration", "update"):
+    if task["step"] in ("integration", "update", "native"):
         if task["step"] == "integration":
             verify_checkout(path, task["web"])
         return seal(dict(body, **trial_origin(task)))
@@ -307,7 +329,16 @@ def record(home, task, path, env):
             source.rename(stage / IMAGE)
         files = inventory(stage)
         if task["step"] == "build":
-            body.update(build_origin(task, files))
+            dist = directory(path, ("dist", "windows-x64"))
+            entries = inventory(dist)
+            req = "requirements-controller.txt"
+            entries[req] = dict(
+                size=checked(path / req, False).stat().st_size,
+                sha256=digest(path / req),
+            )
+            body.update(
+                build_origin(task, files), windows_inventory=fingerprint(entries)
+            )
         evidence = seal(dict(body, files=files))
         validate(task, evidence)
         with (cache / (task["id"] + ".sha256")).open("x") as pin:

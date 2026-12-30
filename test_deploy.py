@@ -155,9 +155,10 @@ class Tests(unittest.TestCase):
                     "build": ["mac", "arm64"],
                     "integration": ["windows", "build"],
                     "update": ["build"],
+                    "native": ["build"],
                     "python311": [],
                     "python313": [],
-                    "sign": ["integration", "update", "python311", "python313"],
+                    "sign": ["integration", "update", "native", "python311", "python313"],
                     "publish": ["sign"],
                 },
             )
