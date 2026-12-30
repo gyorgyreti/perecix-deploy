@@ -111,6 +111,25 @@ Full trials do not run Release. Authorized publication uses the protected Releas
 
 On a trusted LAN run `python -m deploy.monitor ADDRESS/PREFIX` on the controller using its private IPv4 address and subnet prefix. Open `http://ADDRESS:14640/` on the same subnet. Stop with Ctrl+C. Restart manually after reboot. The same dashboard, deep links and browser history work over unencrypted HTTP. Anyone on the subnet can see live SSE status, run history, job names, versions, branches and host preferences. Logs show attempt summaries only. Raw logs and controller actions stay on the PC. Do not forward the port.
 
+## Home in Deploy
+
+Open `/apps/perecix-home` on the dashboard or use MCP. Both use the same Controller, worker queue and run history. Home starts read-only. Check `list_repositories`, `list_workers` and `get_release_plan` first. A plan grants no permission. For an authorized run use the local UI or `start_deploy` and follow its run ID with `get_deploy_status`. The LAN monitor is read-only.
+
+Only the owner can authorize one exact mode at Controller startup. Syntax template for `python -m deploy.cli start --mode controller`:
+
+- `--home-grant MODE,VERSION,SHA,UNIX_EXPIRY` for `local` or `trial`
+- `--home-grant release,VERSION,SHA,UNIX_EXPIRY,owner_approved=true` only with explicit release approval
+
+Use the exact Home `VERSION` (x.y.z), current main SHA (40 lowercase hex digits) and absolute expiry (10-digit Unix seconds in the future, at most 24 hours from startup). A mismatch or expiry blocks new starts. Restart without the option to remove authority. Neither UI nor MCP can grant it.
+
+Before the first full trial obtain separate approval and verify a real isolated ARM64 guest with its own disposable kernel and at least 32 GiB free disk. See [Home CI](HOME-CI.md) for worker preparation and fallback limits.
+
+### Home release checks
+
+The owner alone keeps both signing keys. Never give private keys to AI, workers or CI. The Mac worker verifies the staged files against public keys and the bound manifest and streams the exact original bytes without rebuilding. Record S as the declared and tested source. The release tag points to M, a direct child of S changing only `RELEASE.json` at the same version.
+
+On a blocker inspect the step reason and restore the missing prerequisite. On an uncertain write stop and read back the tag, release ID and all eight assets (size and SHA-256). Reuse confirmed results. If anything is missing or conflicts, investigate before proceeding. Never repeat an ambiguous upload or create a duplicate release.
+
 ## Manual Home signing
 
 Owner only, after separate approval and setup of the public key list and trusted Home modules on the Mac. From the trusted Deploy checkout, use your own terminal and the full output ID independently confirmed from the Controller binding. Never use an ID solely from the inbox.

@@ -1,5 +1,13 @@
 # Offline Home CI / Offline Home CI előkészítése
 
+## Worker routing / Feladatkiosztás
+
+[Home in Deploy](README.md#home-in-deploy) · [Home a Deployban](README.hu.md#home-a-deployban)
+
+The Controller prefers capable local workers. `local` requires local capacity throughout. In `trial` and `release`, missing local Python capacity can route eligible steps to GitHub. Offline seed preparation does not guarantee a GitHub-free run. A failed test or unknown result after submission must be investigated before further action. These images do not replace the isolated ARM64 guest with 32 GiB free disk required before the first full trial.
+
+A Controller először alkalmas helyi workert keres. A `local` módhoz minden lépésre kell helyi kapacitás. A `trial` és `release` módban hiányzó helyi Python-környezet esetén a megfelelő lépéseket a GitHub veheti át. Az offline előkészítés nem garantál GitHub nélküli futást. Sikertelen tesztet vagy beküldés után ismeretlen eredményt folytatás előtt vizsgálj ki. Ezek az image-ek nem helyettesítik az első teljes próbához szükséges elkülönített ARM64 vendéggépet 32 GiB szabad lemezhellyel.
+
 ## English
 
 1. Only after separate owner approval of sources, sizes, licences and disk budget. Use a dedicated local daemon with empty Docker config, no remote context, credentials, proxy secrets, socket mounts or host profile. Check `docker info --format '{{.OSType}}/{{.Architecture}}'` first. Only linux/amd64 or linux/x86_64 qualifies. Check host staging (8 GiB free minimum), Worker temp (4 GiB) and Docker VM disk and memory separately against the measured inputs, layers and 4 GiB tmpfs. These are screening limits, not capacity guarantees. On failure leave the variables unset for targeted GitHub fallback.

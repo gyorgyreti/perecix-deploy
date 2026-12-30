@@ -76,6 +76,25 @@ Teljes próbában nincs Release. Jóváhagyott kiadáskor a védett Release fela
 
 Megbízható helyi hálózaton a vezérlő gépén indítsd a `python -m deploy.monitor CÍM/PREFIX` paranccsal, a gép privát IPv4-címével és az alhálózat előtaghosszával. Telefonon ugyanazon az alhálózaton nyisd meg a `http://CÍM:14640/` címet. Leállítás Ctrl+C-vel. A gép újraindítása után kézzel indítsd újra. Ugyanaz a felület, közvetlen aloldalak és böngészőelőzmények működnek titkosítatlan HTTP-n. Az alhálózaton bárki láthatja az élő SSE-állapotot, az előzményeket, a feladatneveket, a verziókat, az ágakat és a gépválasztást. A Naplók fül a próbálkozások összegzését mutatja. A nyers napló és a vezérlés a PC-n marad. Ne állíts be porttovábbítást.
 
+## Home a Deployban
+
+Nyisd meg a Dashboardon az `/apps/perecix-home` oldalt vagy használd az MCP-t. Közös a Controller, a workerek feladatsora és a futáselőzmény. A Home alapból csak olvasható. Először ellenőrizd a `list_repositories`, `list_workers` és `get_release_plan` eredményét. A terv nem ad engedélyt. Engedélyezett futást a helyi felületen vagy a `start_deploy` hívással indíthatsz. A futásazonosítóval a `get_deploy_status` mutatja az állapotot. A LAN-monitor csak olvasható.
+
+Csak a tulajdonos engedélyezhet egy konkrét módot a Controller indításakor. A `python -m deploy.cli start --mode controller` parancs kiegészítésének mintája:
+
+- `--home-grant MODE,VERSION,SHA,UNIX_EXPIRY` a `local` vagy `trial` módhoz
+- `--home-grant release,VERSION,SHA,UNIX_EXPIRY,owner_approved=true` kizárólag kifejezett kiadási jóváhagyással
+
+A Home pontos `VERSION` értéke (x.y.z), az aktuális main SHA (40 kisbetűs hexadecimális számjegy) és abszolút lejárat kell (10 jegyű Unix-idő másodpercben, a jövőben, indítástól legfeljebb 24 órára). Eltérés vagy lejárat esetén új futás nem indulhat. Visszavonáshoz indítsd újra a kapcsoló nélkül. Sem a felület, sem az MCP nem adhat engedélyt.
+
+Az első teljes próbához kérj külön jóváhagyást, és előtte igazolj valódi, elkülönített ARM64 vendéggépet saját eldobható kernellel és legalább 32 GiB szabad lemezhellyel. A workerek előkészítését és az átvétel korlátait a [Home CI](HOME-CI.md) írja le.
+
+### A Home kiadásának ellenőrzése
+
+Mindkét aláírókulcsot kizárólag a tulajdonos őrzi. Privát kulcsot AI, worker vagy CI soha nem kaphat. A Mac worker a nyilvános kulcsok és a futáshoz kötött leltár alapján ellenőrzi az előkészített fájlokat, majd újraépítés nélkül az eredeti bájtfolyamot továbbítja. A megadott és tesztelt forrás S. A kiadási címke M-re mutat, amely S közvetlen gyermeke, azonos verzióval és kizárólag a `RELEASE.json` módosításával.
+
+Tiltáskor nézd meg a lépés okát és pótold a hiányzó feltételt. Bizonytalan írásnál állj meg, olvasd vissza a címkét, a kiadásazonosítót és mind a nyolc fájl méretét és SHA-256 értékét. Használd fel az igazolt eredményt. Hiányt vagy eltérést folytatás előtt vizsgálj ki. Bizonytalan feltöltést ne ismételj meg, és ne hozz létre második kiadást.
+
 ## Kézi Home-aláírás
 
 Csak a tulajdonosnak, a nyilvános kulcslista és a megbízható Home-modulok külön jóváhagyott Mac-beállítása után. Saját terminálban, a megbízható Deploy forrásmappából dolgozz. A teljes kimeneti azonosítót külön ellenőrizd a Controllerben rögzített érték alapján. Önmagában a bejövő fájl neve nem elég.
