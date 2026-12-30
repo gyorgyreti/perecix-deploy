@@ -2,9 +2,10 @@
 
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
-from .home import home_tools
+from .home import PI_OUTPUTS, arm_docker, home_environment, home_tools
 
 HOSTS = ("windows", "mac")
 
@@ -102,7 +103,14 @@ PRODUCTS = {
                 outputs=[],
                 required=True,
             ),
-            "arm64": planned_stage("local", "docker-arm64-pi"),
+            "arm64": {
+                "hosts": ["mac"],
+                "script": "docker-arm64-pi",
+                "needs": ["mac"],
+                "files": list(PI_OUTPUTS),
+                "outputs": ["home-pi-payload"],
+                "required": True,
+            },
             "build": planned_stage("local", "installer-runtime-update", "mac", "arm64"),
             "integration": planned_stage(
                 "isolated", "simulated-integration-gui", "windows", "build"
@@ -138,6 +146,10 @@ def build_root():
 
 def capabilities(host):
     caps = ["home"] if home_tools(host) else []
+    if host == "mac" and "home" in caps:
+        with tempfile.TemporaryDirectory() as root_dir:
+            if arm_docker(home_environment(Path(root_dir))):
+                caps.append("home-arm64")
     root = build_root()
     win = host == "windows"
     ext = ".exe" if win else ""
@@ -178,6 +190,8 @@ def chrome_path(host):
 
 def capable(repo, k, w):
     caps = w.get("capabilities", [])
+    if repo == "perecix-home" and k == "arm64":
+        return "home" in caps and "home-arm64" in caps
     return repo.removeprefix("perecix-") in caps and (
         k not in ("android", "extension", "chrome") or k in caps
     )

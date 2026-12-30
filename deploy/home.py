@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -73,12 +74,104 @@ def home_tools(host):
     return launcher, npm
 
 
-def execute_home(host, path, env, stop, report, invoke):
+WEB_INPUTS = ("central/dist/index.html", "boot/wifi/page/dist/index.html")
+PI_OUTPUTS = ("data/boot/payload.tar.gz", "data/boot/payload.json")
+
+
+def arm_docker(env):
+    # Use the same local daemon for discovery, the workshop and boot_env.
+    docker = shutil.which("docker")
+    if not docker:
+        return None
+    socket = Path.home() / ".docker/run/docker.sock"
+    if socket.is_socket():
+        env["DOCKER_HOST"] = "unix://" + str(socket)
+    try:
+        server = subprocess.check_output(
+            [
+                docker,
+                "info",
+                "--format",
+                '{{.OSType}}/{{.Architecture}} {{join .Plugins.Volume " "}}',
+            ],
+            env=env,
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        ).split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if (
+        server
+        and server[0] in ("linux/arm64", "linux/aarch64")
+        and "local" in server[1:]
+    ):
+        return docker
+    return None
+
+
+def pi_commands(path, env, launcher):
+    # The verified web handoff must populate this fresh checkout first.
+    if not all(
+        (path / name).is_file() and (path / name).stat().st_size for name in WEB_INPUTS
+    ):
+        return None
+    docker = arm_docker(env)
+    if not docker:
+        return None
+    tag = ":deploy-" + uuid.uuid4().hex
+    env["PERECIX_BOOT_TAG"] = tag
+    image = "perecix-boot/workshop" + tag
+    return [
+        [docker, "build", "-t", image, "boot/docker"],
+        [
+            docker,
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--read-only",
+            image,
+            "sh",
+            "-ec",
+            'test "$(uname -m)" = aarch64 && python3 -m pip --version',
+        ],
+        [*launcher, "-m", "tools.boot_env", "payload"],
+    ]
+
+
+def execute_home(step, host, path, env, stop, report, invoke):
+    if (step, host) not in (("windows", "windows"), ("mac", "mac"), ("arm64", "mac")):
+        raise ValueError("Invalid Home stage")
     tools = home_tools(host)
     if not tools:
         return dict(state="infra", code=-1, log="Home tools unavailable")
     launcher, npm = tools
-    win = host == "windows"
+    if step == "arm64":
+        commands = pi_commands(path, env, launcher)
+        if not commands:
+            return {
+                "state": "infra",
+                "code": -1,
+                "log": "Missing Home web inputs or ARM64 Docker",
+            }
+    else:
+        commands = check_commands(step, env, launcher, npm)
+    for command in commands:
+        if stop.is_set():
+            return dict(state="cancelled")
+        result = invoke(command, path, env, stop, report)
+        if result:
+            return result
+    if step == "arm64" and not all(
+        (path / name).is_file() and (path / name).stat().st_size for name in PI_OUTPUTS
+    ):
+        return {"state": "failed", "code": 1, "log": "Missing Home payload"}
+    return dict(state="success", code=0)
+
+
+def check_commands(step, env, launcher, npm):
+    win = step == "windows"
     venv = Path(env["HOME"]) / "venv"
     python = str(venv / ("Scripts/python.exe" if win else "bin/python"))
     env.update(
@@ -119,10 +212,4 @@ def execute_home(host, path, env, stop, report, invoke):
                 ],
             ]
         )
-    for command in commands:
-        if stop.is_set():
-            return dict(state="cancelled")
-        result = invoke(command, path, env, stop, report)
-        if result:
-            return result
-    return dict(state="success", code=0)
+    return commands

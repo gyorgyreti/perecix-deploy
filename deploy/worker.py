@@ -128,7 +128,7 @@ def checkout_job(task, host, stop, report, home_env=None):
     if stop.is_set():
         return dict(state="cancelled")
     if home_env:
-        return execute_home(host, path, home_env, stop, report, invoke)
+        return execute_home(task["step"], host, path, home_env, stop, report, invoke)
     bash = (
         str(Path(os.environ.get("ProgramFiles", "")) / "Git/bin/bash.exe")
         if os.name == "nt"

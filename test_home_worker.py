@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 from deploy import worker
 from deploy.base import run
 from deploy.engine import route, time
-from deploy.home import home_environment
+from deploy.home import PI_OUTPUTS, WEB_INPUTS, home_environment
 from deploy.profiles import capabilities
 
 
@@ -45,6 +46,7 @@ class HomeWorker(unittest.TestCase):
 
         self.actual_invoke = worker.invoke
         self.wrong_head = False
+        self.inputs = ()
 
         def local(*args, **kwargs):
             if self.wrong_head and "rev-parse" in args:
@@ -54,7 +56,13 @@ class HomeWorker(unittest.TestCase):
                     args[-2], "https://github.com/gyorgyreti/perecix-home.git"
                 )
                 args = (*args[:-2], str(self.root), args[-1])
-            return run(*args, **kwargs)
+            result = run(*args, **kwargs)
+            if "checkout" in args:
+                for name in self.inputs:
+                    target = kwargs["cwd"] / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"fixture")
+            return result
 
         self.enterContext(patch.object(worker, "HOME", self.root))
         self.enterContext(patch.object(worker, "run", local))
@@ -156,3 +164,64 @@ class HomeWorker(unittest.TestCase):
             workers = {"windows": dict(seen=time.time(), capabilities=caps)}
             self.assertEqual(route("perecix-home", "windows", workers, None), "windows")
             self.assertIsNone(route("perecix-home", "mac", workers, None))
+
+    def test_arm_route(self):
+        with (
+            patch("deploy.profiles.home_tools", return_value=(["python"], "npm")),
+            patch("deploy.profiles.build_root", return_value=self.root),
+            patch("deploy.home.shutil.which", return_value="docker"),
+            patch("deploy.home.subprocess.check_output") as probe,
+        ):
+            for reply, expected in (
+                ("linux/amd64 local", None),
+                ("windows/arm64 local", None),
+                ("linux/arm64 remote", None),
+                (subprocess.TimeoutExpired("docker", 5), None),
+                ("linux/aarch64 local", "mac"),
+            ):
+                probe.side_effect = [reply]
+                caps = capabilities("mac")
+                workers = {"mac": {"seen": time.time(), "capabilities": caps}}
+                self.assertEqual(
+                    route("perecix-home", "arm64", workers, None), expected
+                )
+                self.assertEqual(probe.call_args.args[0][:2], ["docker", "info"])
+
+    @patch("deploy.home.arm_docker", return_value="docker")
+    def test_pi(self, docker):
+        def simulate(command, path, env, stop, report):
+            if command[-1] == "payload":
+                for name in PI_OUTPUTS:
+                    target = path / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"fixture")
+
+        self.invoke.side_effect = simulate
+        tags = set()
+        for i, inputs in enumerate(
+            (WEB_INPUTS[:1], WEB_INPUTS[1:], WEB_INPUTS, WEB_INPUTS)
+        ):
+            self.inputs = inputs
+            self.invoke.reset_mock()
+            result = self.job("mac", step="arm64", id=str(i) * 32)
+            if inputs != WEB_INPUTS:
+                self.assertEqual(result["state"], "infra")
+                self.invoke.assert_not_called()
+                continue
+            self.assertEqual(result["state"], "success")
+            build, probe, payload = [c.args[0] for c in self.invoke.call_args_list]
+            tag = self.invoke.call_args.args[2]["PERECIX_BOOT_TAG"]
+            self.assertRegex(tag, "^:deploy-[a-f0-9]{32}$")
+            tags.add(tag)
+            self.assertEqual(
+                build,
+                ["docker", "build", "-t", "perecix-boot/workshop" + tag, "boot/docker"],
+            )
+            self.assertIn(build[3], probe)
+            self.assertIn("aarch64", probe[-1])
+            self.assertEqual(payload, ["python", "-m", "tools.boot_env", "payload"])
+        self.assertEqual(len(tags), 2)
+        docker.return_value = None
+        self.invoke.reset_mock()
+        self.assertEqual(self.job("mac", step="arm64", id="e" * 32)["state"], "infra")
+        self.invoke.assert_not_called()

@@ -151,7 +151,7 @@ class Tests(unittest.TestCase):
                 {
                     "windows": [],
                     "mac": [],
-                    "arm64": [],
+                    "arm64": ["mac"],
                     "build": ["mac", "arm64"],
                     "integration": ["windows", "build"],
                     "update": ["build"],
