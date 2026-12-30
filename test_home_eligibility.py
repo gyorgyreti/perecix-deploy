@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from deploy.base import api
 from deploy.eligibility import HOME, HomeGrant
 from deploy.engine import Engine
+from deploy.home_evidence import record, valid_result
 from deploy.home_source import SourceAccess
 from deploy.profiles import DEPLOYABLE
 
@@ -135,8 +136,7 @@ class Eligibility(unittest.TestCase):
                 ),
                 {},
             )
-            with self.assertRaises(ValueError):
-                self.engine.call("cancel_deploy", key)
+            self.assertEqual(self.engine.call("cancel_deploy", key)["state"], "cancelled")
         self.transport.assert_not_called()
 
     def test_transport_stays_closed(self):
@@ -168,4 +168,65 @@ class Eligibility(unittest.TestCase):
             )
             metadata.assert_not_called()
             upload.assert_not_called()
+        self.transport.assert_not_called()
+
+    def beat(self, result=None, host="windows"):
+        return self.engine.heartbeat(
+            host, {"os": host, "capabilities": ["home"], "result": result}
+        )
+
+    def test_expired_drain(self):
+        self.engine.home_grant = self.grant
+        key = self.engine.call("start_deploy", self.args)
+        task = self.beat()["task"]
+        live = {"id": task["id"], "state": "running"}
+        late = dict(live, state="success", code=0, evidence=record(None, task, None, None))
+        self.assertTrue(valid_result(task, late, "windows"))
+        self.engine.home_grant = replace(self.grant, expires=0)
+        self.engine.tick()
+        self.engine.db.close()
+        self.open(self.grant)
+        self.engine.tick()
+        self.assertEqual(self.beat(live, "mac"), {})
+        self.assertNotIn("cancel", self.beat(dict(live, id="other")))
+        self.assertEqual(self.beat(live), {"cancel": task["id"]})
+        self.assertEqual(self.beat(late), {"ack": task["id"]})
+        self.engine.db.close()
+        self.open(self.grant)
+        self.engine.tick()
+        self.assertEqual(self.beat(), {})
+        self.assertEqual(self.engine.call("get_deploy_status", key)["state"], "cancelled")
+        step = self.engine.data["runs"][key["run_id"]]["steps"]["windows"]
+        self.assertEqual(step["state"], "cancelled")
+        self.assertNotIn("evidence", step)
+        self.transport.assert_not_called()
+
+    def test_candidate_changed(self):
+        self.engine.home_grant = self.grant
+        key = self.engine.call("start_deploy", self.args)
+        task = self.beat()["task"]
+        self.engine.data["products"][HOME]["sha"] = "b" * 40
+        self.assertEqual(
+            self.beat({"id": task["id"], "state": "running"}), {"cancel": task["id"]}
+        )
+        self.assertEqual(self.engine.call("get_deploy_status", key)["state"], "cancelled")
+        self.transport.assert_not_called()
+
+    def test_cancel_without_grant(self):
+        self.engine.home_grant = self.grant
+        key = self.engine.call("start_deploy", self.args)
+        task = self.beat()["task"]
+        run = self.engine.data["runs"][key["run_id"]]
+        hosted = run["steps"]["mac"]
+        hosted.update(where="github", state="running", intent=True)
+        self.engine.home_grant = None
+        with self.assertRaises(ValueError):
+            self.engine.call("cancel_deploy", key | {"repo": HOME})
+        status = self.engine.call("cancel_deploy", key, web=True)
+        self.assertEqual(status["blocker"], "remote_status_unknown")
+        self.assertEqual(hosted["state"], "running")
+        self.assertTrue(hosted["uncertain"])
+        self.assertEqual(
+            self.beat({"id": task["id"], "state": "running"}), {"cancel": task["id"]}
+        )
         self.transport.assert_not_called()

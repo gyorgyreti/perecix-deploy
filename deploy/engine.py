@@ -403,6 +403,51 @@ class Engine:
             and run.get("approved") is (mode == "release")
         )
 
+    @staticmethod
+    def _home_trial(run):
+        return (
+            run["repo"] == HOME
+            and run.get("mode") in ("local", "trial")
+            and run.get("dry") is True
+            and run.get("approved") is False
+        )
+
+    def _stop_home(self, run):
+        if not self._home_trial(run) or run["state"] not in ("running", "approval"):
+            return
+        finish(run, "cancelled")
+        for step in run["steps"].values():
+            if step["state"] == "waiting":
+                finish(step, "cancelled")
+            elif step["state"] == "running":
+                if step["where"] in HOSTS:
+                    step.update(uncertain=True, reason="cancel_pending")
+                else:
+                    step.update(uncertain=True, reason="remote_status_unknown")
+                    run["blocker"] = "remote_status_unknown"
+        self.notify()
+
+    def _drain_home(self, run, host, result):
+        for step in run["steps"].values():
+            if result and step["id"] == result["id"]:
+                if step["where"] != host or host not in HOSTS:
+                    return {}
+                if step.get("reason") not in ("cancel_pending", "worker_idle", "result_discarded"):
+                    return {}
+                if result.get("state") == "running":
+                    return {"cancel": step["id"]}
+                if result.get("state") not in ("success", "failed", "cancelled"):
+                    return {}
+                if step["state"] == "running":
+                    finish(step, "cancelled", reason="result_discarded")
+                    if not result.get("uncertain"):
+                        step.pop("uncertain", None)
+                    self.notify()
+                return {"ack": step["id"]}
+            if not result and step["where"] == host and host in HOSTS and step["state"] == "running":
+                finish(step, "cancelled", reason="worker_idle")
+                self.notify()
+
     def _source_allowed(self, run):
         # Wait for a restricted source transport before permitting dispatch.
         return False
@@ -707,11 +752,23 @@ class Engine:
                 capabilities=msg["capabilities"],
                 task=result and result["id"],
             )
-            runs = [
-                r
-                for r in self.data["runs"].values()
-                if r["repo"] != HOME or self._eligible(r)
-            ]
+            runs = []
+            reply = None
+            for r in self.data["runs"].values():
+                if r["repo"] == HOME:
+                    eligible = self._eligible(r)
+                    if not eligible:
+                        self._stop_home(r)
+                    if self._home_trial(r) and r["state"] == "cancelled":
+                        drained = self._drain_home(r, h, result)
+                        if drained is not None:
+                            reply = drained
+                        continue
+                    if not eligible:
+                        continue
+                runs.append(r)
+            if reply is not None:
+                return reply
             for r in runs:
                 if r["repo"] == "perecix-home" and r["state"] == "running":
                     before = json.dumps(r)
@@ -1209,6 +1266,11 @@ class Engine:
                 self.notify()
                 return {"run_id": r["id"]}
             r = runs[a["run_id"]]
+            if op == "cancel_deploy" and self._home_trial(r):
+                if set(a) != {"run_id"} or r["id"] != a["run_id"]:
+                    raise ValueError(READ_ONLY)
+                self._stop_home(r)
+                return self.summary(r)
             if op in ("approve", "retry_step", "cancel_deploy"):
                 if not self._eligible(r):
                     raise ValueError(READ_ONLY)
@@ -1740,6 +1802,9 @@ class Engine:
             for run_id, r in self.data["runs"].items():
                 if r["repo"] == "perecix-home":
                     if not self._eligible(r):
+                        self._stop_home(r)
+                        continue
+                    if self._home_trial(r) and r["state"] == "cancelled":
                         continue
                     advance(r, self.workers)
                     if r.get("mode") == "release" and self.metadata_api is not None:
