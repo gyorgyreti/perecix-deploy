@@ -75,3 +75,9 @@ Teljes próbában nincs Release. Jóváhagyott kiadáskor a védett Release fela
 ## Mobilnézet csak megfigyelésre
 
 Megbízható helyi hálózaton a vezérlő gépén indítsd a `python -m deploy.monitor CÍM/PREFIX` paranccsal, a gép privát IPv4-címével és az alhálózat előtaghosszával. Telefonon ugyanazon az alhálózaton nyisd meg a `http://CÍM:14640/` címet. Leállítás Ctrl+C-vel. A gép újraindítása után kézzel indítsd újra. Ugyanaz a felület, közvetlen aloldalak és böngészőelőzmények működnek titkosítatlan HTTP-n. Az alhálózaton bárki láthatja az élő SSE-állapotot, az előzményeket, a feladatneveket, a verziókat, az ágakat és a gépválasztást. A Naplók fül a próbálkozások összegzését mutatja. A nyers napló és a vezérlés a PC-n marad. Ne állíts be porttovábbítást.
+
+## Kézi Home-aláírás
+
+Csak a tulajdonosnak, a nyilvános kulcslista és a megbízható Home-modulok külön jóváhagyott Mac-beállítása után. Saját terminálban, a megbízható Deploy forrásmappából dolgozz. A teljes kimeneti azonosítót külön ellenőrizd a Controllerben rögzített érték alapján. Önmagában a bejövő fájl neve nem elég.
+
+A `python -m deploy.home_owner --dry-run OUTPUT_ID` kulcs nélkül ellenőriz. Aláíráshoz hagyd el a `--dry-run` kapcsolót. A `SIGN` beírása előtt ellenőrizd a verziót, a commitot és az azonosítót. A privát kulcsot csak a rejtett beviteli kérésnél add meg. Ne oszd meg, ne kerüljön parancsba, környezeti változóba, fájlba vagy automatizálásba. A meglévő kimenetet a program ellenőrzi. STOP esetén őrizd meg a fájlokat a hiba kivizsgálásához.

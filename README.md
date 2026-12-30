@@ -110,3 +110,9 @@ Full trials do not run Release. Authorized publication uses the protected Releas
 ## Read-only phone view
 
 On a trusted LAN run `python -m deploy.monitor ADDRESS/PREFIX` on the controller using its private IPv4 address and subnet prefix. Open `http://ADDRESS:14640/` on the same subnet. Stop with Ctrl+C. Restart manually after reboot. The same dashboard, deep links and browser history work over unencrypted HTTP. Anyone on the subnet can see live SSE status, run history, job names, versions, branches and host preferences. Logs show attempt summaries only. Raw logs and controller actions stay on the PC. Do not forward the port.
+
+## Manual Home signing
+
+Owner only, after separate approval and setup of the public key list and trusted Home modules on the Mac. From the trusted Deploy checkout, use your own terminal and the full output ID independently confirmed from the Controller binding. Never use an ID solely from the inbox.
+
+`python -m deploy.home_owner --dry-run OUTPUT_ID` checks the local handoff without a key. Run the same command without `--dry-run` to sign. Check version, commit and ID before typing `SIGN`. Enter the private key only at the hidden prompt. Never share it or pass it through a command, environment, file or automation. Existing outputs are verified. On STOP, investigate and preserve the files for review.
