@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from . import isolation, network
+from . import home_source, isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from .home_evidence import SOURCE_CHECKS, valid_result
 from .isolation import trial_routes
@@ -134,10 +134,31 @@ def advance_home(r, workers):
             continue
         ready = all(steps[k]["state"] == "success" for k in s["needs"])
         host = s["where"]
-        if host not in spec["hosts"] or s["state"] not in (
-            "waiting",
-            "running",
-            "success",
+        if host == "github":
+            if (
+                name not in SOURCE_CHECKS
+                or not ready
+                or r.get("local_only")
+                or r.get("mode") == "local"
+                or not s.get("intent")
+                or s.get("workflow") != "source"
+            ):
+                return home_block(r, s, "invalid_home_route")
+            if s["state"] == "running":
+                complete = False
+                continue
+            if s["state"] != "success" or not home_source.valid(r, s):
+                return home_block(r, s, "invalid_home_evidence")
+            continue
+        if (
+            s.get("intent")
+            or host not in spec["hosts"]
+            or s["state"]
+            not in (
+                "waiting",
+                "running",
+                "success",
+            )
         ):
             return home_block(r, s, "invalid_home_route")
         if s["state"] == "success":
@@ -169,6 +190,7 @@ def advance_home(r, workers):
             elif s.get("reason") in ("offline", "missing_capability"):
                 s.pop("reason")
             continue
+        s.pop("blocker", None)
         if now - r.get("reconnected", 0) < 15 or (
             now - r["start"] < 15 and not s.get("excluded")
         ):
@@ -451,6 +473,8 @@ class Engine:
 
     def heartbeat(self, h, msg):
         with self.lock:
+            if h == "github":
+                raise ValueError("Invalid worker")
             result = msg.get("result")
             self.workers[h] = dict(
                 seen=time.time(),
@@ -561,6 +585,7 @@ class Engine:
                     if (
                         not s.get("uncertain")
                         and not result.get("guest_failed")
+                        and not {"proof", "remote", "workflow"} & result.keys()
                         and valid_result(self.task(r, s), result, h)
                     ):
                         s["evidence"] = result["evidence"]
@@ -1260,6 +1285,22 @@ class Engine:
             for r in self.data["runs"].values():
                 if r["repo"] == "perecix-home":
                     advance(r, self.workers)
+                    if home_source.source_api is not None:
+                        for k, s in r["steps"].items():
+                            if k not in SOURCE_CHECKS:
+                                continue
+                            queued = (
+                                r["state"] == "running"
+                                and s["state"] == "waiting"
+                                and s.get("blocker") == "hosted_workflow_pending"
+                            )
+                            polling = (
+                                s["where"] == "github"
+                                and s["state"] == "running"
+                                and s.get("intent")
+                            )
+                            if queued or polling:
+                                self.schedule_remote(r, s)
                     continue
                 if r.get("reuse_pending") and r["state"] == "running":
                     if r["id"] not in self.pending and time.time() >= r.get(
@@ -1287,17 +1328,24 @@ class Engine:
                     ):
                         s.update(state="running", start=time.time())
                         self.save()
-                    if (
-                        s["state"] == "running"
-                        and s["id"] not in self.pending
-                        and time.time() > s.get("next", 0)
-                    ):
-                        self.pending.add(s["id"])
-                        threading.Thread(
-                            target=self.remote, args=(r, s), daemon=True
-                        ).start()
+                    if s["state"] == "running":
+                        self.schedule_remote(r, s)
             if json.dumps(self.data) != before:
                 self.save()
+
+    def schedule_remote(self, r, s):
+        if s["id"] not in self.pending and time.time() > s.get("next", 0):
+            self.pending.add(s["id"])
+            operation = s["id"]
+
+            def poll():
+                with self.lock:
+                    if s["id"] != operation:
+                        self.pending.discard(operation)
+                        return
+                self.remote(r, s)
+
+            threading.Thread(target=poll, args=(), daemon=True).start()
 
     def network_status(self, s, delay):
         with self.lock:
@@ -1314,8 +1362,11 @@ class Engine:
     def _remote(self, r, s):
         from .github import reconcile
 
+        operation = s["id"]
         try:
-            if s.get("verifying"):
+            if r["repo"] == "perecix-home":
+                reconcile(self, r, s)
+            elif s.get("verifying"):
                 self.verify_publication(r, s)
             elif s.get("publish_only"):
                 self.continue_publication(r, s)
@@ -1328,6 +1379,16 @@ class Engine:
                     s.pop("api_error", None)
         except Exception as e:
             with self.lock:
+                if (
+                    r["repo"] == "perecix-home"
+                    and not s.get("intent")
+                    and (
+                        operation != s["id"]
+                        or s["state"] != "waiting"
+                        or s.get("blocker") != "hosted_workflow_pending"
+                    )
+                ):
+                    return
                 s["log"] = clean(e)
                 s["api_error"] = network.transient(e)
                 if s.get("intent") and not s.get("remote"):
@@ -1343,7 +1404,7 @@ class Engine:
                 self.notify()
         finally:
             with self.lock:
-                self.pending.discard(s["id"])
+                self.pending.discard(operation)
                 if not s.get("verifying") and not s.get("publish_only"):
                     s["next"] = time.time() + 10
                 self.save()

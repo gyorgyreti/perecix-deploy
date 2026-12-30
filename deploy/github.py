@@ -209,6 +209,41 @@ def legacy_absence(engine, r, s, tag):
 
 def reconcile(engine, r, s):
     repo, sha = r["repo"], r["sha"]
+
+    def record(**fields):
+        with engine.lock:
+            if r["state"] != "running" and not (
+                repo == "perecix-home"
+                and s.get("intent")
+                and fields.keys()
+                <= {"remote", "dispatch_phase", "url", "uncertain", "cancel_sent"}
+                and fields.get("dispatch_phase") != "sending"
+            ):
+                raise ValueError("Run no longer active")
+            s.update(fields)
+            engine.save()
+
+    def dispatch(request, workflow, ref, fields):
+        record(
+            operation=s["id"],
+            dispatch_phase="sending",
+            sent_at=time.time(),
+            log="Confirming GitHub workflow",
+        )
+        request(
+            repo,
+            f"actions/workflows/{workflow}.yml/dispatches",
+            "POST",
+            ref=ref,
+            **fields,
+        )
+        record(dispatch_phase="accepted")
+
+    if repo == "perecix-home":
+        from . import home_source
+
+        return home_source.reconcile(engine, r, s, record, dispatch)
+
     publish = s["step"] == "publish"
     check = s.get("workflow")
     workflow = check or ("release" if publish else "build")
@@ -221,13 +256,6 @@ def reconcile(engine, r, s):
         return
     kind = "tags" if publish else "heads"
     full = f"refs/{kind}/{ref}"
-
-    def record(**fields):
-        with engine.lock:
-            if r["state"] != "running":
-                raise ValueError("Run no longer active")
-            s.update(fields)
-            engine.save()
 
     def matches():
         result = api(
@@ -274,20 +302,7 @@ def reconcile(engine, r, s):
                 "inputs[local]": ",".join([*local, *flags(repo, r["steps"])]) or "none",
                 **{f"inputs[{k}]": v for k, v in local.items()},
             }
-        record(
-            operation=s["id"],
-            dispatch_phase="sending",
-            sent_at=time.time(),
-            log="Confirming GitHub workflow",
-        )
-        api(
-            repo,
-            f"actions/workflows/{workflow}.yml/dispatches",
-            "POST",
-            ref=ref,
-            **fields,
-        )
-        record(dispatch_phase="accepted")
+        dispatch(api, workflow, ref, fields)
 
     if not s.get("intent"):
         if publish:
@@ -361,7 +376,7 @@ def reconcile(engine, r, s):
     if not run_data["conclusion"] and r["state"] == "cancelled":
         if not s.get("cancel_sent"):
             with engine.lock:
-                s["cancel_sent"]=True
+                s["cancel_sent"] = True
                 engine.save()
             api(repo, path + "/cancel", "POST")
         return
