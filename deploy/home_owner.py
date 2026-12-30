@@ -153,7 +153,7 @@ def verify(folder, body, keys, name):
 
 def approve():
     require(sys.stdin.isatty() and sys.stdout.isatty())
-    require(input("Approve / JĂłvĂˇhagyĂˇs (SIGN): ") == "SIGN")
+    require(input("Approve / Jóváhagyás (SIGN): ") == "SIGN")
 
 
 def signatures(body, keys):
@@ -208,15 +208,15 @@ def process(store, outbox, output, dry):
     keys, payload, name = preflight(store, body)
     target = outbox / output
     r = body["request"]
-    print(f"Version / VerziĂł {r['version']}  commit {r['sha']}  output_id {output}")
+    print(f"Version / Verzió {r['version']}  commit {r['sha']}  output_id {output}")
     if present(target):
         verify(target, body, keys, name)
-        print("Already signed and verified / MĂˇr alĂˇĂ­rva Ă©s ellenĹ‘rizve")
+        print("Already signed and verified / Már aláírva és ellenőrizve")
         return
     receipt = store / (output + ".json")
     require(not present(receipt))
     if dry:
-        print("Preflight passed / ElĹ‘ellenĹ‘rzĂ©s sikeres")
+        print("Preflight passed / Előellenőrzés sikeres")
         return
     require(sys.platform in ("darwin", "win32"))
     with tempfile.TemporaryDirectory(dir=store) as tmp:
@@ -234,33 +234,33 @@ def process(store, outbox, output, dry):
         verify(stage, body, keys, name)
         require(read_input(store, output) == body and not present(receipt))
         publish(stage, target)
-    print("Signed / AlĂˇĂ­rva")
+    print("Signed / Aláírva")
 
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.exit(2, "Invalid arguments / HibĂˇs argumentumok (--help)\n")
+        self.exit(2, "Invalid arguments / Hibás argumentumok (--help)\n")
 
 
 def main(argv=None):
     parser = Parser(
-        allow_abbrev=False, description="Manual Home signing / KĂ©zi Home-alĂˇĂ­rĂˇs"
+        allow_abbrev=False, description="Manual Home signing / Kézi Home-aláírás"
     )
     parser.add_argument(
-        "output_id", help="Trusted output ID / EllenĹ‘rzĂ¶tt kimeneti azonosĂ­tĂł"
+        "output_id", help="Trusted output ID / Ellenőrzött kimeneti azonosító"
     )
     parser.add_argument(
         "--dry-run",
         "--preflight",
         action="store_true",
-        help="Check only / Csak ellenĹ‘rzĂ©s",
+        help="Check only / Csak ellenőrzés",
     )
     args = parser.parse_args(argv)
     try:
         run(args.output_id, args.dry_run)
     except (Exception, KeyboardInterrupt, SystemExit):  # noqa: BLE001 - never expose signing errors
         print(
-            "STOP. Check inputs and approval / EllenĹ‘rizd a bemenetet Ă©s a jĂłvĂˇhagyĂˇst",
+            "STOP. Check inputs and approval / Ellenőrizd a bemenetet és a jóváhagyást",
             file=sys.stderr,
         )
         return 1
