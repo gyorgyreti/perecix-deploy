@@ -271,6 +271,18 @@ class Handoff(unittest.TestCase):
         with self.assertRaises(ValueError):
             check()
 
+    def test_publication_metadata(self):
+        from deploy.home_publication import stage_publication
+        from test_home_metadata import check_metadata
+
+        self.deliver()
+        self.sign.update(self.check(), state="success")
+        run = self.run_data
+        run.update(approved=True, branch="main", request_id="release")
+        result = stage_publication(self.home, self.f.root, run, "mac", self.f.keys)
+        statement = self.home / result["paths"]["RELEASE.json"]
+        check_metadata(self, run, result, statement.read_bytes())
+
     def test_publication_stage(self):
         import gzip
 
