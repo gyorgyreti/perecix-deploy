@@ -302,6 +302,21 @@ with sync_playwright() as pw:
         'Get "https://api.github.com/repos/example/app/commits/main": net/http: TLS handshake timeout',
     )
     assert "TLS" in message and "https" not in message
+    assert "GitHub API" in js("networkText({state:'running',network_wait:2})")
+    assert "GitHub API" in js(
+        "failureMessage({state:'failed',uncertain:true,intent:'v1'})"
+    )
+    assert "Mac" in js("locationName({where:'mac',api_error:true})")
+    assert js("locationName({where:'github',uncertain:true,intent:'v1'})") in (
+        "Controller",
+        "Vezérlő",
+    )
+    data["errors"] = {"repo": "https://api.github.com/long/path"}
+    send()
+    assert "GitHub API" in page.inner_text("#error summary")
+    assert "https" not in page.inner_text("#error summary")
+    data["errors"] = {}
+    send()
     assert all(x in page.inner_text(".tile.running") for x in ("Windows", "Mac"))
     js("window.cards=[...document.querySelectorAll('.tile')]")
     clock = page.inner_text(".tile.running [data-clock]")

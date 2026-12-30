@@ -7,6 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .network import read
 from .profiles import HOSTS as HOSTS
 from .profiles import PRODUCTS as PRODUCTS
 
@@ -62,7 +63,11 @@ def api(repo, path, method="GET", **fields):
     args = ["gh", "api", "--method", method, f"repos/{OWNER}/{repo}/{path}"]
     for k, v in fields.items():
         args += ["-f", k + "=" + str(v)]
-    return json.loads(run(*args, timeout=35) or "{}")
+
+    def request():
+        return json.loads(run(*args, timeout=35) or "{}")
+
+    return read(request) if method == "GET" else request()
 
 
 def version(repo, sha):

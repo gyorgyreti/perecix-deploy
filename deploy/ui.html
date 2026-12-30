@@ -87,7 +87,7 @@ th{background:var(--bg);color:var(--muted);font-weight:600}
 <div popover id="trialMenu"></div><main><div id="home"><h1>Dashboard</h1></div><div id="detailPage" hidden><a href="/" id="back">← Dashboard</a><div class="hero row"><div class="flex"><div><h1 id="title">Deploy</h1><div id="subtitle" class="dim"></div></div></div><div id="active"></div></div>
 <div class="row" id="banner"><div><div id="notice"></div><div id="target"></div><div id="revision" class="dim"></div></div><div id="action" class="flex"></div></div>
 </div><h2 id="hostsTitle"></h2>
-<div class="hosts" id="hosts"></div><p id="error"></p>
+<div class="hosts" id="hosts"></div><div id="error"></div>
 <div id="dashboard"><h2 id="appsTitle"></h2><div id="tiles"></div></div><section id="workspace" hidden><div class="row" id="summary"><span id="context"></span><div class="flex" id="controls"></div></div><div class="row tools"><nav id="tabs"></nav><div class="flex" id="zoom"><button data-zoom="-1">−</button><button data-zoom="0" id="fit">100%</button><button data-zoom="1">＋</button></div></div>
 <div id="view"></div><div id="jobs"></div><div class="band row" id="band"></div></section>
 </main>
@@ -177,7 +177,9 @@ function retryBlock(run,s){
   }
   return reasons[code]||T('Nem igazolt a folytathatóság','Resume not verified')
  }
- if(s.uncertain)return T('Bizonytalan távoli állapot','Unknown remote state')
+ if(s.code===-1&&!s.cache_sha&&/^Get "https:\/\/api\.github\.com\/.*\/releases\?per_page=100"/.test(s.log))return T('A folytatáshoz az eredeti csomag ellenőrzött SHA-256 értéke kell.','Verified original manifest SHA-256 required.')
+ if(s.publication_blocked)return T('Az igazolás hiányos vagy ellentmondásos.','Incomplete or conflicting evidence.')
+ if(s.uncertain&&(!s.intent||s.remote))return T('Bizonytalan távoli állapot','Unknown remote state')
  if(s.attempt>=(D.max_attempts??3))return T('Elfogytak a próbálkozások','Retry limit reached')
  if(historyFor().some(ongoing)||Object.values(run.steps).some(x=>x.state==='running'))return T('Aktív futás','Run in progress')
  return !run.dry&&!prod().pending?T('Már kiadva','Already released'):''
@@ -185,7 +187,7 @@ function retryBlock(run,s){
 function retryButton(run,s){
  const reason=retryBlock(run,s)
  if(reason)return '<span class="dim">'+E(reason)+'</span>'
- const text=s.verifying?T('Ellenőrzés újra','Recheck'):s.step==='publish'?T('Publikálás folytatása','Resume publication'):T('Újrapróbálkozás','Retry')
+ const text=s.uncertain||s.api_error&&s.remote&&!s.publish_only&&!s.verifying?T('Indítás ellenőrzése','Check dispatch'):s.verifying?T('Ellenőrzés újra','Recheck'):s.step==='publish'?T('Publikálás folytatása','Resume publication'):T('Újrapróbálkozás','Retry')
  return '<button class="primary" data-retry="'+run.id+'" data-failed="'+s.step+'"'+(submitting?' disabled':'')+'>'+text+'</button>'
 }
 function displayState(s){
@@ -203,13 +205,13 @@ function releaseBanner(p,active,name,published){
   const info=liveDetails(active),done=info.count,steps=Object.values(active.steps)
   notice=modeName(active)+' · '+(info.waiting?status.waiting:status[active.state])
   target=name+' '+active.version
-  detail=active.steps.publish?.verifying?T('Publikálás ellenőrzése','Verifying publication'):info.text
+  detail=active.steps.publish?.verifying&&!active.steps.publish.network_wait?T('Publikálás ellenőrzése','Verifying publication'):info.text
   actions='<div class="track"><div style="width:'+100*done/steps.length+'%"></div></div><b>'+done+' / '+steps.length+'</b><strong>'+timer(active)+'</strong>'
  }else if(failed){
   const steps=Object.values(failed.steps), bad=steps.find(s=>s.state==='failed')
   notice=modeName(failed)+' · '+T('Sikertelen','Failed')
   target=name+' '+failed.version
-  detail=bad?(bad.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[bad.step]+' · '+names[bad.where])+' — '+failureMessage(bad):status.failed
+  detail=bad?(bad.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[bad.step]+' · '+locationName(bad))+' — '+failureMessage(bad):status.failed
   actions='<button data-error="'+failed.id+'">'+T('Hiba részletei','Error details')+'</button>'
   actions+=retryButton(failed,bad)
  }else{
@@ -296,7 +298,19 @@ function navigate(path){
 }
 window.addEventListener('popstate',readPath)
 const ongoing=x=>['running','approval'].includes(x.state)
+function locationName(s){
+ return s?.where==='github'&&networkText(s)&&(!s.remote||s.publish_only||s.verifying)?T('Vezérlő','Controller'):names[s?.where]
+}
+function networkText(s,compact=false){
+ if(!s)return ''
+ if(s.network_wait&&s.state==='running')return T('GitHub API · Hálózatra vár','GitHub API · Waiting for network')
+ if(s.uncertain&&s.intent&&!s.remote)return s.state==='running'?T('GitHub API · Indítás ellenőrzése','GitHub API · Checking dispatch'):compact?T('API · Indítás kérdéses','API · Dispatch unknown'):T('GitHub API · Nem igazolt, hogy a munkafolyamat elindult.','GitHub API · Workflow start could not be confirmed.')
+ if(/TLS handshake timeout/i.test(s.log||'')&&s.state==='failed'&&(s.api_error||/api\.github\.com/.test(s.log)))return compact?T('API · TLS-időtúllépés','API · TLS timeout'):T('GitHub API · Időtúllépés a TLS-kapcsolat létrehozásakor','GitHub API · TLS handshake timed out')
+ if(s.api_error)return T('GitHub API · Kapcsolati hiba','GitHub API · Connection failed')
+ return ''
+}
 function failureMessage(bad){
+ if(networkText(bad))return networkText(bad)
  const last=bad?.log?.trim().split('\n').at(-1)||T('A futás leállt','Run stopped')
  // gh prefixes network errors with a long URL. Keep the cause visible on narrow screens.
  const reason=last.replace(/^(?:Get|Post|Patch|Put|Delete) "https:\/\/api\.github\.com\/[^"]+":\s*/i,'GitHub API · ')
@@ -307,7 +321,7 @@ function failureFor(p,h){
  const latest=h.find(x=>x.sha===p.sha&&(x.branch||'main')==='main'&&x.version===p.version)
  return h.find(x=>x.version===p.version&&x.state==='failed'&&x.steps.publish?.verifying)||(latest?.state==='failed'&&latest)
 }
-const stepTitle=s=>s.publish_only&&!s.verifying?T('Publikálás','Publication'):s.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[s.step]||s.step
+const stepTitle=s=>networkText(s)|| (s.publish_only&&!s.verifying?T('Publikálás','Publication'):s.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[s.step]||s.step)
 function liveDetails(run){
  const steps=Object.values(run.steps),done=s=>['success','skipped','fallback','hosted'].includes(s.state)
  const count=steps.filter(done).length
@@ -315,7 +329,7 @@ function liveDetails(run){
  const queued=steps.filter(s=>s.state==='waiting'&&s.needs.every(k=>done(run.steps[k])))
  const title=stepTitle
  const waiting=!tasks.length||tasks.every(disconnected)
- const lines=tasks.map(s=>title(s)+' · '+names[s.where]+(disconnected(s)?' ('+status.offline+')':''))
+ const lines=tasks.map(s=>title(s)+' · '+locationName(s)+(disconnected(s)?' ('+status.offline+')':''))
  if(run.state==='approval')lines.push(status.approval)
  else if(run.reuse_pending)lines.push(T('Csomagok ellenőrzése','Checking artifacts'))
  else for(const s of queued)lines.push(title(s)+' · '+T('Vár: ','Awaiting ')+names[s.where])
@@ -339,7 +353,7 @@ function tile(key){
   const bad=Object.values(failed.steps).find(s=>s.state==='failed')
   state='failed';badge=status.failed
   head=bad?.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[bad?.step]||status.failed
-  line=failureMessage(bad)
+  line=(locationName(bad)||'')+' · '+failureMessage(bad)
   foot=modeName(failed)+' '+E(failed.version)+' · '+timer(failed)
  }else{
   if(p?.pending){state='pending';badge=T('Kiadásra vár','Pending')}
@@ -409,7 +423,9 @@ function draw(){
   const clock=node.querySelector('small'),key=[s.start,s.end].join('/')
   if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
   const short=state==='not_run'?status.not_run:s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
-  label('info-'+k,(k=='source'?'':names[s.where]+' · ')+(short||''))
+  const host=locationName(s)
+  label('info-'+k,(k=='source'?'':host+' · ')+(networkText(s,true)||short||''))
+  node.title=networkText(s)?host+' · '+networkText(s):''
  }
  const scale=zoom||Math.max(.73,Math.min(1,($('view').clientWidth-8)/1020))
  label('fit',Math.round(100*scale)+'%')
@@ -458,6 +474,7 @@ function trialTable(r){
  return rows.length?'<div class="panel"><b>'+T('Izolált próbák','Isolated trials')+'</b>'+table([T('Próba','Trial'),T('Gép','Host'),T('Állapot','Status'),T('Részletek','Details')],rows)+'</div>':''
 }
 function reason(s){
+ if(networkText(s))return networkText(s)
  if(s.guest_reason&&s.reason!=='other_local')return trialReason(s.guest_reason)
  if(s.artifact?.trial)return E(s.artifact.trial.provider+' · '+s.artifact.trial.image)
 
@@ -480,7 +497,7 @@ function inspect(k,refresh=false){
  $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
- patch($('detail'),'<p>'+E(names[s.where])+' · '+status[displayState(s)]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state==='failed'?retryButton(r,s):'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
+ patch($('detail'),'<p>'+E(locationName(s))+' · '+status[displayState(s)]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state==='failed'?retryButton(r,s):'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,k,s.where,s.reason||'',s.remote||'',s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
  }
  if(!refresh)$('modal').showModal()
@@ -506,7 +523,10 @@ function drawHosts(){
 }
 function render(){
  now=time()
- label('error',Object.values(D.errors).join(' · '))
+ const outages=Object.entries(D.errors||{})
+ const expanded=$('error').querySelector('details')?.open
+ patch($('error'),outages.length?'<details><summary>GitHub API · '+T('Kapcsolati hiba · Részletek','Connection issue · Details')+'</summary><pre>'+E(outages.map(([k,v])=>k+' · '+v).join('\n'))+'</pre></details>':'')
+ if(expanded&&outages.length)$('error').querySelector('details').open=true
  drawHosts()
  $('dashboard').hidden=!!repo
  if(!repo){
@@ -535,7 +555,7 @@ function render(){
  let issue=$('issue')
  if(!issue){issue=document.createElement('div');issue.id='issue';$('band').after(issue)}
  const failure=items.find(s=>s.state==='failed')
- patch(issue,r&&failure?'<div class="panel" style="border-left:4px solid var(--red);overflow-wrap:anywhere"><b>'+T('Hibajegy','Failure')+' · '+E(titles[failure.step])+' · '+E(names[failure.where])+'</b><p>SHA '+E(r.sha)+' · Run ID '+E(r.id)+'</p><button data-step="'+E(failure.step)+'">'+T('Hibanapló','View error')+'</button> <button id="copyIssue">'+T('Diagnosztika másolása','Copy diagnostics')+'</button></div>':'')
+ patch(issue,r&&failure?'<div class="panel" style="border-left:4px solid var(--red);overflow-wrap:anywhere"><b>'+T('Hibajegy','Failure')+' · '+E(titles[failure.step])+' · '+E(locationName(failure))+'</b><p>'+E(failureMessage(failure))+'</p><p>SHA '+E(r.sha)+' · Run ID '+E(r.id)+'</p><button data-step="'+E(failure.step)+'">'+T('Hibanapló','View error')+'</button> <button id="copyIssue">'+T('Diagnosztika másolása','Copy diagnostics')+'</button></div>':'')
  if($('copyIssue'))$('copyIssue').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,failure.step,failure.where,failure.remote||'',failure.command,failure.code,failure.log].join('\n'))
  if(!r&&!preview&&tab<=1)patch($('view'),tab?'<div class="panel">'+T('Még nincs futás','No runs yet')+'</div>':'')
  else if(!tab)draw()

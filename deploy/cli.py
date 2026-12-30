@@ -26,7 +26,7 @@ OPS = {
     "wait_for_deploy": ["run_id", "timeout"],
     "get_failed_steps": ["run_id"],
     "get_error_log": ["run_id", "step_id"],
-    "retry_step": ["run_id", "step_id"],
+    "retry_step": ["run_id", "step_id", "manifest_sha256"],
     "cancel_deploy": ["run_id"],
 }
 

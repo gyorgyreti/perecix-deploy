@@ -152,6 +152,61 @@ def verified_build(repo, old):
     )
 
 
+def legacy_absence(engine, r, s, tag):
+    """Explicitly resumed pre-journal releases only. Never replay a recorded POST."""
+    from .publication import find_release
+
+    repo, sha = r["repo"], r["sha"]
+    previous = s["history"][0]
+    if (
+        previous.get("log")
+        != "Uncertain dispatch. Reconcile GitHub ref " + tag + " before any new action."
+        or previous.get("intent") != tag
+        or not previous.get("uncertain")
+        or any(
+            x.get("dispatch_phase")
+            or x.get("remote")
+            or x.get("archive")
+            or x.get("signed")
+            or x.get("uploading")
+            for x in [*s["history"], s]
+        )
+        or time.time() - previous["start"] < 600
+    ):
+        raise ValueError("No verifiable legacy release operation")
+    original = engine.data["runs"].get(r.get("reused"), r)
+    if (
+        original["repo"] != repo
+        or original["sha"] != sha
+        or original["steps"]["build"]["remote"] != r["steps"]["build"]["remote"]
+        or not verified_build(repo, original)
+    ):
+        raise ValueError("Original Build could not be verified")
+    if find_release(repo, tag):
+        raise ValueError("Release exists without a matching signing run")
+    for query in (
+        "actions/workflows/release.yml/runs?branch=" + tag,
+        "actions/workflows/release.yml/runs?head_sha=" + sha,
+    ):
+        listing = api(repo, query)
+        if listing["total_count"] != 0 or listing["workflow_runs"]:
+            raise ValueError("Conflicting release workflow evidence")
+    assets = api(repo, "actions/artifacts?name=signed-release&per_page=100")
+    if assets["total_count"] != len(assets["artifacts"]) or any(
+        x["workflow_run"]["head_sha"] == sha for x in assets["artifacts"]
+    ):
+        raise ValueError("Existing or incomplete signing evidence")
+    if not s.get("absent_since"):
+        with engine.lock:
+            s.update(
+                absent_since=time.time(),
+                log="Checking release and signing history again",
+            )
+            engine.save()
+        return False
+    return time.time() - s["absent_since"] >= 10
+
+
 def reconcile(engine, r, s):
     repo, sha = r["repo"], r["sha"]
     publish = s["step"] == "publish"
@@ -164,48 +219,50 @@ def reconcile(engine, r, s):
         with engine.lock:
             finish(s, "cancelled")
         return
-    if not s.get("intent"):
-        if publish:
-            if (
-                r.get("branch", "main") != "main"
-                or r["dry"]
-                or not r.get("approved")
-                or r["steps"]["build"]["state"] != "success"
-            ):
-                raise ValueError("Approval required")
-            if api(repo, "commits/main")["sha"] != sha:
-                raise ValueError(
-                    "Main changed before publication. Review the newer version."
-                )
-            if version(repo, sha) != r["version"]:
-                raise ValueError("Version mismatch")
-            if api(repo, f"git/matching-refs/tags/{ref}"):
-                raise ValueError("Tag already exists")
-        else:
-            existing = api(repo, "git/matching-refs/heads/" + ref)
-            if not existing:
-                api(repo, "git/refs", "POST", ref="refs/heads/" + ref, sha=sha)
-            elif len(existing) != 1 or existing[0]["object"]["sha"] != sha:
-                raise ValueError("Ref collision")
+    kind = "tags" if publish else "heads"
+    full = f"refs/{kind}/{ref}"
+
+    def record(**fields):
         with engine.lock:
             if r["state"] != "running":
-                finish(s, "cancelled")
-                return
-            s.update(intent=ref, log="Submitting " + ref)
+                raise ValueError("Run no longer active")
+            s.update(fields)
             engine.save()
+
+    def matches():
+        result = api(
+            repo,
+            f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&event=workflow_dispatch&per_page=100",
+        )
+        rows = result["workflow_runs"]
+        if result.get("total_count", len(rows)) != len(rows):
+            raise ValueError("Incomplete workflow history")
+        return [x for x in rows if x["head_branch"] == ref and x["head_sha"] == sha]
+
+    def authorized():
+        if (
+            r.get("branch", "main") != "main"
+            or r["dry"]
+            or not r.get("approved")
+            or r["steps"]["build"]["state"] != "success"
+        ):
+            raise ValueError("Approval required")
+        if (
+            api(repo, "commits/main")["sha"] != sha
+            or version(repo, sha) != r["version"]
+        ):
+            raise ValueError("Main or approved version changed")
+
+    def verify_ref():
+        obj = api(repo, f"git/ref/{kind}/{ref}")["object"]
+        if obj["type"] != "commit" or obj["sha"] != sha:
+            raise ValueError("GitHub ref mismatch")
+
+    def submit():
+        fields = {}
         if publish:
-            build_id = r["steps"]["build"]["remote"]
-            api(repo, "git/refs", "POST", ref="refs/tags/" + ref, sha=sha)
-            api(
-                repo,
-                "actions/workflows/release.yml/dispatches",
-                "POST",
-                ref=ref,
-                **{"inputs[build_id]": build_id},
-            )
-        elif check:
-            api(repo, f"actions/workflows/{workflow}.yml/dispatches", "POST", ref=ref)
-        else:
+            fields["inputs[build_id]"] = r["steps"]["build"]["remote"]
+        elif not check:
             from .isolation import flags
 
             local = {
@@ -213,46 +270,100 @@ def reconcile(engine, r, s):
                 for k in s["needs"]
                 if r["steps"][k].get("artifact")
             }
-            api(
-                repo,
-                "actions/workflows/build.yml/dispatches",
-                "POST",
-                ref=ref,
-                **{
-                    "inputs[local]": ",".join([*local, *flags(repo, r["steps"])])
-                    or "none",
-                    **{f"inputs[{k}]": v for k, v in local.items()},
-                },
-            )
-    if not s.get("remote"):
-        matches = api(
+            fields = {
+                "inputs[local]": ",".join([*local, *flags(repo, r["steps"])]) or "none",
+                **{f"inputs[{k}]": v for k, v in local.items()},
+            }
+        record(
+            operation=s["id"],
+            dispatch_phase="sending",
+            sent_at=time.time(),
+            log="Confirming GitHub workflow",
+        )
+        api(
             repo,
-            f"actions/workflows/{workflow}.yml/runs?head_sha={sha}&event="
-            + "workflow_dispatch",
-        )["workflow_runs"]
-        matches = [
-            x for x in matches if x["head_branch"] == ref and x["head_sha"] == sha
-        ]
-        if len(matches) != 1:
-            if len(matches) > 1 or time.time() - s["start"] > 180:
-                with engine.lock:
-                    s["log"] = (
-                        "Uncertain dispatch. Reconcile GitHub ref "
-                        + ref
-                        + " before any new action."
-                    )
-                    s["uncertain"] = True
-                    finish(s, "failed", code=-1)
+            f"actions/workflows/{workflow}.yml/dispatches",
+            "POST",
+            ref=ref,
+            **fields,
+        )
+        record(dispatch_phase="accepted")
+
+    if not s.get("intent"):
+        if publish:
+            authorized()
+        existing = api(repo, f"git/matching-refs/{kind}/{ref}")
+        if existing and (
+            publish
+            or len(existing) != 1
+            or existing[0]["object"]["sha"] != sha
+            or existing[0].get("ref") != full
+        ):
+            raise ValueError("Tag already exists" if publish else "Ref collision")
+        record(
+            intent=ref,
+            operation=s["id"],
+            dispatch_phase="creating_ref",
+            log="Submitting " + ref,
+        )
+        if not existing:
+            api(repo, "git/refs", "POST", ref=full, sha=sha)
+        submit()
+    elif s["intent"] != ref and s.get("operation"):
+        raise ValueError("Dispatch identity changed")
+
+    if not s.get("remote"):
+        found = matches()
+        phase = s.get("dispatch_phase")
+        if not found and phase == "creating_ref":
+            # A crash or lost response at ref creation precedes any dispatch.
+            verify_ref()
+            if publish:
+                authorized()
+            submit()
             return
-        with engine.lock:
-            s.update(remote=matches[0]["id"], url=matches[0]["html_url"])
-            engine.save()
+        if not found and publish and s.get("reconciling") and not phase:
+            # One-time migration of old records without a durable dispatch phase.
+            if not legacy_absence(engine, r, s, ref):
+                return
+            authorized()
+            verify_ref()
+            found = matches()
+            if not found:
+                submit()
+                return
+        if len(found) != 1:
+            if len(found) > 1 or time.time() - s.get("sent_at", s["start"]) > 180:
+                with engine.lock:
+                    s.update(
+                        log="Workflow dispatch could not be confirmed",
+                        uncertain=True,
+                        publication_blocked=len(found) > 1,
+                    )
+                    finish(s, "failed", code=-1)
+            else:
+                record(uncertain=True)
+            return
+        if publish and s.get("reconciling"):
+            authorized()
+            verify_ref()
+        record(
+            remote=found[0]["id"],
+            url=found[0]["html_url"],
+            dispatch_phase="confirmed",
+            uncertain=False,
+            reconciling=False,
+        )
     path = "actions/runs/" + str(s["remote"])
     run_data = api(repo, path)
     if run_data["head_sha"] != sha or run_data["head_branch"] != ref:
         raise ValueError("GitHub source mismatch")
     if not run_data["conclusion"] and r["state"] == "cancelled":
-        api(repo, path + "/cancel", "POST")
+        if not s.get("cancel_sent"):
+            with engine.lock:
+                s["cancel_sent"]=True
+                engine.save()
+            api(repo, path + "/cancel", "POST")
         return
     if s.get("rerun") and not publish and r["state"] == "running":
         attempt = run_data.get("run_attempt", 1)

@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .base import OWNER, api, run
+from .network import transient as transient
 
 
 def unpack(archive, root, digest, version, repo):
@@ -58,21 +59,6 @@ def unpack(archive, root, digest, version, repo):
     return dict(files.values())
 
 
-def transient(exc):
-    return isinstance(
-        exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError)
-    ) or (
-        isinstance(exc, RuntimeError)
-        and re.search(
-            r"timeout|timed out|temporary failure|connection (reset|refused)|unexpected EOF|"
-            r"could not resolve|HTTP (?:408|429|5\d\d)|TLS handshake|network is unreachable",
-            str(exc),
-            re.I,
-        )
-        is not None
-    )
-
-
 def resume_blocker(data, r):
     s = r["steps"]["publish"]
     b = r["steps"]["build"]
@@ -100,6 +86,16 @@ def resume_blocker(data, r):
         return "main"
     if b["state"] != "success" or not b.get("remote") or not b.get("artifacts"):
         return "build"
+    if (
+        (s.get("uncertain") and not s.get("remote") or s.get("api_error") and s.get("remote"))
+        and s.get("intent") == "v" + r["version"]
+        and not s.get("publish_only")
+    ):
+        if s.get("publication_blocked"):
+            return "evidence"
+        if s["attempt"] >= int(os.getenv("DEPLOY_ATTEMPTS", "3")):
+            return "attempts"
+        return ""
     if (
         s.get("uncertain")
         or not s.get("remote")

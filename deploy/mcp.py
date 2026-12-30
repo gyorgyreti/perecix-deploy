@@ -54,7 +54,11 @@ def stdio(ops):
                     }
                     for f in fields
                 },
-                required=[f for f in fields if f not in ("timeout", "configuration")],
+                required=[
+                    f
+                    for f in fields
+                    if f not in ("timeout", "configuration", "manifest_sha256")
+                ],
                 additionalProperties=False,
             ),
         )

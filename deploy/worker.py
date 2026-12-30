@@ -17,7 +17,8 @@ from websockets.sync.client import connect
 
 from .base import HOME, OWNER, PORT, PRODUCTS, clean, run, tls
 from .isolation import capability
-from .packages import execute_packages
+from .network import observe, transient
+from .packages import execute_packages, resume_handoff
 from .profiles import capabilities
 
 
@@ -79,6 +80,8 @@ def execute(task, host, stop, report):
         "[a-f0-9]{32}", task["id"]
     ):
         raise ValueError("Invalid assignment")
+    if task.get("cache_id"):
+        return resume_handoff(task, host, stop, report)
     path = HOME / "work" / task["id"]
     path.mkdir(parents=True, exist_ok=False)
     report("git fetch " + sha)
@@ -131,7 +134,7 @@ def execute(task, host, stop, report):
 
 def worker(address, listen=False):
     host = {"darwin": "mac", "win32": "windows"}[sys.platform]
-    caps = capabilities(host) + [capability(host)]
+    caps = capabilities(host) + [capability(host), "resume-handoff-v1"]
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)
     stop = threading.Event()
@@ -141,18 +144,33 @@ def worker(address, listen=False):
     def launch(t, p):
         data = {"id": t["id"], "state": "running", "log": ""}
 
-        def report(line, *, guest_state=None):
+        def report(line, *, guest_state=None, cache_sha=None, network_wait=None):
             with lock:
+                if cache_sha:
+                    data["cache_sha"] = cache_sha
+                if network_wait is not None:
+                    data["network_wait"] = network_wait
                 if guest_state:
                     data["guest_state"] = guest_state
                 data["log"] = (data["log"] + "\n" + line)[-4000:]
                 persist(p, data)
 
         try:
-            result = execute(t, host, stop, report)
+            with observe(
+                lambda delay: report(
+                    "GitHub API backoff: " + str(delay), network_wait=delay
+                )
+            ):
+                result = execute(t, host, stop, report)
         except Exception as e:
-            result = dict(state="failed", log=clean(e), code=-1)
+            result = dict(
+                state="failed",
+                log=clean(e),
+                code=-1,
+                api_error=bool(data.get("cache_sha") and transient(e)),
+            )
         with lock:
+            data.pop("network_wait", None)
             data.update(result)
             persist(p, data)
 

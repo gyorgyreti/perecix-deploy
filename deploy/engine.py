@@ -10,7 +10,7 @@ import time
 import uuid
 
 from .base import HOSTS, PRODUCTS, api, clean, discover
-from . import isolation
+from . import isolation, network
 from .isolation import trial_routes
 from .packages import valid_manifest
 from .profiles import capable, script
@@ -119,6 +119,8 @@ def advance(r, workers):
                 time.time() - workers.get(s["where"], {}).get("seen", 0) > 15
                 or not capable(r["repo"], name, workers.get(s["where"], {}))
             ) and time.time() - r["start"] > 15:
+                if s.get("cache_id"):
+                    continue
                 alternative = route(
                     r["repo"], name, workers, None, s.get("excluded", [])
                 )
@@ -216,7 +218,9 @@ class Engine:
                 s["log"] += "\n" + clean(exc)[:700]
                 if transient(exc) and s["publication_errors"] < 3:
                     delay = 2 ** s["publication_errors"]
-                    s.update(next=time.time() + delay)
+                    s.update(
+                        next=time.time() + delay, network_wait=delay, api_error=True
+                    )
                     s["log"] += f"\nRetrying release reconciliation in {delay}s"
                 else:
                     s["publication_blocked"] = not transient(exc)
@@ -256,6 +260,9 @@ class Engine:
         ) as exc:
             with self.lock:
                 s["checks"] += 1
+                if network.transient(exc):
+                    s["api_error"] = True
+                    s["network_wait"] = 2 ** s["checks"]
                 s["log"] += "\nRelease lookup: " + clean(exc)[:300]
                 if s["checks"] >= 3:
                     finish(s, "failed", code=-1)
@@ -267,6 +274,8 @@ class Engine:
         with self.lock:
             mark_published(self.data["products"][r["repo"]], tag)
             s.pop("verifying")
+            s.pop("network_wait", None)
+            s.pop("api_error", None)
             finish(s, "success", code=0)
             advance(r, self.workers)
             self.notify()
@@ -331,6 +340,11 @@ class Engine:
                 if r["state"] == "cancelled" and result["state"] == "running":
                     return {"cancel": s["id"]}
                 s["log"] = clean(result.get("log", ""))
+                s["network_wait"] = result.get("network_wait", 0)
+                if result.get("cache_sha"):
+                    s["cache_sha"] = result["cache_sha"]
+                if result.get("api_error"):
+                    s["api_error"] = True
                 if result.get("guest_state") in (
                     "waiting",
                     "starting",
@@ -419,6 +433,10 @@ class Engine:
                         for x in r["steps"].values()
                         if x["where"] == h
                         and x["state"] == "waiting"
+                        and (
+                            not x.get("cache_id")
+                            or "resume-handoff-v1" in msg["capabilities"]
+                        )
                         and capable(r["repo"], x["step"], self.workers[h])
                         and all(r["steps"][p]["state"] == "success" for p in x["needs"])
                     ),
@@ -439,6 +457,8 @@ class Engine:
                         else " --no-hand"
                     )
                     s.update(state="running", start=time.time())
+                    if s.get("cache_id"):
+                        s["command"] = "Verify and transfer cached packages"
                     self.save()
                     return {"task": self.task(r, s)}
             return {}
@@ -448,6 +468,7 @@ class Engine:
             id=s["id"],
             batch=r["steps"]["build"]["id"],
             guest_protocol=isolation.GUEST_PROTOCOL,
+            **{k: s[k] for k in ("cache_id", "cache_sha", "cache_key") if k in s},
             step=s["step"],
             local_only=r.get("local_only", False),
         )
@@ -488,6 +509,12 @@ class Engine:
                             },
                             max_attempts=int(os.getenv("DEPLOY_ATTEMPTS", "3")),
                             errors=self.errors,
+                            problems={
+                                x["id"]: {
+                                    k: network.problem(v) for k, v in x["steps"].items()
+                                }
+                                for x in runs.values()
+                            },
                         )
                     )
                 )
@@ -675,9 +702,62 @@ class Engine:
                         where=s["where"],
                         sha=r["sha"],
                         command=s["command"],
+                        problem=network.problem(s),
                         code=s.get("code"),
                         log=s["log"][-1800:],
                     )
+                if (
+                    s["state"] == "failed"
+                    and r["state"] == "failed"
+                    and s["where"] == "github"
+                    and s.get("intent")
+                    and not s.get("publish_only")
+                    and not s.get("verifying")
+                    and not s.get("publication_blocked")
+                    and (
+                        s.get("api_error")
+                        and s.get("remote")
+                        or s["step"] != "publish"
+                        and s.get("uncertain")
+                        and not s.get("remote")
+                    )
+                ):
+                    if (
+                        s["step"] == "publish"
+                        and resume_blocker(self.data, r)
+                        or s["attempt"] >= int(os.getenv("DEPLOY_ATTEMPTS", "3"))
+                        or any(
+                            x["repo"] == r["repo"]
+                            and (
+                                x["state"] in ("running", "approval")
+                                or any(
+                                    y["state"] == "running" for y in x["steps"].values()
+                                )
+                            )
+                            for x in runs.values()
+                        )
+                    ):
+                        raise ValueError("Unsafe retry")
+                    s["history"].append({k: v for k, v in s.items() if k != "history"})
+                    for key in (
+                        "end",
+                        "code",
+                        "network_errors",
+                        "api_error",
+                        "network_wait",
+                    ):
+                        s.pop(key, None)
+                    s.update(
+                        state="running",
+                        start=time.time(),
+                        next=0,
+                        attempt=s["attempt"] + 1,
+                        log="Checking existing workflow",
+                    )
+                    r.pop("end", None)
+                    r.update(state="running", start_retry=time.time())
+                    self.notify()
+                    return self.summary(r)
                 if s["step"] == "publish" and not s.get("verifying"):
                     if (
                         r["state"] == "running"
@@ -693,6 +773,30 @@ class Engine:
                             + "; "
                             + s["log"][-220:]
                         )
+                    if s.get("uncertain") and not s.get("remote"):
+                        s["history"].append(
+                            {k: v for k, v in s.items() if k != "history"}
+                        )
+                        s.update(
+                            state="running",
+                            reconciling=True,
+                            next=0,
+                            start=time.time(),
+                            attempt=s["attempt"] + 1,
+                            log="Reconciling release tag and workflow",
+                        )
+                        for k in (
+                            "end",
+                            "code",
+                            "api_error",
+                            "network_wait",
+                            "network_errors",
+                        ):
+                            s.pop(k, None)
+                        r.pop("end", None)
+                        r.update(state="running", start_retry=time.time())
+                        self.notify()
+                        return self.summary(r)
                     s["history"].append({k: v for k, v in s.items() if k != "history"})
                     s.update(
                         state="running",
@@ -726,6 +830,7 @@ class Engine:
                 if (
                     r["state"] != "failed"
                     or s.get("uncertain")
+                    or s.get("publication_blocked")
                     or s["state"] != "failed"
                     or s["attempt"] >= int(os.getenv("DEPLOY_ATTEMPTS", "3"))
                     or any(x["state"] == "running" for x in steps.values())
@@ -739,6 +844,25 @@ class Engine:
                     for x in runs.values()
                 ):
                     raise ValueError("Conflicting run")
+                if network.interrupted_handoff(s):
+                    pinned = s.get("cache_sha") or a.get("manifest_sha256", "")
+                    if not re.fullmatch("[a-f0-9]{64}", pinned):
+                        raise ValueError("Verified manifest SHA-256 required")
+                    key = next(
+                        (
+                            x["artifact"]["key"]
+                            for x in steps.values()
+                            if x.get("artifact")
+                        ),
+                        None,
+                    )
+                    if not key and not s.get("cache_sha"):
+                        raise ValueError("Missing independent content key")
+                    s.update(
+                        cache_id=s.get("cache_id", s["id"]),
+                        cache_sha=pinned,
+                        cache_key=key,
+                    )
                 previous = {k: v for k, v in s.items() if k != "history"}
                 s["history"].append(previous)
                 for key in (
@@ -751,6 +875,8 @@ class Engine:
                     "next",
                     "jobs",
                     "guest_state",
+                    "api_error",
+                    "network_wait",
                     "guest_reason",
                 ):
                     s.pop(key, None)
@@ -784,9 +910,25 @@ class Engine:
             state=r["state"],
             dry=r["dry"],
             trial_routes=trial_routes(r),
+            problems={k: network.problem(s) for k, s in r["steps"].items()},
+            publication_block=resume_blocker(self.data, r)
+            if r["steps"]["publish"]["state"] == "failed"
+            else None,
             measurements={
                 k: dict(
                     where=s["where"],
+                    network_wait=s.get("network_wait", 0),
+                    operation=s.get("operation") or s.get("cache_id") or s["id"],
+                    error_source="github_api" if network.problem(s) else None,
+                    execution_host="controller"
+                    if network.problem(s)
+                    and s["where"] == "github"
+                    and (
+                        not s.get("remote")
+                        or s.get("publish_only")
+                        or s.get("verifying")
+                    )
+                    else s["where"],
                     reason=s.get("reason"),
                     seconds=round(s.get("end", time.time()) - s["start"], 2)
                     if s.get("start")
@@ -830,6 +972,12 @@ class Engine:
             time.sleep(120)
 
     def check_reuse(self, r):
+        with network.observe(
+            lambda delay: self.network_status(r["steps"]["build"], delay)
+        ):
+            self._check_reuse(r)
+
+    def _check_reuse(self, r):
         from .github import reusable
 
         try:
@@ -927,7 +1075,19 @@ class Engine:
             if json.dumps(self.data) != before:
                 self.save()
 
+    def network_status(self, s, delay):
+        with self.lock:
+            if delay:
+                s.update(network_wait=delay)
+            else:
+                s.pop("network_wait", None)
+            self.notify()
+
     def remote(self, r, s):
+        with network.observe(lambda delay: self.network_status(s, delay)):
+            self._remote(r, s)
+
+    def _remote(self, r, s):
         from .github import reconcile
 
         try:
@@ -937,11 +1097,26 @@ class Engine:
                 self.continue_publication(r, s)
             else:
                 reconcile(self, r, s)
+            with self.lock:
+                s.pop("network_errors", None)
+                if not s.get("publish_only") and not s.get("verifying"):
+                    s.pop("network_wait", None)
+                    s.pop("api_error", None)
         except Exception as e:
             with self.lock:
                 s["log"] = clean(e)
-                if not s.get("intent") and not s.get("remote"):
+                s["api_error"] = network.transient(e)
+                if s.get("intent") and not s.get("remote"):
+                    s["uncertain"] = True
+                s["network_errors"] = s.get("network_errors", 0) + 1
+                if s["api_error"] and s["network_errors"] < 3:
+                    s["network_wait"] = 10
+                else:
+                    if not s["api_error"]:
+                        s["publication_blocked"] = True
                     finish(s, "failed", code=-1)
+                    advance(r, self.workers)
+                self.notify()
         finally:
             with self.lock:
                 self.pending.discard(s["id"])

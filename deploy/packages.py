@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 
-from .base import OWNER, api, run
+from .base import HOME, OWNER, api, run
 from . import isolation
 from .isolation import FLAGS, Unavailable, exercise, verify_receipt
 from .profiles import PRODUCTS, build_root, chrome_path, script
@@ -88,43 +88,116 @@ def handoff(task, out, info):
     def drafts():
         return [r for r in api(repo, "releases?per_page=100") if r["tag_name"] == tag]
 
-    def verified(rows):
+    journal = out.parent / (tag + ".handoff")
+    marker = json.dumps(dict(commit=task["sha"], files=expected), sort_keys=True)
+
+    def remaining(rows):
         if (
             len(rows) != 1
             or not rows[0]["draft"]
             or rows[0]["target_commitish"] != task["sha"]
         ):
-            return False
-        return {
-            x["name"]: x.get("digest")
-            for x in rows[0]["assets"]
-            if x["state"] == "uploaded"
-        } == {k: "sha256:" + v for k, v in expected.items()}
-
-    existing = drafts()
-    if existing:
-        if verified(existing):
-            return
-        raise ValueError("Draft conflict")
+            raise ValueError("Draft conflict")
+        missing = set(expected)
+        for x in rows[0]["assets"]:
+            name = x["name"]
+            if (
+                name not in missing
+                or x["state"] != "uploaded"
+                or x.get("digest") != "sha256:" + expected[name]
+            ):
+                raise ValueError("Draft conflict")
+            missing.remove(name)
+        if missing and "ready.json" not in missing:
+            raise ValueError("Partial draft with a committed manifest")
+        return missing
 
     def gh(*args):
         run("gh", "release", *args, "--repo", OWNER + "/" + repo, cwd=out, timeout=900)
 
-    gh(
-        "create",
-        tag,
-        "--draft",
-        "--target",
-        task["sha"],
-        "--title",
-        "Temporary build inputs",
-        "--notes",
-        "Consumed by Build",
-    )
-    gh("upload", tag, *info["files"])
-    gh("upload", tag, "ready.json")
-    if not verified(drafts()):
+    from .network import transient
+
+    rows = drafts()
+    if rows:
+        missing = remaining(rows)
+        if not missing:
+            return
+        if not journal.is_file() or journal.read_text() != marker:
+            raise ValueError("Unrecognized partial draft")
+    else:
+        if journal.exists():
+            raise ValueError("Unconfirmed draft creation; cannot safely repeat")
+        with journal.open("x") as f:
+            f.write(marker)
+        try:
+            gh(
+                "create",
+                tag,
+                "--draft",
+                "--target",
+                task["sha"],
+                "--title",
+                "Temporary build inputs",
+                "--notes",
+                "Consumed by Build",
+            )
+            missing = set(expected)
+        except Exception as exc:
+            if not transient(exc):
+                raise
+            rows = drafts()
+            if not rows:
+                raise
+            missing = remaining(rows)
+    for group in (list(info["files"]), ["ready.json"]):
+        names = [name for name in group if name in missing]
+        if names:
+            try:
+                gh("upload", tag, *names)
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                missing = remaining(drafts())
+                if missing.intersection(names):
+                    raise
+    if remaining(drafts()):
         raise ValueError("Draft digest mismatch")
+
+
+def resume_handoff(task, host, stop, report):
+    prior = task["cache_id"]
+    if (
+        not re.fullmatch("[a-f0-9]{32}", prior)
+        or task["step"] != host
+        and task["step"] not in ("android", "extension")
+    ):
+        raise ValueError("Invalid cached assignment")
+    out = HOME / "work" / ("profile-" + prior) / "packages"
+    source = HOME / "work" / prior
+    manifest = out / "ready.json"
+    if out.resolve() != out or manifest.is_symlink() or source.resolve() != source:
+        raise ValueError("Unsafe package path")
+    sha = digest(manifest)
+    info = json.loads(manifest.read_bytes())
+    if (
+        sha != task["cache_sha"]
+        or not valid_manifest(task["repo"], {**info, "sha256": sha})
+        or info["commit"] != task["sha"]
+        or info["platform"] != task["step"]
+        or info.get("trial")
+        or (task["cache_key"] and info["key"] != task["cache_key"])
+        or run("git", "rev-parse", "HEAD", cwd=source) != task["sha"]
+        or any(
+            (out / n).is_symlink() or digest(out / n) != d
+            for n, d in info["files"].items()
+        )
+    ):
+        raise ValueError("Cached package identity mismatch")
+    if stop.is_set():
+        return dict(state="cancelled")
+    report("Verified cached packages without rebuilding", cache_sha=sha)
+    handoff(task, out, info)
+    return dict(state="success", code=0, artifact={**info, "sha256": sha})
 
 
 def check_extension(path, home, env, stop, report, invoke):
@@ -250,6 +323,7 @@ def execute_packages(task, host, stop, report, bash, path, env, invoke):
     if stop.is_set():
         return dict(state="cancelled")
     if not task.get("local_only"):
+        report("Manifest checked", cache_sha=digest(out / "ready.json"))
         report("Checking draft and uploading verified packages")
         handoff(task, out, info)
     info["sha256"] = digest(out / "ready.json")
