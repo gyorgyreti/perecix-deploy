@@ -110,3 +110,67 @@ def check(home, root, task, env):
     result = dict(state="success", code=0, **data)
     home_signing.accept(run, result)
     return result
+
+
+def local_stage(home, root, task):
+    from tools import release_artifacts as contract
+
+    from . import home_stage
+
+    ev.require(sys.platform == "darwin")
+    store = ev.directory(home, ("home-signing",))
+    keys = contract.sig.load_keys(ev.checked(store / "approved-public.json", False))
+    return home_stage.stage(home, root, task, "mac", keys)
+
+
+def stage(home, root, task, env, stop):
+    import tempfile
+    import time
+
+    from . import home_stage
+
+    run = task["snapshot"]
+    web = run["steps"]["mac"]
+    ev.restore(home, Engine.task(run, web), web["evidence"], root)
+    bootstrap = (
+        "import sys; sys.path.insert(0,sys.argv[1]); "
+        "from deploy.home_handoff import child; "
+        "from deploy.home_sign_worker import local_stage; child(local_stage)"
+    )
+    command = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        bootstrap,
+        str(Path(__file__).resolve().parents[1]),
+        str(home.resolve()),
+        str(root.resolve()),
+    ]
+    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output:
+        source.write(json.dumps(task).encode())
+        source.seek(0)
+        ev.require(not stop.is_set())
+        with subprocess.Popen(
+            command,
+            cwd=root,
+            env=env,
+            stdin=source,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+        ) as proc:
+            deadline = time.monotonic() + 1800
+            try:
+                while proc.poll() is None:
+                    ev.require(not stop.wait(0.1) and time.monotonic() < deadline)
+                    ev.require(output.tell() <= 65536)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            ev.require(proc.returncode == 0 and not stop.is_set())
+        output.seek(0)
+        raw = output.read(65537)
+    ev.require(len(raw) <= 65536)
+    result = json.loads(raw)
+    home_stage.accept(run, result, "mac")
+    return result

@@ -74,6 +74,25 @@ def invoke(command, path, env, stop, report):
 
 
 def execute(task, host, stop, report):
+    if task.get("step") == "stage_publication":
+        from . import home_stage
+
+        try:
+            home_stage.validate(task, host)
+            if stop.is_set():
+                return {"state": "cancelled"}
+            with tempfile.TemporaryDirectory() as root:
+                result = checkout_job(
+                    task, host, stop, report, home_environment(Path(root))
+                )
+                if stop.is_set():
+                    return {"state": "cancelled"}
+                if result["state"] == "success":
+                    return result
+        except Exception:  # noqa: BLE001 - never expose child or checkout details
+            if stop.is_set():
+                return {"state": "cancelled"}
+        return {"state": "failed", "code": -1, "log": "Home staging failed"}
     repo, sha = task["repo"], task["sha"]
     if not (
         repo in PRODUCTS
@@ -144,10 +163,23 @@ def execute(task, host, stop, report):
 def checkout_job(task, host, stop, report, home_env=None, runner=None):
     repo, sha = task["repo"], task["sha"]
     git = partial(run, env=home_env) if home_env else run
+    staging = task["step"] == "stage_publication"
+    if staging:
+        from . import home_stage
+
+        home_stage.validate(task, host)
+        home_evidence.require(
+            PRODUCTS[repo]["local"] and re.fullmatch("[a-f0-9]{40}", sha)
+        )
+        home_evidence.require(repo == "perecix-home" and home_env and not runner)
+        if stop.is_set():
+            return {"state": "cancelled"}
     if task.get("cache_id"):
         return resume_handoff(task, host, stop, report)
     path = (
-        Path(home_env["HOME"]) if runner or task["step"] == "sign" else HOME / "work"
+        Path(home_env["HOME"])
+        if staging or runner or task["step"] == "sign"
+        else HOME / "work"
     ) / task["id"]
     path.mkdir(parents=True, exist_ok=False)
     report("git fetch " + sha)
@@ -181,6 +213,10 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
         from . import home_sign_worker
 
         return home_sign_worker.check(HOME, path, task, home_env)
+    if staging:
+        from . import home_sign_worker
+
+        return home_sign_worker.stage(HOME, path, task, home_env, stop)
     if runner:
         result = home_linux.execute(runner, task, path, home_env, stop, report, invoke)
         if result["state"] == "success":
@@ -227,11 +263,30 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
     return execute_packages(task, host, stop, report, bash, path, env, invoke)
 
 
+def heartbeat(envelope, result):
+    message = json.dumps(dict(envelope, result=result))
+    if (
+        result
+        and "manifest" in result
+        and "release" in result
+        and len(message.encode()) > 65536
+    ):
+        failure = {
+            "id": result["id"],
+            "state": "failed",
+            "code": -1,
+            "log": "Home staging failed",
+        }
+        return json.dumps(dict(envelope, result=failure))
+    return message
+
+
 def worker(address, listen=False):
     host = {"darwin": "mac", "win32": "windows"}[sys.platform]
     caps = capabilities(host) + [capability(host), "resume-handoff-v1"]
     if host == "mac" and "home" in caps:
         caps.append("home-sign-v1")
+    envelope = {"host": host, "os": platform.platform(), "capabilities": caps}
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)
     stop = threading.Event()
@@ -303,6 +358,10 @@ def worker(address, listen=False):
             )
         with lock:
             data.pop("network_wait", None)
+            if t["step"] == "stage_publication":
+                if stop.is_set():
+                    result = {"state": "cancelled"}
+                data["log"] = ""
             data.update(result)
             persist(p, data)
 
@@ -330,16 +389,7 @@ def worker(address, listen=False):
                         uncertain=True,
                         log="Worker restarted. Verify previous subprocess before retry.",
                     )
-            ws.send(
-                json.dumps(
-                    dict(
-                        host=host,
-                        os=platform.platform(),
-                        result=result,
-                        capabilities=caps,
-                    )
-                )
-            )
+            ws.send(heartbeat(envelope, result))
             reply = json.loads(ws.recv(timeout=15))
             if (
                 host == "mac"

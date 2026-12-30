@@ -148,7 +148,7 @@ def local_exchange(home, root, run):
     return result
 
 
-def child():
+def child(exchange=local_exchange):
     import sys
     from pathlib import Path
 
@@ -164,9 +164,9 @@ def child():
         descriptor = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = local_exchange(home, root, run)
+            result = exchange(home, root, run)
         finally:
             os.close(descriptor)
     else:
-        result = local_exchange(home, root, run)
+        result = exchange(home, root, run)
     print(json.dumps(result))

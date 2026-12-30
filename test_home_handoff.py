@@ -172,6 +172,7 @@ class Handoff(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stage.assignment(done | change)
         response = stage.stage(self.home, self.f.root, job, "mac", self.f.keys)
+        self.check_stage_worker(job, response)
         manifest, data = stage.accept(done, response, "mac")
         self.assertEqual(data, (self.folder / "RELEASE.json").read_bytes())
         self.assertEqual(len(manifest["assets"]), 8)
@@ -182,6 +183,63 @@ class Handoff(unittest.TestCase):
         manifest.pop("manifest_sha256")
         with self.assertRaises(ValueError):
             stage.accept(done, response | {"manifest": stage.seal(manifest)}, "mac")
+
+    def check_stage_worker(self, job, response):
+        import threading
+        from unittest.mock import MagicMock
+
+        from deploy import home_sign_worker, worker
+
+        stop = threading.Event()
+        git = worker.run
+
+        def local(*args, **kwargs):
+            if "fetch" in args:
+                self.assertEqual(args[-1], job["sha"])
+                args = (*args[:-2], str(self.f.root), job["sha"])
+            return git(*args, **kwargs)
+
+        def child(command, *, cwd, env, stdin, stdout, stderr):
+            self.assertEqual(git("git", "rev-parse", "HEAD", cwd=cwd), job["sha"])
+            self.assertEqual(str(cwd.parent), env["HOME"])
+            self.assertEqual(command[-1], str(cwd.resolve()))
+            self.assertIn("child(local_stage)", command[4])
+            self.assertEqual(json.load(stdin), job)
+            ev.verify_checkout(cwd, job["snapshot"]["steps"]["mac"]["evidence"])
+            stdout.write(json.dumps(response).encode())
+            proc = MagicMock(returncode=0)
+            proc.poll.return_value = 0
+            proc.__enter__.return_value = proc
+            return proc
+
+        def execute(task=job, host="mac"):
+            return worker.execute(task, host, stop, lambda line: None)
+
+        with (
+            patch.object(worker, "HOME", self.home),
+            patch.object(worker, "run", side_effect=local) as checkout,
+            patch.object(home_sign_worker, "subprocess") as process,
+        ):
+            self.assertEqual(execute(host="windows")["state"], "failed")
+            self.assertEqual(execute(job | {"command": "x"})["state"], "failed")
+            stop.set()
+            self.assertEqual(execute()["state"], "cancelled")
+            checkout.assert_not_called()
+            stop.clear()
+            process.Popen.side_effect = child
+            self.assertEqual(execute(), response)
+            process.Popen.side_effect = RuntimeError("private")
+            self.assertEqual(
+                execute(), {"state": "failed", "code": -1, "log": "Home staging failed"}
+            )
+        envelope = {"host": "mac", "os": "", "capabilities": ["home"]}
+        self.assertEqual(
+            json.loads(worker.heartbeat(envelope, response))["result"], response
+        )
+        envelope["os"] = "x" * (65537 - len(worker.heartbeat(envelope, response)))
+        message = worker.heartbeat(envelope, response)
+        self.assertLessEqual(len(message.encode()), 65536)
+        self.assertEqual(json.loads(message)["result"]["state"], "failed")
 
     def test_wait_restart(self):
         inputs = self.check()
