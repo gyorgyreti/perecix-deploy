@@ -1,4 +1,4 @@
-<!doctype html><html lang="hu"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><title>Perecix Deploy</title>
+<!doctype html><html lang="hu" data-monitor="off"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><title>Perecix Deploy</title>
 <style>
 *{box-sizing:border-box}body{--paper:#fff;--bg:#F6F6F4;--fg:#26282B;--muted:#586560;--line:#E6E6E3;--accent:#3A5A4D;--wash:#DFEAE4;--selected:#EFF5F2;--focus:#4E7364;--button:#4E7364;--hover:#436557;--on:#fff;--logo-dot:#1FA971;--sky:#285eaa;--amber:#885508;--red:#b72f3c;margin:0;background:var(--bg);color:var(--fg);font:14px 'Segoe UI',system-ui,sans-serif}
 body.dark{--paper:#202328;--bg:#17191C;--fg:#F2F2EF;--muted:#b3beb9;--line:#2C3036;--accent:#A9CDBE;--wash:#2B3D36;--selected:#232E2A;--focus:#7FA997;--button:#3F5E52;--hover:#4A6D5F;--on:#E8F2ED;--logo-dot:#3CCB8B;--sky:#94baff;--amber:#ffd088;--red:#ff909c;color-scheme:dark}
@@ -82,6 +82,7 @@ th{background:var(--bg);color:var(--muted);font-weight:600}
 @media(max-width:800px){#tiles{grid-template-columns:1fr;gap:10px}.tile{height:226px;gap:6px}#home h1{font-size:24px}.tile .versions{font-size:12px;line-height:16px}.tile{grid-template-rows:30px 22px 1fr 22px}}
 @media(max-width:610px){.host{display:block;padding:9px 13px}.host .tasks{margin-top:4px}.brand{font-size:18px}header .flex{gap:6px}.tile .detail small{font-size:12px}.tile .badge{padding:5px 8px}#title .lockup{font-size:23px}}
 @media(max-width:390px){.tile h3{font-size:16px}.tile .badge{font-size:11px}.tile{padding:12px;height:218px;grid-template-rows:24px 29px 1fr 22px}.tile .detail{line-height:19px}.tile .detail small{font-size:11.5px}header>div{padding-inline:10px}.brand{font-size:16px}#lang,#theme{padding:6px 8px}#live{padding:4px 6px}}
+html[data-monitor="on"] :is(#trials,#trialMenu,#start,#approve,#cancel,#save,#apply,#copy,#copyIssue,[data-retry]){display:none!important}
 </style>
 <header><div class="row"><a href="/" class="brand lockup"><svg viewBox="30 34 141 130" style="width:1.187em" aria-hidden="true"><path d="__DEPLOY_LINE__" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/><circle cx="158" cy="47" r="13" fill="var(--logo-dot)"/></svg><span>Perecix <span class="product">Deploy</span></span></a><div class="flex"><span id="live" class="tag">…</span><button id="theme">◐</button><button id="lang">EN</button></div></div></header>
 <div popover id="trialMenu"></div><main><div id="home"><h1>Dashboard</h1></div><div id="detailPage" hidden><a href="/" id="back">← Dashboard</a><div class="hero row"><div class="flex"><div><h1 id="title">Deploy</h1><div id="subtitle" class="dim"></div></div></div><div id="active"></div></div>
@@ -94,6 +95,7 @@ th{background:var(--bg);color:var(--muted);font-weight:600}
 <dialog id="modal"><div class="row"><h2 id="caption"></h2><button onclick="this.closest('dialog').close()">×</button></div><div id="detail"></div></dialog>
 <script type="module">/* PERECIX_COMPONENT */</script>
 <script>
+const monitor=document.documentElement.dataset.monitor==='on'
 const $=id=>document.getElementById(id),en=localStorage.lang=='en',T=(a,b)=>en?b:a,E=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;'),stamp=t=>t?new Date(t*1000).toLocaleString():'—',seconds=n=>n==null?'—':Math.floor(Math.max(n,0)/60)+':'+String(Math.max(0,Math.floor(n%60))).padStart(2,'0')
 document.documentElement.lang=en?'en':'hu'
 document.body.classList.toggle('dark',localStorage.theme=='dark'||(!localStorage.theme&&matchMedia('(prefers-color-scheme:dark)').matches))
@@ -104,6 +106,7 @@ const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={passed
 let D,repo='',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
 const prod=()=>D.products[repo],current=()=>D.runs[rid],historyFor=()=>Object.values(D.runs).filter(x=>x.repo==repo).reverse()
 async function api(op,args){
+ if(monitor)return
  const res=await fetch('/api/'+op,{method:'POST',headers:{'X-Deploy':'__AUTH__','Content-Type':'application/json'},body:JSON.stringify(args)})
  const obj=await res.json();if(obj.error){alert(obj.error);throw Error(obj.error)}return obj.result
 }
@@ -185,6 +188,7 @@ function retryBlock(run,s){
  return !run.dry&&!prod().pending?T('Már kiadva','Already released'):''
 }
 function retryButton(run,s){
+ if(monitor)return ''
  const reason=retryBlock(run,s)
  if(reason)return '<span class="dim">'+E(reason)+'</span>'
  const text=s.uncertain||s.api_error&&s.remote&&!s.publish_only&&!s.verifying?T('Indítás ellenőrzése','Check dispatch'):s.verifying?T('Ellenőrzés újra','Recheck'):s.step==='publish'?T('Publikálás folytatása','Resume publication'):T('Újrapróbálkozás','Retry')
@@ -485,6 +489,9 @@ function reason(s){
  if(s.step==='publish')return T('Aláírás védett környezetben, közzététel a vezérlőről a Release API-val.','Protected signing, then publication by the controller via the Release API.')
  return ''
 }
+function logText(z){
+ return monitor?[stamp(z.start),status[z.state]||z.state,z.code].filter(x=>x!=null).join(' · '):z.log
+}
 function inspect(k,refresh=false){
  step=k
  if(!refresh&&!tab)draw()
@@ -494,9 +501,10 @@ function inspect(k,refresh=false){
  else if(!r){
  if(refresh)return
  patch($('detail'),'<p>'+T('Futási hely','Execution host')+'</p><select id="where">'+hostOptions(k)+'</select> <button class="primary" id="save">'+T('Mentés','Save')+'</button><p>'+E(s.command)+'</p>')
+ if(monitor)$('where').disabled=true
  $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
- let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+x.log).join('\n')
+ let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+logText(x)).join('\n')
  patch($('detail'),'<p>'+E(locationName(s))+' · '+status[displayState(s)]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state==='failed'?retryButton(r,s):'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,k,s.where,s.reason||'',s.remote||'',s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
  }
@@ -572,9 +580,10 @@ function render(){
  }else if(tab==2){
  if(!$('search')){
  patch($('view'),'<div class="panel"><input id="search" placeholder="'+T('Keresés a futások naplóiban','Search logs')+'"><div id="matches"></div></div>')
+ if(monitor)$('search').placeholder=T('Keresés az állapotokban · teljes napló a PC-n','Search status · full logs on PC')
  $('search').value=query;$('search').oninput=e=>{query=e.target.value;render()}
  }
- patch($('matches'),(r?[r]:h).map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>z.log&&z.log.toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+titles[s.step]+' #'+z.attempt+'</p><pre>'+E(z.log)+'</pre>':'').join('')).join('')).join('')||'—')
+ patch($('matches'),(r?[r]:h).map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>logText(z)&&logText(z).toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+titles[s.step]+' #'+z.attempt+'</p><pre>'+E(logText(z))+'</pre>':'').join('')).join('')).join('')||'—')
  }else if(tab==4){
  const hosts=platforms()
  const key=repo+p.sha+JSON.stringify([settings(),hosts.map(choices)])
@@ -584,6 +593,7 @@ function render(){
  $('preferences').dataset.key=key
  for(const k of hosts){
   const el=$('host-'+k)
+  if(monitor)el.disabled=true
   if([...el.options].some(o=>o.value===pending[k]))el.value=pending[k]
   el.onchange=()=>{el.dataset.edited='1';$('apply').textContent=T('Mentés','Save')}
  }
@@ -591,7 +601,7 @@ function render(){
  if($('apply'))$('apply').onclick=async()=>{await api('configure',{repo,commit_sha:p.sha,configuration:Object.fromEntries(hosts.map(k=>[k,$('host-'+k).value]))});for(const k of hosts)delete $('host-'+k).dataset.edited;$('apply').textContent=T('Mentve','Saved')}
  }
  }else patch($('view'),historyTable(h))
- patch($('band'),'<span>'+(!r?T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
+ patch($('band'),'<span>'+(!r?monitor?T('Futási terv','Run plan'):T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
  if(!tab&&r&&(r.steps.chrome?.jobs?.length||r.steps.build.jobs?.length||r.steps.publish.jobs?.length)){
  const jobs=['chrome','build','publish'].filter(k=>r.steps[k]).flatMap(k=>(r.steps[k].jobs||[]).filter(j=>j.status!=='skipped').map(j=>({...j,k})))
  patch($('jobs'),trialTable(r)+'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+' ↗</a></div>'+table([T('Feladat','Job'),T('Gép','Host'),T('Fázis','Phase'),T('Állapot','Status'),T('Időtartam','Duration')],jobs.map(j=>['<button data-step="'+j.k+'">'+E(j.name)+'</button>',E(j.labels?.join(' ')||j.runner),E(j.phase),E(j.status),j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):'—']),[4])+'</div>')
