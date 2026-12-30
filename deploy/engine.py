@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from .base import HOSTS, PRODUCTS, api, clean, discover
+from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from . import isolation, network
 from .isolation import trial_routes
 from .packages import valid_manifest
@@ -474,6 +474,10 @@ class Engine:
         )
 
     def call(self, op, a, web=False):
+        if a.get("repo") in VERSION_FILES and a["repo"] not in PRODUCTS and op in (
+            "verify_candidate", "get_release_plan", "configure", "start_deploy"
+        ):
+            raise ValueError("Read-only repository / Csak olvasható tároló")
         candidate_product = None
         if op == "verify_candidate":
             if a["repo"] not in PRODUCTS:
@@ -954,7 +958,7 @@ class Engine:
 
     def scan(self):
         while True:
-            for repo in PRODUCTS:
+            for repo in VERSION_FILES:
                 try:
                     p = discover(repo)
                     with self.lock:

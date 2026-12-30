@@ -15,6 +15,8 @@ HOME = Path(os.environ.get("DEPLOY_HOME", Path.home() / ".perecix-deploy")).reso
 HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 OWNER = "gyorgyreti"
+VERSION_FILES = {repo: spec["version"] for repo, spec in PRODUCTS.items()}
+VERSION_FILES["perecix-home"] = "VERSION"
 PORT = 14640
 
 
@@ -58,7 +60,7 @@ def run(*a, cwd=None, timeout=60):
 
 
 def api(repo, path, method="GET", **fields):
-    if repo not in PRODUCTS:
+    if repo not in VERSION_FILES or (repo not in PRODUCTS and method != "GET"):
         raise ValueError("Unknown repository")
     args = ["gh", "api", "--method", method, f"repos/{OWNER}/{repo}/{path}"]
     for k, v in fields.items():
@@ -73,8 +75,10 @@ def api(repo, path, method="GET", **fields):
 def version(repo, sha):
     import base64
 
-    data = api(repo, "contents/" + PRODUCTS[repo]["version"] + "?ref=" + sha)
-    v = json.loads(base64.b64decode(data["content"]))["version"]
+    path = VERSION_FILES[repo]
+    data = api(repo, "contents/" + path + "?ref=" + sha)
+    raw = base64.b64decode(data["content"])
+    v = raw.decode().strip() if path == "VERSION" else json.loads(raw)["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", v):
         raise ValueError("Unsupported version")
     return v

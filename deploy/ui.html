@@ -259,7 +259,8 @@ const apps={
  app:['App','mark','41 41 118 118'],
  capture:['Capture','capture','40 40 120 120'],
  notes:['Notes','notes','48 44 106 110'],
- safe:['Safe','safe','48 42 114 116']
+ safe:['Safe','safe','48 42 114 116'],
+ home:['Home','home','40 44 120 114']
 }
 function lockup(key,state='idle'){
  const [name,variant,box]=apps[key], [,,w,h]=box.split(' ').map(Number)
@@ -345,6 +346,14 @@ function liveDetails(run){
 }
 function tile(key){
  const id='perecix-'+key,p=D.products[id]
+ if(key==='home'){
+  const badge=p?.pending?T('Új verzió','New version'):T('Csak olvasás','Read only')
+  return `<article class="tile" data-app="${id}">
+   <div class="row"><h3>${lockup(key)}</h3><span class="badge">${badge}</span></div>
+   <div class="versions">${T('Publikálva','Published')} ${E(p?.latest?.replace(/^v/,'')||'—')}</div>
+   <div class="detail"><b>main · VERSION ${E(p?.version||'—')}</b><small>SHA ${E(p?.sha||'—')}</small></div>
+   <div class="meta">${T('Kiadás nem indítható','Releases disabled')}</div></article>`
+ }
  const h=Object.values(D.runs).filter(x=>x.repo===id).reverse()
  const active=h.find(ongoing),failed=p&&failureFor(p,h),last=h.find(x=>!x.dry&&x.end)
  let state='idle',badge=T('Nyugalomban','Idle'),head='',line='',foot='—'

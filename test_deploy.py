@@ -98,6 +98,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(steps["windows"]["history"][0]["id"], x["id"])
         self.assertNotEqual(steps["windows"]["id"], x["id"])
 
+    def test_home_discovery(self):
+        import base64
+        from deploy.base import discover
+
+        repo, sha = "perecix-home", "b" * 40
+        replies = {
+            "commits/main": {"sha": sha},
+            "contents/VERSION?ref=" + sha: {"content": base64.b64encode(b"0.122.0\r\n")},
+            "releases?per_page=50": [],
+        }
+        with patch("deploy.base.api", side_effect=lambda r, path: replies[path]):
+            self.assertTrue(discover(repo)["pending"])
+            for tag, pending in (("v0.99.0", True), ("v0.122.0", False)):
+                replies["releases?per_page=50"] = [
+                    dict(tag_name=tag, draft=False, prerelease=False)
+                ]
+                self.e.data["products"][repo] = discover(repo)
+                p = self.e.call("list_repositories", {})[-1]
+                self.assertEqual(
+                    (p["repo"], p["sha"], p["version"], p["latest"], p["pending"]),
+                    (repo, sha, "0.122.0", tag, pending),
+                )
+        args = dict(repo=repo, commit_sha=sha,
+                    configuration=dict(mode="release", version="0.122.0"))
+        for op in ("start_deploy", "configure", "get_release_plan", "verify_candidate"):
+            with self.assertRaisesRegex(ValueError, "Read-only"):
+                self.e.call(op, args)
+        self.assertFalse(self.e.data["runs"])
+
     def test_only_new_main(self):
         self.start()
         self.e.call("cancel_deploy", self.id)

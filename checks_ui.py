@@ -40,9 +40,22 @@ with sync_playwright() as pw:
         js("d=>window.streamMock.onmessage({data:JSON.stringify(d)})", data)
         assert not errors, errors
 
+    if "--home" in sys.argv:
+        data["products"]["perecix-home"] = dict(p, repo="perecix-home")
+        send()
+        card = page.locator('[data-app="perecix-home"]')
+        assert page.locator(".tile").count() == 5 and card.is_visible()
+        assert all(x in card.inner_text() for x in ("1.5.1", "1.5.2", p["sha"], "Új verzió"))
+        assert not card.locator("a, button").count()
+        data["products"]["perecix-home"].update(pending=False, latest="v1.5.2")
+        send()
+        assert "Csak olvasás" in card.inner_text() and "1.5.1" not in card.inner_text()
+        browser.close()
+        sys.exit(0)
+
     if "--dashboard" not in sys.argv:
         send()
-        assert page.locator(".tile").count() == 4
+        assert page.locator(".tile").count() == 5
         page.click('[data-app="perecix-capture"]')
         assert page.url.endswith("/apps/perecix-capture")
         assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid") == r["id"]
@@ -289,7 +302,7 @@ with sync_playwright() as pw:
     assert page.locator(".tile.running .detail small").count() == 3
     assert js(
         "Array.from(document.querySelectorAll('.tile perecix-logo'),el=>el.variant)"
-    ) == ["mark", "capture", "notes", "safe"]
+    ) == ["mark", "capture", "notes", "safe", "home"]
     assert js(
         "Array.from(document.querySelectorAll('.tile perecix-logo')).every(el=>el.shadowRoot.querySelector('svg[data-sized] path.l'))"
     )

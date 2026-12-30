@@ -7,7 +7,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore
 
-from .base import PORT, PRODUCTS
+from .base import PORT, PRODUCTS, VERSION_FILES
 from .cli import FAVICON, ui_html, ui_path
 
 
@@ -27,7 +27,7 @@ def snapshot(data):
     result["products"] = {
         k: pick(p, "repo version latest pending sha seen")
         for k, p in data["products"].items()
-        if k in PRODUCTS
+        if k in VERSION_FILES
     }
     result["workers"] = {
         k: pick(w, "online busy capabilities seen") for k, w in data["workers"].items()
