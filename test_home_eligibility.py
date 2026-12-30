@@ -78,6 +78,45 @@ class Eligibility(unittest.TestCase):
         self.assertFalse(self.engine.data["runs"])
         self.transport.assert_not_called()
 
+    def test_release_expiry(self):
+        grant = replace(self.grant, mode="release", owner_approved=True)
+        args = self.args | {
+            "configuration": {"mode": "release", "version": grant.version}
+        }
+        self.engine.data["products"][HOME]["pending"] = True
+        for changes in (
+            {"owner_approved": False},
+            {"owner_approved": 1},
+            {"candidate": "b" * 40},
+            {"version": "2.0.0"},
+            {"expires": 0},
+        ):
+            self.engine.home_grant = replace(grant, **changes)
+            with self.assertRaises(ValueError):
+                self.engine.call("start_deploy", args)
+        self.engine.home_grant = grant
+        for invalid in (
+            self.args,
+            args | {"owner_approved": True},
+            args | {"request_id": "release"},
+        ):
+            with self.assertRaises(ValueError):
+                self.engine.call("start_deploy", invalid)
+        key = self.engine.call("start_deploy", args)
+        self.assertEqual(key, self.engine.call("start_deploy", args))
+        task = self.beat()["task"]
+        self.engine.home_grant = replace(grant, expires=0)
+        live = {"id": task["id"], "state": "running"}
+        self.assertEqual(self.beat(live), {"cancel": task["id"]})
+        self.engine.db.close()
+        self.open(grant)
+        self.assertEqual(self.beat(dict(live, state="success")), {"ack": task["id"]})
+        self.engine.tick()
+        self.assertEqual(
+            self.engine.call("get_deploy_status", key)["state"], "cancelled"
+        )
+        self.transport.assert_not_called()
+
     def test_trials(self):
         for mode in ("local", "trial"):
             self.engine.home_grant = replace(self.grant, mode=mode)

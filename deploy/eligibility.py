@@ -18,10 +18,19 @@ class HomeGrant:
     version: str
     mode: str
     expires: float
+    owner_approved: bool = False
 
     def permits(self, product, mode):
         return (
-            mode in ("local", "trial")  # Release requires a separate publication gate.
+            (
+                mode in ("local", "trial")
+                or (
+                    mode == "release"
+                    and self.owner_approved is True
+                    and isinstance(self.version, str)
+                    and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", self.version)
+                )
+            )
             and self.mode == mode
             and type(self.expires) in (float, int)
             and math.isfinite(self.expires)

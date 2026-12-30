@@ -195,7 +195,18 @@ def publish_one(
     return _one(observe, run, pin, saved, checkpoint, writer, home, upload)
 
 
-def _one(observe, run, pin, saved, checkpoint, writer, home=None, upload=None):
+def _one(
+    observe,
+    run,
+    pin,
+    saved,
+    checkpoint,
+    writer,
+    home=None,
+    upload=None,
+    *,
+    before_write=None,
+):
     from . import home_github
 
     live = writer is home_github.WRITER
@@ -224,6 +235,8 @@ def _one(observe, run, pin, saved, checkpoint, writer, home=None, upload=None):
         writer = home_github._bind(run, pin, state)
     missing = object()
     result = missing
+    if before_write is not None:
+        before_write()
     # A lost response can mean either outcome. Always observe before proceeding.
     with suppress(Exception):
         if op == "tag":

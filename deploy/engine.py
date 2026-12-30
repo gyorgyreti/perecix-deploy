@@ -11,7 +11,7 @@ import uuid
 
 from . import home_signing, home_source, isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
-from .eligibility import HOME, READ_ONLY, eligible_profiles
+from .eligibility import HOME, READ_ONLY, HomeGrant, eligible_profiles
 from .home_evidence import SOURCE_CHECKS, valid_result
 from .isolation import trial_routes
 from .packages import valid_manifest
@@ -388,10 +388,90 @@ class Engine:
         self.events = threading.Condition(self.lock)
         self.revision = 0
 
+    def _metadata_head(self, run, head):
+        """Discovery may catch up with our own checkpointed main update."""
+        from . import home_metadata as git
+        from . import home_stage
+
+        try:
+            pub = run["steps"]["publish"]
+            saved = pub["metadata"]
+            pin = git.Metadata(**saved["pin"])
+            if not (
+                self.data["runs"].get(run["id"]) is run
+                and run["state"] == "running"
+                and set(saved) == {"pin", "state", "intent"}
+                and saved["state"] in ("pending", "unconfirmed", "verified")
+                and saved["intent"] == pin.commit == head
+                and pin.source == run["sha"]
+            ):
+                return False
+            stage, _ = home_stage.accept(run, pub["stage_result"], "mac")
+            return pin.stage_digest == stage["manifest_sha256"]
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+
+    def _observe_home(self, run):
+        """Read back existing intents without advancing or issuing another one."""
+        from copy import deepcopy
+
+        from . import home_github, home_release, home_stage
+        from . import home_metadata as git
+
+        if self.metadata_api is None:
+            return None
+        snapshot = deepcopy(run)
+        pub = snapshot["steps"]["publish"]
+        if snapshot["state"] == "cancelled":
+            # Validate the original staging receipt against its pre-stop state.
+            snapshot["state"] = "running"
+            pub.pop("uncertain", None)
+        try:
+            meta = pub["metadata"]
+            pin = git.Metadata(**meta["pin"])
+            if meta["intent"] != pin.commit or meta["state"] not in (
+                "pending",
+                "unconfirmed",
+                "verified",
+            ):
+                return None
+            stage, data = home_stage.accept(snapshot, pub["stage_result"], "mac")
+            if git.observe(self.metadata_api, snapshot, stage, data, pin) != pin.commit:
+                return None
+            if "publication" not in pub:
+                return "metadata_verified"
+            if (
+                self.publication_api is home_github
+                and self.metadata_api is home_github.request
+            ):
+                identity = home_release.build_identity(snapshot, pin, stage)
+                remote = home_github.snapshot(identity["repo"], identity["tag"])
+                _, status = home_release.decide(identity, remote, pub["publication"])
+                return status
+        except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError):
+            return None
+
     def _eligible(self, run):
         mode = run.get("mode")
         repo = run["repo"]
         products = self.data["products"]
+        if repo == HOME and mode == "release":
+            grant = self.home_grant
+            product = products.get(HOME, {})
+            if (
+                type(grant) is not HomeGrant
+                or not grant.permits(run, mode)
+                or product.get("repo") != HOME
+                or product.get("branch", "main") != "main"
+                or product.get("version") != grant.version
+                or "build" not in run.get("steps", {})
+                or not home_signing.authorized(run)
+                or run.get("local_only") is not False
+                or run["state"] == "cancelled"
+            ):
+                return False
+            head = product.get("sha")
+            return head == grant.main or self._metadata_head(run, head)
         if repo not in eligible_profiles(self.home_grant, products, mode):
             return False
         return repo != HOME or (
@@ -404,20 +484,21 @@ class Engine:
         )
 
     @staticmethod
-    def _home_trial(run):
-        return (
-            run["repo"] == HOME
-            and run.get("mode") in ("local", "trial")
-            and run.get("dry") is True
-            and run.get("approved") is False
-        )
+    def _home_managed(run):
+        return run["repo"] == HOME and run.get("mode") in ("local", "trial", "release")
 
     def _stop_home(self, run):
-        if not self._home_trial(run) or run["state"] not in ("running", "approval"):
+        if not self._home_managed(run) or run["state"] not in ("running", "approval"):
             return
         finish(run, "cancelled")
         for step in run["steps"].values():
-            if step["state"] == "waiting":
+            if any(
+                isinstance(step.get(key), dict) and step[key].get("intent")
+                for key in ("metadata", "publication")
+            ):
+                step.update(uncertain=True, reason="remote_status_unknown")
+                run["blocker"] = "remote_status_unknown"
+            elif step["state"] == "waiting":
                 finish(step, "cancelled")
             elif step["state"] == "running":
                 if step["where"] in HOSTS:
@@ -428,11 +509,24 @@ class Engine:
         self.notify()
 
     def _drain_home(self, run, host, result):
+        if result and host == "mac":
+            pub = run["steps"].get("publish", {})
+            job = result["id"]
+            if job and (
+                job in pub.get("upload_jobs", {})
+                or job
+                in (pub.get("stage_job"), run["steps"].get("sign", {}).get("poll"))
+            ):
+                return {"cancel" if result["state"] == "running" else "ack": job}
         for step in run["steps"].values():
             if result and step["id"] == result["id"]:
                 if step["where"] != host or host not in HOSTS:
                     return {}
-                if step.get("reason") not in ("cancel_pending", "worker_idle", "result_discarded"):
+                if step.get("reason") not in (
+                    "cancel_pending",
+                    "worker_idle",
+                    "result_discarded",
+                ):
                     return {}
                 if result.get("state") == "running":
                     return {"cancel": step["id"]}
@@ -444,9 +538,36 @@ class Engine:
                         step.pop("uncertain", None)
                     self.notify()
                 return {"ack": step["id"]}
-            if not result and step["where"] == host and host in HOSTS and step["state"] == "running":
+            if (
+                not result
+                and step["where"] == host
+                and host in HOSTS
+                and step["state"] == "running"
+            ):
                 finish(step, "cancelled", reason="worker_idle")
                 self.notify()
+
+    def _source_readback(self, run, step):
+        from .home_github import GitHubSource
+
+        return (
+            type(self.source_api) is GitHubSource
+            and run["repo"] == HOME
+            and run.get("mode") == "release"
+            and self.source_api.grant.mode == "release"
+            and self.source_api.grant.owner_approved is True
+            and self.source_api.grant.candidate
+            == self.source_api.grant.main
+            == run["sha"]
+            and self.source_api.grant.version == run["version"]
+            and run["state"] == "cancelled"
+            and self.data["runs"].get(run["id"]) is run
+            and run["steps"].get(step["step"]) is step
+            and step["state"] == "running"
+            and step["where"] == "github"
+            and step.get("intent")
+            and step.get("dispatch_phase") in ("sending", "accepted", "confirmed")
+        )
 
     def _source_allowed(self, run):
         from .home_github import GitHubSource
@@ -456,7 +577,8 @@ class Engine:
                 type(self.source_api) is GitHubSource
                 and self.source_api.grant is self.home_grant
                 and run["repo"] == HOME
-                and run.get("mode") == "trial"
+                and run.get("mode") in ("trial", "release")
+                and self.data["products"].get(HOME, {}).get("sha") == run["sha"]
                 and run["state"] == "running"
                 and self._eligible(run)
             )
@@ -665,12 +787,14 @@ class Engine:
                 self._record_upload(pub, job, outcome)
             return {"ack": job}
         if task:
+            if self._observe_home(run) != "unconfirmed" or not self._eligible(run):
+                return None
             job = task["id"]
             if job not in jobs:
                 self._record_upload(pub, job, task["manifest_sha256"])
             elif jobs[job] != task["manifest_sha256"]:
                 return None
-            return {"task": task}
+            return {"task": task} if self._eligible(run) else {}
         return None
 
     def _record_upload(self, pub, job, value):
@@ -721,7 +845,7 @@ class Engine:
                 home_block(run, publish, "invalid_staging_task")
                 self.notify()
                 return {}
-            return {"task": task}
+            return {"task": task} if self._eligible(run) else {}
         if result.get("state") == "running":
             return {}
         try:
@@ -768,7 +892,7 @@ class Engine:
                     eligible = self._eligible(r)
                     if not eligible:
                         self._stop_home(r)
-                    if self._home_trial(r) and r["state"] == "cancelled":
+                    if self._home_managed(r) and r["state"] == "cancelled":
                         drained = self._drain_home(r, h, result)
                         if drained is not None:
                             reply = drained
@@ -787,6 +911,9 @@ class Engine:
             # A poll is a separate spool job. The logical stage waits across polls.
             for r in runs:
                 if r["repo"] != HOME or r.get("mode") != "release":
+                    continue
+                if not self._eligible(r):
+                    self._stop_home(r)
                     continue
                 reply = self._home_upload(r, h, msg)
                 if reply is not None:
@@ -826,7 +953,8 @@ class Engine:
                     sign.setdefault("poll", uid())
                     self.save()
                     try:
-                        return {"task": home_signing.assignment(r)}
+                        task = home_signing.assignment(r)
+                        return {"task": task} if self._eligible(r) else {}
                     except ValueError:
                         home_block(r, sign, "oversized_signing_task")
                         self.notify()
@@ -851,6 +979,9 @@ class Engine:
                         r["state"] != "running"
                         or not capable(r["repo"], s["step"], self.workers[h])
                     ):
+                        return {}
+                    if r["repo"] == HOME and not self._eligible(r):
+                        self._stop_home(r)
                         return {}
                     return {"task": self.task(r, s)}
                 if s["id"] != result["id"]:
@@ -996,6 +1127,7 @@ class Engine:
                 )
                 if (
                     r["state"] == "running"
+                    and (r["repo"] != HOME or self._eligible(r))
                     and not r.get("reuse_pending")
                     and s
                     and s["where"] == h
@@ -1013,6 +1145,9 @@ class Engine:
                     if s.get("cache_id"):
                         s["command"] = "Verify and transfer cached packages"
                     self.save()
+                    if r["repo"] == HOME and not self._eligible(r):
+                        self._stop_home(r)
+                        return {}
                     return {"task": self.task(r, s)}
             return {}
 
@@ -1214,6 +1349,10 @@ class Engine:
                     raise ValueError(
                         "Local trial requires capable local workers for every platform"
                     )
+                if repo == HOME and mode == "release":
+                    if set(a) != {"repo", "commit_sha", "configuration"}:
+                        raise ValueError(READ_ONLY)
+                    r["request_id"] = "release"
                 if repo == HOME and not self._eligible(r):
                     raise ValueError(READ_ONLY)
                 request_id = a.get("request_id", "default") if r["dry"] else "release"
@@ -1239,6 +1378,13 @@ class Engine:
                         if repo == HOME and not self._eligible(old):
                             raise ValueError(READ_ONLY)
                         return {"run_id": old["id"]}
+                    if (
+                        repo == HOME
+                        and mode == "release"
+                        and not old["dry"]
+                        and old["version"] == r["version"]
+                    ):
+                        raise ValueError(READ_ONLY)
                     if old["state"] in ("running", "approval") or any(
                         s["state"] == "running" for s in old["steps"].values()
                     ):
@@ -1275,7 +1421,7 @@ class Engine:
                 self.notify()
                 return {"run_id": r["id"]}
             r = runs[a["run_id"]]
-            if op == "cancel_deploy" and self._home_trial(r):
+            if op == "cancel_deploy" and self._home_managed(r):
                 if set(a) != {"run_id"} or r["id"] != a["run_id"]:
                     raise ValueError(READ_ONLY)
                 self._stop_home(r)
@@ -1686,9 +1832,16 @@ class Engine:
 
         def unchanged():
             require(self.data["runs"].get(run_id) is run and snapshot == run)
+            if not self._eligible(run):
+                self._stop_home(run)
+                raise OSError("Authorization expired")
 
         def request(repo, path, method="GET", **body):
+            from . import home_github
+
             unchanged()
+            if method != "GET" and self.metadata_api is home_github.request:
+                body["before_write"] = unchanged
             try:
                 return self.metadata_api(repo, path, method, **body)
             except RuntimeError as error:
@@ -1733,6 +1886,8 @@ class Engine:
                     )
                     if self.publication_api is not None:
                         self._home_publication(run, snapshot, pin, unchanged)
+                    else:
+                        require(git.observe(*args, pin) == pin.commit)
                     return
                 head = git.observe(*args, pin)
             unchanged()
@@ -1787,7 +1942,7 @@ class Engine:
 
         try:
             state, status = home_release._one(
-                observe, snapshot, pin, saved, checkpoint, github.WRITER
+                observe, snapshot, pin, saved, checkpoint, github.WRITER, before_write=unchanged
             )
             unchanged()
             if status == "success":
@@ -1812,8 +1967,23 @@ class Engine:
                 if r["repo"] == "perecix-home":
                     if not self._eligible(r):
                         self._stop_home(r)
+                        if r["state"] == "cancelled" and r.get("mode") == "release":
+                            pub = r["steps"]["publish"]
+                            if (
+                                pub.get("uncertain")
+                                and self.metadata_api is not None
+                                and pub.get("readback") in (None, "unconfirmed")
+                                and time.time() >= pub.get("next_read", 0)
+                            ):
+                                pub["readback"] = self._observe_home(r)
+                                pub["next_read"] = time.time() + 30
+                            for k, step in r["steps"].items():
+                                if k in SOURCE_CHECKS and self._source_readback(
+                                    r, step
+                                ):
+                                    self.schedule_remote(r, step)
                         continue
-                    if self._home_trial(r) and r["state"] == "cancelled":
+                    if self._home_managed(r) and r["state"] == "cancelled":
                         continue
                     advance(r, self.workers)
                     if r.get("mode") == "release" and self.metadata_api is not None:
@@ -1898,7 +2068,7 @@ class Engine:
         operation = s["id"]
         try:
             if r["repo"] == "perecix-home":
-                if not self._eligible(r) or not self._source_allowed(r):
+                if not self._source_allowed(r) and not self._source_readback(r, s):
                     return
                 reconcile(self, r, s)
             elif s.get("verifying"):
@@ -1924,7 +2094,7 @@ class Engine:
                     )
                 ):
                     return
-                if self._home_trial(r) and (
+                if self._home_managed(r) and (
                     not self._eligible(r) or r["state"] == "cancelled"
                 ):
                     self._stop_home(r)

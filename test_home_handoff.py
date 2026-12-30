@@ -281,6 +281,137 @@ class Handoff(unittest.TestCase):
             self.assertEqual(beat(), {})
             accept.assert_not_called()
 
+    def test_release_controller(self):
+        import time
+        from copy import deepcopy
+        from dataclasses import replace
+
+        from deploy import home_github as gh
+        from deploy import home_stage
+        from deploy.eligibility import HOME, HomeGrant
+        from deploy.engine import Engine as Controller
+        from test_home_metadata import metadata_api
+
+        run = self.signed_run()
+        run["local_only"] = False
+        pub = run["steps"]["publish"]
+        pub["stage_job"] = "a" * 32
+        pub["stage_result"] = home_stage.stage(
+            self.home, self.f.root, home_stage.assignment(run), "mac", self.f.keys
+        )
+        sha, version = run["sha"], run["version"]
+        grant = HomeGrant(sha, sha, version, "release", time.time() + 90, True)
+        api, objects, writes, _, _, control = metadata_api(self, run, True)
+        db = self.home / "release.db"
+        key = {"run_id": run["id"]}
+        empty = {"complete": True, "repo": gh.FULL, "tag": None, "releases": []}
+        with (
+            patch.object(gh, "request", api),
+            patch.object(gh, "snapshot", return_value=empty),
+            patch.object(gh, "_send") as send,
+        ):
+
+            def connect():
+                engine = Controller(
+                    db, home_grant=grant, metadata_api=gh.request, publication_api=gh
+                )
+                self.addCleanup(engine.db.close)
+                return engine
+
+            engine = connect()
+            engine.data["products"][HOME] = {
+                "repo": HOME,
+                "sha": sha,
+                "version": version,
+                "pending": True,
+            }
+            args = {
+                "repo": HOME,
+                "commit_sha": sha,
+                "configuration": {"mode": "release", "version": version},
+            }
+            # Match the offline producer's run and job IDs at the real entry point.
+            names = engine.call("get_release_plan", args)
+            ids = [run["steps"][name]["id"] for name in names]
+            with patch("deploy.engine.uid", side_effect=[*ids, run["id"], *ids]):
+                self.assertEqual(engine.call("start_deploy", args), key)
+            active = engine.data["runs"][run["id"]]
+            engine.tick()
+            send.assert_not_called()
+            self.assertNotIn("request", active["steps"]["sign"])
+            for name, result in run["steps"].items():
+                self.assertEqual(active["steps"][name]["id"], result["id"])
+                active["steps"][name].update(result)
+            pub = active["steps"]["publish"]
+            engine.tick()
+            self.assertEqual(pub["metadata"]["state"], "prepared")
+            control["uncertain"] = True
+            engine.tick()
+            self.assertEqual(pub["metadata"]["state"], "unconfirmed")
+            head = control["head"]
+            engine.data["products"][HOME]["sha"] = head
+            engine.save()
+            engine.db.close()
+            engine = connect()
+            run = engine.data["runs"][key["run_id"]]
+            pub = run["steps"]["publish"]
+            engine.tick()
+            self.assertEqual(pub["metadata"]["state"], "verified")
+            for fault in ("foreign", "parent", "revoked", "stage", "version"):
+                with self.subTest(fault=fault):
+                    other = Controller(
+                        ":memory:",
+                        home_grant=grant,
+                        metadata_api=gh.request,
+                        publication_api=gh,
+                    )
+                    self.addCleanup(other.db.close)
+                    other.data = deepcopy(engine.data)
+                    candidate = other.data["runs"][run["id"]]
+                    product = other.data["products"][HOME]
+                    if fault == "foreign":
+                        product["sha"] = "f" * 40
+                    elif fault == "version":
+                        product["version"] = "2.0.0"
+                    elif fault == "stage":
+                        candidate["steps"]["publish"]["stage_result"]["release"] = (
+                            "YQ=="
+                        )
+                    elif fault == "parent":
+                        objects["commits/" + head]["parents"].append({"sha": "f" * 40})
+
+                    def read(*args, fault=fault, other=other):
+                        if fault == "revoked":
+                            other.home_grant = None
+                        return empty
+
+                    with patch.object(gh, "snapshot", side_effect=read):
+                        other.tick()
+                    objects["commits/" + head]["parents"] = [{"sha": sha}]
+                    self.assertIn(candidate["state"], ("failed", "cancelled"))
+                    send.assert_not_called()
+            engine.tick()
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.args[:2], ("POST", "git/refs"))
+            self.assertEqual(len(writes), 1)
+            engine.call("cancel_deploy", key)
+            engine.home_grant = None
+            engine.tick()
+            self.assertEqual(pub["readback"], "unconfirmed")
+            self.assertTrue(pub["uncertain"])
+            self.assertEqual(pub["publication"]["intent"]["op"], "tag")
+            engine.home_grant = replace(grant, candidate=head, main=head)
+            with self.assertRaises(ValueError):
+                engine.call(
+                    "start_deploy",
+                    {
+                        "repo": HOME,
+                        "commit_sha": head,
+                        "configuration": {"mode": "release", "version": version},
+                    },
+                )
+            self.assertEqual(send.call_count, 1)
+
     def test_metadata_tick(self):
         from deploy import home_stage
 

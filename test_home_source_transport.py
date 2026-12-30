@@ -15,6 +15,8 @@ class BoundSource(unittest.TestCase):
     api = test_home_source.Source.api
     tick = test_home_source.Source.tick
 
+    mode = "trial"
+
     def setUp(self):
         import tempfile
         from pathlib import Path
@@ -32,16 +34,23 @@ class BoundSource(unittest.TestCase):
             patch("deploy.home_github.subprocess.run", side_effect=self.fake)
         )
         sha = "b" * 40
-        self.grant = HomeGrant(sha, sha, "1.2.3", "trial", time.time() + 300)
+        self.grant = HomeGrant(
+            sha, sha, "1.2.3", self.mode, time.time() + 300, self.mode == "release"
+        )
         self.open()
         self.engine.data["products"][HOME] = {
             "repo": HOME,
             "sha": sha,
             "version": "1.2.3",
+            "pending": True,
         }
         self.key = self.engine.call(
             "start_deploy",
-            {"repo": HOME, "commit_sha": sha, "configuration": {"mode": "trial"}},
+            {
+                "repo": HOME,
+                "commit_sha": sha,
+                "configuration": {"mode": self.mode, "version": "1.2.3"},
+            },
         )
         self.select()
         self.s["excluded"] = ["mac", "windows"]
@@ -180,3 +189,21 @@ class BoundSource(unittest.TestCase):
             with self.assertRaises(ValueError):
                 api(HOME, path, method, **fields)
         self.process.assert_not_called()
+
+
+class ReleaseSource(BoundSource):
+    mode = "release"
+
+    def test_stop_after_dispatch(self):
+        self.lose = source.WORKFLOW + "/dispatches"
+        self.tick()
+        self.engine.call("cancel_deploy", self.key)
+        self.engine.db.close()
+        self.open()
+        self.select()
+        self.engine.home_grant = None
+        self.tick()
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.r["state"], "cancelled")
+        self.assertEqual(self.s["remote_conclusion"], "success")
+        self.assertNotIn("proof", self.s)

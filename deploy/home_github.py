@@ -173,7 +173,7 @@ def _prove():
     )
 
 
-def request(repo, path, method="GET", **fields):
+def request(repo, path, method="GET", *, before_write=None, **fields):
     """Injected home_metadata request. Only reads may be retried."""
     require(repo == REPO)
     if method == "GET":
@@ -185,12 +185,14 @@ def request(repo, path, method="GET", **fields):
         require(fields["force"] is False and re.fullmatch(OID, fields["sha"]))
     body = json.dumps(fields, allow_nan=False).encode("utf8")
     _prove()
+    if before_write is not None:
+        before_write()
     return _gh(method, path, body)
 
 
 @dataclass(frozen=True)
 class GitHubSource:
-    """Controller capability tied to one in-memory trial approval."""
+    """Controller capability tied to one in-memory approval."""
 
     grant: HomeGrant
 
@@ -240,7 +242,11 @@ class GitHubSource:
                 def read():
                     with engine.lock:
                         require(
-                            engine.source_api is self and engine._source_allowed(run)
+                            engine.source_api is self
+                            and (
+                                engine._source_allowed(run)
+                                or engine._source_readback(run, step)
+                            )
                         )
                     return _send("GET", path, None)
 

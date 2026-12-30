@@ -183,7 +183,7 @@ def reconcile(engine, r, s, record, submit):
     restricted = type(access) is GitHubSource
     recovering = restricted and bool(s.get("intent"))
     if restricted:
-        require(engine._source_allowed(r))
+        require(engine._source_allowed(r) or engine._source_readback(r, s))
         access = access.bind(engine, r, s)
     require(isinstance(access, SourceAccess))
     repo = r["repo"]
@@ -321,7 +321,18 @@ def reconcile(engine, r, s, record, submit):
         return
     if not active():
         with engine.lock:
-            finish(s, "cancelled")
+            if restricted and r.get("mode") == "release":
+                require(data["status"] == "completed")
+                finish(
+                    s,
+                    "cancelled",
+                    remote_conclusion=data["conclusion"],
+                    uncertain=False,
+                    reason="result_discarded",
+                )
+                engine.save()
+            else:
+                finish(s, "cancelled")
         return
     if data["status"] != "completed" or data["conclusion"] != "success":
         raise ValueError(f"Source workflow did not pass: {data['conclusion']}")
