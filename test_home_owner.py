@@ -1,5 +1,6 @@
 """Exercise the manual CLI with the existing disposable Home build."""
 
+import hashlib
 import io
 import json
 import os
@@ -46,6 +47,7 @@ class Owner(unittest.TestCase):
             env=dict(os.environ, DEPLOY_HOME=str(self.case.home)),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            check=False,
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -78,6 +80,58 @@ class Owner(unittest.TestCase):
         self.assertNotIn(self.secret, self.log.getvalue())
         for value in (self.output, fixture.VERSION, self.case.run_data["sha"]):
             self.assertIn(value, self.log.getvalue())
+
+    def test_signed_archives(self):
+        from server import controller_companion as companion
+        from server import controller_store
+
+        self.assertEqual(cli.main([self.output]), 0)
+        self.assertIn("evidence", self.case.check())
+        source = self.case.home / "desktop"
+        source.mkdir()
+        shutil.copyfile(self.target / "RELEASE.json", source / "RELEASE.json")
+        cache = self.case.home / "home-cache"
+        cache = cache / self.case.f.pins["run_id"] / self.case.f.pins["producer_id"]
+        contract = fixture.contract
+        shutil.copyfile(cache / contract.APP, source / companion.APP)
+        for platform, path in contract.RUNTIMES.items():
+            shutil.copyfile(cache / path, source / companion.RUNTIMES[platform])
+        keys = self.case.f.keys
+        companion.verify(source, keys, fixture.VERSION)
+        controller_store.admit(source, self.case.home, keys, fixture.VERSION)
+
+    def test_archive_pins_before_prompt(self):
+        body = json.loads(self.path.read_bytes())
+        statement = json.loads(body["controller"])
+        pins = statement.pop("downloads")
+        changed = {**pins["app.tar.gz"], "sha256": "0" * 64}
+        for downloads in (
+            {**pins, "app.tar.gz": changed},
+            None,
+            {},
+            {**pins, "app.tar.gz": {}},
+            {**pins, "extra": {}},
+        ):
+            changed = statement.copy()
+            if downloads is not None:
+                changed["downloads"] = downloads
+            body["controller"] = json.dumps(changed, sort_keys=True)
+            body["binding"] = cli.home_signing.binding(
+                body["request"],
+                hashlib.sha256(body["controller"].encode()).hexdigest(),
+                hashlib.sha256(body["machine"].encode()).hexdigest(),
+            )
+            output = body["binding"]["output_id"]
+            self.path.with_name(output + ".json").write_bytes(
+                json.dumps(body, sort_keys=True).encode()
+            )
+            self.assertEqual(cli.main([output]), 1)
+        original = json.loads(self.path.read_bytes())
+        original["manifest"]["files"][fixture.contract.APP]["size"] += 1
+        self.path.write_bytes(json.dumps(original, sort_keys=True).encode())
+        self.assertEqual(cli.main([self.output]), 1)
+        self.confirm.assert_not_called()
+        self.prompt.assert_not_called()
 
     def test_input(self):
         self.assertEqual(cli.main(["../bad"]), 1)

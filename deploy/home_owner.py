@@ -24,7 +24,7 @@ def read_input(store, output):
     raw = path.read_bytes()
     body = json.loads(raw)
     require(json.dumps(body, sort_keys=True).encode() == raw)
-    require(set(body) == {"request", "binding", "controller", "machine"})
+    require(set(body) == {"request", "binding", "controller", "machine", "manifest"})
     r = body["request"]
     require(
         set(r)
@@ -41,7 +41,11 @@ def read_input(store, output):
         }
     )
     require(type(r["schema"]) is int and r["schema"] == 1)
-    identity(dict(r, step="build", id=r["producer_id"]))
+    expected = identity(dict(r, step="build", id=r["producer_id"]))
+    manifest = body["manifest"].copy()
+    require(manifest.pop("manifest_sha256") == r["manifest_sha256"])
+    require(home_signing.digest(manifest) == r["manifest_sha256"])
+    require(all(manifest[k] == v for k, v in expected.items()))
     require(r["proofs"]["build"] == r["manifest_sha256"])
     for pin in r["proofs"].values():
         require(re.fullmatch("[0-9a-f]{64}", pin))
@@ -86,23 +90,33 @@ def preflight(store, body):
         require(0 < file.stat().st_size <= limit)
         return file
 
-    def contents(name, limit):
-        return sig.package_contents(
-            artifact(name, limit).read_bytes(), updater.MAX_UNPACKED_BYTES
-        )
+    downloads = {}
 
-    app = contents(APP, updater.MAX_APP_BYTES)
+    def contents(name, limit, asset):
+        data = artifact(name, limit).read_bytes()
+        pin = body["manifest"]["files"][name]
+        require(type(pin["size"]) is int)
+        require(pin == {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        downloads[asset] = pin
+        return sig.package_contents(data, updater.MAX_UNPACKED_BYTES)
+
+    app = contents(APP, updater.MAX_APP_BYTES, "app.tar.gz")
     require(sig.parse_keys(app[sig.KEYS_IN_APP].decode()) == keys)
     runtimes = {
-        platform: sig.contents_hash(contents(name, updater.MAX_RUNTIME_BYTES).items())
+        platform: sig.contents_hash(
+            contents(
+                name, updater.MAX_RUNTIME_BYTES, f"{platform}-runtime.tar.gz"
+            ).items()
+        )
         for platform, name in RUNTIMES.items()
     }
-    controller = dict(
-        product=sig.PRODUCT,
-        version=version,
-        app=sig.contents_hash(app.items()),
-        runtimes=runtimes,
-    )
+    controller = {
+        "product": sig.PRODUCT,
+        "version": version,
+        "app": sig.contents_hash(app.items()),
+        "runtimes": runtimes,
+        "downloads": downloads,
+    }
     require(json.dumps(controller, sort_keys=True) == body["controller"])
     payload = artifact(PAYLOAD, package.MAX_PAYLOAD)
     require(artifact(ABOUT, package.MAX_HEAD).read_bytes() == body["machine"].encode())
@@ -139,7 +153,7 @@ def verify(folder, body, keys, name):
 
 def approve():
     require(sys.stdin.isatty() and sys.stdout.isatty())
-    require(input("Approve / Jóváhagyás (SIGN): ") == "SIGN")
+    require(input("Approve / JĂłvĂˇhagyĂˇs (SIGN): ") == "SIGN")
 
 
 def signatures(body, keys):
@@ -194,15 +208,15 @@ def process(store, outbox, output, dry):
     keys, payload, name = preflight(store, body)
     target = outbox / output
     r = body["request"]
-    print(f"Version / Verzió {r['version']}  commit {r['sha']}  output_id {output}")
+    print(f"Version / VerziĂł {r['version']}  commit {r['sha']}  output_id {output}")
     if present(target):
         verify(target, body, keys, name)
-        print("Already signed and verified / Már aláírva és ellenőrizve")
+        print("Already signed and verified / MĂˇr alĂˇĂ­rva Ă©s ellenĹ‘rizve")
         return
     receipt = store / (output + ".json")
     require(not present(receipt))
     if dry:
-        print("Preflight passed / Előellenőrzés sikeres")
+        print("Preflight passed / ElĹ‘ellenĹ‘rzĂ©s sikeres")
         return
     require(sys.platform in ("darwin", "win32"))
     with tempfile.TemporaryDirectory(dir=store) as tmp:
@@ -220,33 +234,33 @@ def process(store, outbox, output, dry):
         verify(stage, body, keys, name)
         require(read_input(store, output) == body and not present(receipt))
         publish(stage, target)
-    print("Signed / Aláírva")
+    print("Signed / AlĂˇĂ­rva")
 
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.exit(2, "Invalid arguments / Hibás argumentumok (--help)\n")
+        self.exit(2, "Invalid arguments / HibĂˇs argumentumok (--help)\n")
 
 
 def main(argv=None):
     parser = Parser(
-        allow_abbrev=False, description="Manual Home signing / Kézi Home-aláírás"
+        allow_abbrev=False, description="Manual Home signing / KĂ©zi Home-alĂˇĂ­rĂˇs"
     )
     parser.add_argument(
-        "output_id", help="Trusted output ID / Ellenőrzött kimeneti azonosító"
+        "output_id", help="Trusted output ID / EllenĹ‘rzĂ¶tt kimeneti azonosĂ­tĂł"
     )
     parser.add_argument(
         "--dry-run",
         "--preflight",
         action="store_true",
-        help="Check only / Csak ellenőrzés",
+        help="Check only / Csak ellenĹ‘rzĂ©s",
     )
     args = parser.parse_args(argv)
     try:
         run(args.output_id, args.dry_run)
-    except (Exception, KeyboardInterrupt, SystemExit):
+    except (Exception, KeyboardInterrupt, SystemExit):  # noqa: BLE001 - never expose signing errors
         print(
-            "STOP. Check inputs and approval / Ellenőrizd a bemenetet és a jóváhagyást",
+            "STOP. Check inputs and approval / EllenĹ‘rizd a bemenetet Ă©s a jĂłvĂˇhagyĂˇst",
             file=sys.stderr,
         )
         return 1

@@ -206,6 +206,11 @@ class Handoff(unittest.TestCase):
         with (stage / "app.tar.gz").open("r+b") as stream:
             stream.seek(4)
             stream.write(b"TIME")
-        changed = receipts()
+        with self.assertRaises(subprocess.CalledProcessError):
+            receipts()
+        changed = dict(files)
+        changed["app.tar.gz"] = dict(files["app.tar.gz"], sha256=hashlib.sha256(
+            (stage / "app.tar.gz").read_bytes()
+        ).hexdigest())
         with self.assertRaises(ValueError):
             home_signing.companion(run, changed)

@@ -109,7 +109,7 @@ def handoff(home, root, run, host, trusted_keys):
 
 
 def local_exchange(home, root, run):
-    """Only public statements go into the owner's local inbox."""
+    """Only public statements and their pinned build manifest go into the owner's local inbox."""
     from tools import release_artifacts as contract
 
     store = ev.directory(home, ("home-signing",))
@@ -120,12 +120,13 @@ def local_exchange(home, root, run):
         inbox = ev.directory(store, ("inputs",), True)
         output = result["binding"]["output_id"]
         target = inbox / (output + ".json")
-        body = dict(
-            request=run["steps"]["sign"]["request"],
-            binding=result["binding"],
-            controller=result["controller"],
-            machine=result["machine"],
-        )
+        body = {
+            "request": run["steps"]["sign"]["request"],
+            "binding": result["binding"],
+            "manifest": run["steps"]["build"]["evidence"],
+            "controller": result["controller"],
+            "machine": result["machine"],
+        }
         raw = json.dumps(body, sort_keys=True).encode()
         if not present(target):
             with target.open("xb") as stream:
