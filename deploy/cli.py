@@ -22,7 +22,7 @@ OPS = {
     "list_repositories": [],
     "list_releases": ["repo"],
     "list_workers": [],
-    "get_release_plan": ["repo", "commit_sha"],
+    "get_release_plan": ["repo", "commit_sha", "configuration"],
     "verify_candidate": ["repo", "branch", "commit_sha", "configuration"],
     "start_deploy": ["repo", "commit_sha", "configuration"],
     "get_deploy_status": ["run_id"],
@@ -67,7 +67,7 @@ def ui_path(path):
     path = path.partition("?")[0]
     return path == "/" or bool(
         re.fullmatch(
-            r"/apps/perecix-(?:app|capture|notes|safe)"
+            r"/apps/perecix-(?:app|capture|notes|safe|home)"
             r"(?:/runs/[a-f0-9]{32})?(?:/(?:timeline|logs|history|settings|plan))?/?",
             path,
         )
@@ -123,8 +123,10 @@ def _home_grant(value):
     )
     if match:
         mode, version, sha, expires, approval = match.groups()
-        if (mode == "release") == bool(approval) and int(expires) <= time.time() + 3600:
-            return HomeGrant(sha, sha, version, mode, int(expires), bool(approval))
+        deadline = int(expires)
+        within_limit = deadline <= time.time() + 24 * 60 * 60
+        if within_limit and (mode == "release") == bool(approval):
+            return HomeGrant(sha, sha, version, mode, deadline, bool(approval))
     raise argparse.ArgumentTypeError("Invalid Home grant / Hibás Home engedély")
 
 
@@ -343,7 +345,7 @@ def main():
         type=_home_grant,
         action="append",
         metavar="MODE,VERSION,SHA,UNIX_EXPIRY[,owner_approved=true]",
-        help="Controller only, up to 1 hour / Csak Controller, legfeljebb 1 óra",
+        help="Controller only, absolute Unix expiry within 24 hours / Csak Controller, abszolút Unix-lejárat 24 órán belül",
     )
     args = parser.parse_args()
     if args.home_grant and (

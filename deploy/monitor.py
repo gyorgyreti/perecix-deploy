@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore
 
 from .base import PORT, VERSION_FILES
-from .profiles import DEPLOYABLE
 from .cli import FAVICON, ui_html, ui_path
+from .eligibility import HOME
+from .profiles import DEPLOYABLE, PRODUCTS
 
 
 def pick(obj, keys):
@@ -24,9 +25,10 @@ def job(item):
 
 def snapshot(data):
     result = pick(data, "server_time max_attempts")
-    result["profiles"] = DEPLOYABLE
+    result["profiles"] = PRODUCTS
     result["products"] = {
         k: pick(p, "repo version latest pending sha seen")
+        | (pick(p, "guest_ready") if k == HOME else {})
         for k, p in data["products"].items()
         if k in VERSION_FILES
     }
@@ -41,15 +43,33 @@ def snapshot(data):
     result["runs"] = {}
     result["trial_routes"] = {}
     for key, r in data["runs"].items():
-        if r["repo"] not in DEPLOYABLE:
+        if r["repo"] not in PRODUCTS:
             continue
         run = pick(r, "id repo version sha dry state start end mode branch local_only")
+        if r["repo"] == HOME:
+            run.update(pick(r, "blocker reason"))
         result["runs"][key] = run
         run["steps"] = {}
         for name, s in r["steps"].items():
             step = pick(
                 s, "step where needs state attempt start end queued remote code reason"
             )
+            if r["repo"] == HOME:
+                step = pick(
+                    s,
+                    "step where needs state attempt start end queued blocker reason execution_host seconds wait proof_status guest_state uncertain",
+                )
+                step.update(
+                    log="",
+                    command="",
+                    jobs=[],
+                    history=[
+                        pick(h, "attempt state start end where")
+                        for h in s.get("history", [])
+                    ],
+                )
+                run["steps"][name] = step
+                continue
             for flag in (
                 "network_wait",
                 "uncertain",
@@ -66,6 +86,9 @@ def snapshot(data):
             ]
             step.update(log="", command="")
             run["steps"][name] = step
+        if r["repo"] == HOME:
+            result["trial_routes"][key] = {}
+            continue
         result["trial_routes"][key] = {
             k: pick(t, "where provider status reason")
             | job(t)

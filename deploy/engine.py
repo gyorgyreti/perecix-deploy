@@ -13,6 +13,7 @@ from . import home_signing, home_source, isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from .eligibility import HOME, READ_ONLY, HomeGrant, eligible_profiles
 from .home_evidence import SOURCE_CHECKS, valid_result
+from .home_status import fields, public_run
 from .isolation import trial_routes
 from .packages import valid_manifest
 from .profiles import DEPLOYABLE, capable, script
@@ -834,10 +835,12 @@ class Engine:
             home_stage.bounded(msg)
             if "stage_job" not in publish:
                 publish["stage_job"] = uid()
+                publish.setdefault("start", time.time())
                 try:
                     self.save()
                 except sqlite3.Error:
                     publish.pop("stage_job")
+                    publish.pop("start", None)
                     raise
             try:
                 task = home_stage.assignment(run)
@@ -951,6 +954,7 @@ class Engine:
                     and time.time() >= sign.get("next_poll", 0)
                 ):
                     sign.setdefault("poll", uid())
+                    sign.setdefault("start", time.time())
                     self.save()
                     try:
                         task = home_signing.assignment(r)
@@ -1183,6 +1187,29 @@ class Engine:
                 task.update(payload_id=arm["id"], payload=arm.get("evidence"))
         return task
 
+    def _products(self):
+        products = dict(self.data["products"])
+        product = products.get(HOME, {"repo": HOME})
+        modes = [
+            mode
+            for mode in ("local", "trial", "release")
+            if HOME in eligible_profiles(self.home_grant, products, mode)
+            and (
+                mode != "release"
+                or (
+                    product.get("pending")
+                    and not self.released(product, product["version"])
+                )
+            )
+        ]
+        mac = self.hosts()["mac"]
+        products[HOME] = fields(product, "repo version latest pending sha seen") | {
+            "eligible_modes": modes,
+            "read_only": not modes,
+            "guest_ready": mac["online"] and capable(HOME, "update", mac),
+        }
+        return products
+
     def call(self, op, a, web=False):
         if a.get("repo") not in DEPLOYABLE and op in (
             "verify_candidate",
@@ -1209,33 +1236,49 @@ class Engine:
             if op == "snapshot" and web:
                 return json.loads(
                     json.dumps(
-                        self.data
-                        | dict(
-                            trial_routes={k: trial_routes(r) for k, r in runs.items()},
-                            server_time=time.time(),
-                            workers=self.hosts(),
-                            profiles=DEPLOYABLE,
-                            publication_blocks={
+                        {
+                            "products": self._products(),
+                            "config": {
+                                k: v
+                                for k, v in self.data["config"].items()
+                                if k != HOME
+                            },
+                            "runs": {
+                                k: public_run(r) if r["repo"] == HOME else r
+                                for k, r in runs.items()
+                            },
+                            "trial_routes": {
+                                k: trial_routes(r) for k, r in runs.items()
+                            },
+                            "server_time": time.time(),
+                            "workers": self.hosts(),
+                            "profiles": PRODUCTS,
+                            "publication_blocks": {
                                 x["id"]: resume_blocker(self.data, x)
                                 for x in runs.values()
-                                if x["steps"].get("publish", {}).get("state")
+                                if x["repo"] != HOME
+                                and x["steps"].get("publish", {}).get("state")
                                 == "failed"
                             },
-                            max_attempts=int(os.getenv("DEPLOY_ATTEMPTS", "3")),
-                            errors=self.errors,
-                            problems={
-                                x["id"]: {
+                            "max_attempts": int(os.getenv("DEPLOY_ATTEMPTS", "3")),
+                            "errors": {
+                                k: v for k, v in self.errors.items() if k != HOME
+                            },
+                            "problems": {
+                                x["id"]: {}
+                                if x["repo"] == HOME
+                                else {
                                     k: network.problem(v) for k, v in x["steps"].items()
                                 }
                                 for x in runs.values()
                             },
-                        )
+                        }
                     )
                 )
             if op == "list_workers":
                 return self.hosts()
             if op == "list_repositories":
-                return list(products.values())
+                return list(self._products().values())
             if op == "list_releases":
                 return [self.summary(r) for r in runs.values() if r["repo"] == repo][
                     -30:
@@ -1261,6 +1304,8 @@ class Engine:
                     set(a) - {"repo", "commit_sha", "configuration", "request_id"}
                     or set(config) - {"mode", "version"}
                 ):
+                    raise ValueError(READ_ONLY)
+                if repo == HOME and repo not in products:
                     raise ValueError(READ_ONLY)
                 p = candidate_product or products[repo]
                 if p["sha"] != a["commit_sha"]:
@@ -1320,6 +1365,14 @@ class Engine:
                 for k, v in reasons.items():
                     steps[k]["reason"] = v
                 if op == "get_release_plan":
+                    if repo == HOME:
+                        info = self._products()[HOME]
+                        for item in steps.values():
+                            item.update(
+                                eligible_modes=info["eligible_modes"],
+                                can_start=mode in info["eligible_modes"],
+                                guest_ready=info["guest_ready"],
+                            )
                     return steps
                 if op == "configure" and web:
                     self.data["config"][repo] = {
@@ -1471,6 +1524,8 @@ class Engine:
             elif op in ("retry_step", "get_error_log"):
                 s = steps[a["step_id"]]
                 if op == "get_error_log":
+                    if r["repo"] == HOME:
+                        return public_run(r)["steps"][a["step_id"]]
                     return dict(
                         repo=r["repo"],
                         run_id=r["id"],
@@ -1674,6 +1729,19 @@ class Engine:
             return self.summary(r)
 
     def summary(self, r):
+        if r["repo"] == HOME:
+            view = public_run(r)
+            steps = view.pop("steps")
+            return view | dict(
+                run_id=view["id"],
+                commit_sha=view["sha"],
+                steps={k: s["state"] for k, s in steps.items()},
+                locations={k: s["where"] for k, s in steps.items()},
+                measurements=steps,
+                **fields(
+                    self._products()[HOME], "eligible_modes read_only guest_ready"
+                ),
+            )
         return dict(
             run_id=r["id"],
             repo=r["repo"],

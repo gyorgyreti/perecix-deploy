@@ -61,6 +61,23 @@ class Startup(unittest.TestCase):
                 engine.publication_api, home_github if mode == "release" else None
             )
 
+    def test_absolute_limit(self):
+        with patch("time.time", return_value=self.expiry):
+            deadline = self.expiry + 86400
+            value = f"trial,1.2.3,{self.sha},{deadline}"
+            grant = self.start(value).home_grant
+            self.assertEqual(grant.expires, deadline)
+            with self.assertRaises(cli.argparse.ArgumentTypeError):
+                cli._home_grant(f"trial,1.2.3,{self.sha},{deadline + 1}")
+        with patch("time.time", return_value=deadline):
+            self.assertIsNone(self.start(value).home_grant)
+            self.assertFalse(
+                grant.permits(
+                    {"repo": "perecix-home", "sha": self.sha, "version": "1.2.3"},
+                    "trial",
+                )
+            )
+
     def test_expired(self):
         with patch("time.time", return_value=self.expiry):
             self.assertIsNone(self.start(self.trial).source_api)
@@ -81,7 +98,7 @@ class Startup(unittest.TestCase):
                 self.trial.replace("trial", "other"),
                 self.trial.replace(self.sha, "abc"),
                 self.trial.replace("1.2.3", "1.2"),
-                self.trial.replace(str(self.expiry), str(self.expiry + 3600)),
+                self.trial.replace(str(self.expiry), str(self.expiry + 86400)),
                 self.trial + " ",
                 self.trial.replace(str(self.expiry), "NaN"),
             )
