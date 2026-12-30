@@ -73,12 +73,19 @@ def invoke(command, path, env, stop, report):
             return dict(state="failed", code=proc.returncode)
 
 
-def execute(task, host, stop, report):
-    if task.get("step") == "stage_publication":
-        from . import home_stage
+def validate_publication(task, host):
+    from . import home_stage, home_upload
 
+    if task["step"] == "upload_asset":
+        home_upload.validate(task, host)
+    else:
+        home_stage.validate(task, host)
+
+
+def execute(task, host, stop, report):
+    if task.get("step") in ("stage_publication", "upload_asset"):
         try:
-            home_stage.validate(task, host)
+            validate_publication(task, host)
             if stop.is_set():
                 return {"state": "cancelled"}
             with tempfile.TemporaryDirectory() as root:
@@ -87,11 +94,13 @@ def execute(task, host, stop, report):
                 )
                 if stop.is_set():
                     return {"state": "cancelled"}
-                if result["state"] == "success":
+                if task["step"] == "upload_asset" or result["state"] == "success":
                     return result
         except Exception:  # noqa: BLE001 - never expose child or checkout details
             if stop.is_set():
                 return {"state": "cancelled"}
+        if task["step"] == "upload_asset":
+            return {"state": "failed", "code": -1, "uncertain": True}
         return {"state": "failed", "code": -1, "log": "Home staging failed"}
     repo, sha = task["repo"], task["sha"]
     if not (
@@ -163,11 +172,9 @@ def execute(task, host, stop, report):
 def checkout_job(task, host, stop, report, home_env=None, runner=None):
     repo, sha = task["repo"], task["sha"]
     git = partial(run, env=home_env) if home_env else run
-    staging = task["step"] == "stage_publication"
+    staging = task["step"] in ("stage_publication", "upload_asset")
     if staging:
-        from . import home_stage
-
-        home_stage.validate(task, host)
+        validate_publication(task, host)
         home_evidence.require(
             PRODUCTS[repo]["local"] and re.fullmatch("[a-f0-9]{40}", sha)
         )
@@ -303,13 +310,20 @@ def stage_capable(host, caps):
     return True
 
 
-def worker(address, listen=False):
-    host = {"darwin": "mac", "win32": "windows"}[sys.platform]
+def worker_capabilities(host):
     caps = capabilities(host) + [capability(host), "resume-handoff-v1"]
     if host == "mac" and "home" in caps:
         caps.append("home-sign-v1")
     if stage_capable(host, caps):
         caps.append("home-stage-v1")
+        if sys.version_info >= (3, 11) and shutil.which("gh"):
+            caps.append("home-upload-v1")
+    return caps
+
+
+def worker(address, listen=False):
+    host = {"darwin": "mac", "win32": "windows"}[sys.platform]
+    caps = worker_capabilities(host)
     envelope = {"host": host, "os": platform.platform(), "capabilities": caps}
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)
@@ -382,7 +396,7 @@ def worker(address, listen=False):
             )
         with lock:
             data.pop("network_wait", None)
-            if t["step"] == "stage_publication":
+            if t["step"] in ("stage_publication", "upload_asset"):
                 if stop.is_set():
                     result = {"state": "cancelled"}
                 data["log"] = ""

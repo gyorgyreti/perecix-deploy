@@ -120,6 +120,10 @@ def local_stage(home, root, task):
     ev.require(sys.platform == "darwin")
     store = ev.directory(home, ("home-signing",))
     keys = contract.sig.load_keys(ev.checked(store / "approved-public.json", False))
+    if task["step"] == "upload_asset":
+        from . import home_upload
+
+        return home_upload.upload(home, root, task, "mac", keys)
     return home_stage.stage(home, root, task, "mac", keys)
 
 
@@ -132,6 +136,14 @@ def stage(home, root, task, env, stop):
     run = task["snapshot"]
     web = run["steps"]["mac"]
     ev.restore(home, Engine.task(run, web), web["evidence"], root)
+    if task["step"] == "upload_asset":
+        import os
+
+        config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        env = {
+            **env,
+            "GH_CONFIG_DIR": os.environ.get("GH_CONFIG_DIR", str(config / "gh")),
+        }
     bootstrap = (
         "import sys; sys.path.insert(0,sys.argv[1]); "
         "from deploy.home_handoff import child; "
@@ -172,5 +184,10 @@ def stage(home, root, task, env, stop):
         raw = output.read(65537)
     ev.require(len(raw) <= 65536)
     result = json.loads(raw)
-    home_stage.accept(run, result, "mac")
+    if task["step"] == "upload_asset":
+        from . import home_upload
+
+        home_upload.accept(run, task["saved"], result, "mac")
+    else:
+        home_stage.accept(run, result, "mac")
     return result

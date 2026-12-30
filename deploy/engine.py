@@ -536,6 +536,73 @@ class Engine:
             )
         }
 
+    def _home_upload(self, run, host, msg):
+        from . import home_github, home_stage, home_upload
+
+        pub = run["steps"].get("publish", {})
+        jobs = pub.get("upload_jobs", {})
+        result = msg.get("result")
+        job = result and result["id"]
+        if result and job not in jobs:
+            return None
+        if host != "mac" or msg.get("host") != host:
+            return {} if result else None
+        caps = msg["capabilities"]
+        saved = pub.get("publication") or {}
+        active = (
+            self.publication_api is home_github
+            and self.metadata_api is home_github.request
+            and run["state"] == "running"
+            and self.data["runs"].get(run["id"]) is run
+            and run.get("blocker") == "awaiting_publication"
+            and isinstance(caps, list)
+            and all(cap in caps for cap in ("home", "home-stage-v1", "home-upload-v1"))
+            and isinstance(saved, dict)
+            and isinstance(saved.get("intent"), dict)
+            and saved["intent"].get("op") == "upload"
+        )
+        task = None
+        if active:
+            try:
+                home_stage.bounded(msg)
+                task = home_upload.assignment(run, saved)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                if not result:
+                    return {}
+        if result:
+            current = task and job == task["id"] and jobs[job] == task["manifest_sha256"]
+            if result.get("state") == "running" and not result.get("uncertain"):
+                return {} if current else {"cancel": job}
+            if jobs[job] not in ("readback_required", "uncertain"):
+                outcome = "uncertain"
+                if current:
+                    try:
+                        outcome = home_upload.accept(run, saved, result, host)
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                self._record_upload(pub, job, outcome)
+            return {"ack": job}
+        if task:
+            job = task["id"]
+            if job not in jobs:
+                self._record_upload(pub, job, task["manifest_sha256"])
+            elif jobs[job] != task["manifest_sha256"]:
+                return None
+            return {"task": task}
+        return None
+
+    def _record_upload(self, pub, job, value):
+        old = pub.get("upload_jobs")
+        pub["upload_jobs"] = {**(old or {}), job: value}
+        try:
+            self.save()
+        except sqlite3.Error:
+            if old is None:
+                pub.pop("upload_jobs")
+            else:
+                pub["upload_jobs"] = old
+            raise
+
     def _home_stage(self, run, host, msg):
         from . import home_stage
 
@@ -601,6 +668,10 @@ class Engine:
             if h == "github":
                 raise ValueError("Invalid worker")
             result = msg.get("result")
+            if result is not None and (
+                not isinstance(result, dict) or not isinstance(result.get("id"), str)
+            ):
+                return {}
             self.workers[h] = dict(
                 seen=time.time(),
                 busy=bool(result),
@@ -619,6 +690,9 @@ class Engine:
             for r in runs:
                 if r["repo"] != "perecix-home":
                     continue
+                reply = self._home_upload(r, h, msg)
+                if reply is not None:
+                    return reply
                 reply = self._home_stage(r, h, msg)
                 if reply is not None:
                     return reply

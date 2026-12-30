@@ -212,6 +212,17 @@ class Handoff(unittest.TestCase):
             self.assertFalse(worker.stage_capable("mac", []))
             probe.assert_not_called()
             self.assertTrue(worker.stage_capable("mac", ["home"]))
+            with (
+                patch.object(worker, "capabilities", return_value=["home"]),
+                patch.object(worker, "capability", return_value="fixture"),
+                patch.object(worker.shutil, "which", return_value=None) as which,
+            ):
+                self.assertNotIn("home-upload-v1", worker.worker_capabilities("mac"))
+                which.return_value = "gh"
+                self.assertIn("home-upload-v1", worker.worker_capabilities("mac"))
+                self.assertNotIn(
+                    "home-upload-v1", worker.worker_capabilities("windows")
+                )
             probe.side_effect = OSError
             self.assertFalse(worker.stage_capable("mac", ["home"]))
         self.assertEqual(beat(host="windows"), {})
@@ -587,6 +598,119 @@ class Handoff(unittest.TestCase):
             self.assertEqual(tick()["phase"], "published")
             self.assertEqual(len(writes), 3)
 
+    def test_upload_heartbeat(self):
+        import sqlite3
+        from ssl import DER_cert_to_PEM_cert
+        from unittest.mock import MagicMock
+
+        from deploy import cli, worker
+        from deploy import home_upload as up
+
+        run, api, _, _, remote, _, _ = self.publication_fixture()
+        gh = up.github
+        db = self.home / "upload.db"
+        caps = ["home", "home-stage-v1", "home-upload-v1"]
+        (self.home / "mac.crt").write_text(DER_cert_to_PEM_cert(b"mac"))
+
+        def beat(result=None, capabilities=caps):
+            ws = MagicMock()
+            ws.socket.getpeercert.return_value = b"mac"
+            envelope = {"host": "mac", "os": "fixture", "capabilities": capabilities}
+            ws.__iter__.return_value = [worker.heartbeat(envelope, result)]
+            cli.handle_worker(ws, engine, MagicMock())
+            raw = ws.send.call_args.args[0]
+            self.assertLessEqual(len(raw.encode()), 65536)
+            return json.loads(raw)
+
+        with (
+            patch.object(cli, "HOME", self.home),
+            patch.object(gh, "request", api),
+            patch.object(gh, "snapshot", return_value=remote),
+            patch.object(gh, "_send", side_effect=AssertionError),
+        ):
+            engine = Engine(db, metadata_api=api, publication_api=gh)
+            self.addCleanup(lambda: engine.db.close())
+            engine.data["runs"][run["id"]] = run
+            engine.tick()
+            pub = run["steps"]["publish"]
+            self.assertNotIn("task", beat(capabilities=caps[:-1]))
+            with patch.object(engine, "save", side_effect=sqlite3.OperationalError):
+                self.assertRaises(sqlite3.Error, beat)
+            self.assertNotIn("upload_jobs", pub)
+            with patch.object(up.home_stage, "bounded", side_effect=ValueError):
+                self.assertNotIn("task", beat())
+            self.assertNotIn("upload_jobs", pub)
+            first = beat()["task"]
+            engine.db.close()
+            engine = Engine(db)
+            self.assertNotIn("task", beat())
+            engine.publication_api, engine.metadata_api = gh, api
+            pub = engine.data["runs"][run["id"]]["steps"]["publish"]
+            self.assertEqual(pub["upload_jobs"][first["id"]], first["manifest_sha256"])
+            self.assertEqual(first, beat()["task"])
+            for index, state in enumerate(
+                ("success", "unconfirmed", "failed", "late", "invalid"), 1
+            ):
+                task = beat()["task"]
+                job = task["id"]
+                self.assertNotEqual(job, pub["stage_job"])
+                foreign = up._result(task, "success") | {"id": "e" * 32}
+                self.assertNotIn("task", beat(foreign))
+                self.assertEqual(beat()["task"], task)
+                self.assertNotIn("task", beat({"id": job, "state": "running"}))
+                result = up._result(
+                    task, "success" if state != "unconfirmed" else state
+                )
+                if state == "success":
+                    shutil.copyfile(
+                        self.f.root / "controller" / fixture.contract.sig.KEYS_FILE,
+                        self.home / "home-signing" / "approved-public.json",
+                    )
+                    with (
+                        patch.object(up.sys, "platform", "darwin"),
+                        patch.object(up, "_sync_directory"),
+                        patch.object(up, "_post") as post,
+                        patch(
+                            "deploy.home_publication._compress",
+                            side_effect=AssertionError,
+                        ),
+                    ):
+                        self.check_stage_worker(task, result)
+                        post.assert_called_once()
+                if state == "failed":
+                    result = {"id": job, "state": "failed", "uncertain": True}
+                if state == "invalid":
+                    result["intent_id"] = "0" * 64
+                if state != "late":
+                    self.assertEqual(beat(result | {"log": ""})["ack"], job)
+                    expected = (
+                        "uncertain"
+                        if state in ("failed", "invalid")
+                        else "readback_required"
+                    )
+                    self.assertEqual(pub["upload_jobs"][job], expected)
+                    engine.tick()
+                    self.assertNotIn("task", beat())
+                    self.assertNotIn(task["name"], pub["publication"]["confirmed"])
+                remote["releases"][0]["assets"].append(
+                    {
+                        "id": index,
+                        "name": task["name"],
+                        "state": "uploaded",
+                        "size": task["size"],
+                        "digest": "sha256:" + task["sha256"],
+                    }
+                )
+                engine.tick()
+                self.assertIn(task["name"], pub["publication"]["confirmed"])
+                reply = beat(result)
+                self.assertEqual(reply["ack"], job)
+                self.assertNotIn("task", reply)
+            last = beat()["task"]
+            engine.data["runs"][run["id"]]["state"] = "cancelled"
+            self.assertEqual(beat(up._result(last, "success"))["ack"], last["id"])
+            self.assertNotIn("task", beat())
+
     def test_upload(self):
         from deploy import home_upload as up
 
@@ -772,6 +896,11 @@ class Handoff(unittest.TestCase):
             self.assertIn("child(local_stage)", command[4])
             self.assertEqual(json.load(stdin), job)
             ev.verify_checkout(cwd, job["snapshot"]["steps"]["mac"]["evidence"])
+            if job["step"] == "upload_asset":
+                self.assertIn("GH_CONFIG_DIR", env)
+                self.assertEqual(
+                    home_sign_worker.local_stage(self.home, cwd, job), response
+                )
             stdout.write(json.dumps(response).encode())
             proc = MagicMock(returncode=0)
             proc.poll.return_value = 0
@@ -795,6 +924,9 @@ class Handoff(unittest.TestCase):
             process.Popen.side_effect = child
             self.assertEqual(execute(), response)
             process.Popen.side_effect = RuntimeError("private")
+            if job["step"] == "upload_asset":
+                self.assertTrue(execute()["uncertain"])
+                return
             self.assertEqual(
                 execute(), {"state": "failed", "code": -1, "log": "Home staging failed"}
             )

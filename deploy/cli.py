@@ -98,6 +98,8 @@ def handle_worker(ws, engine, relay):
     if not host:
         return
     for data in ws:
+        if len(data.encode() if isinstance(data, str) else data) > 65536:
+            return
         msg = json.loads(data)
         if msg["host"] != host:
             return

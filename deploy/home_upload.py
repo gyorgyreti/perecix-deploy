@@ -64,6 +64,7 @@ def assignment(run, saved):
             repo=run["repo"],
             run_id=run["id"],
             sha=pin.source,
+            version=run["version"],
             commit=pin.commit,
             output_id=identity["output_id"],
             stage_digest=pin.stage_digest,
@@ -77,6 +78,12 @@ def assignment(run, saved):
     )
     home_stage.bounded({"task": task})
     return deepcopy(task)
+
+
+def validate(task, host):
+    require(host == "mac")
+    home_stage.bounded({"task": task})
+    require(digest(task) == digest(assignment(task["snapshot"], task["saved"])))
 
 
 def _result(task, state):
@@ -93,6 +100,8 @@ def _result(task, state):
 
 def accept(run, saved, result, host):
     """Only acknowledge delivery. Both outcomes require Controller readback."""
+    if result.get("log") == "":
+        result = {k: v for k, v in result.items() if k != "log"}
     require(host == "mac" and result["state"] in ("success", "unconfirmed"))
     require(digest(result) == digest(_result(assignment(run, saved), result["state"])))
     return "readback_required"
