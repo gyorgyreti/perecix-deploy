@@ -716,7 +716,44 @@ class HomeWorker(unittest.TestCase):
             self.assertEqual(candidate["steps"]["sign"]["state"], "waiting")
             self.assertEqual(candidate["steps"]["publish"]["state"], "waiting")
             if mode == "release":
-                self.assertEqual(candidate["blocker"], "signing_unavailable")
+                self.assertEqual(candidate["blocker"], "awaiting_verified_statements")
+                sign = candidate["steps"]["sign"]
+                pins = sign["request"]
+                self.assertEqual(pins["manifest_sha256"], proof["manifest_sha256"])
+                args = (run["id"], pins["request_id"], "a" * 64, "b" * 64)
+                with self.assertRaises(ValueError):
+                    engine.bind_home_statements(run["id"], "0" * 64, *args[2:])
+                output = engine.bind_home_statements(*args)
+                engine.db.close()
+                engine = Engine(db)
+                engine.tick()
+                saved_run = engine.data["runs"][run["id"]]
+                self.assertEqual(saved_run["blocker"], "awaiting_owner_signature")
+                self.assertEqual(engine.bind_home_statements(*args), output)
+                with self.assertRaises(ValueError):
+                    engine.bind_home_statements(*args[:3], "c" * 64)
+                for name in pins["proofs"]:
+                    broken = deepcopy(saved_run)
+                    broken["steps"][name].pop("evidence")
+                    advance(broken, {})
+                    self.assertEqual(broken["state"], "failed", name)
+                for field in ("sha", "manifest_sha256"):
+                    broken = deepcopy(saved_run)
+                    broken["steps"]["sign"]["request"][field] = "0" * len(pins[field])
+                    advance(broken, {})
+                    self.assertEqual(broken["state"], "failed")
+                self.assertEqual(saved_run["steps"]["sign"]["state"], "waiting")
+                for field in ("controller_sha256", "machine_sha256", "output_id"):
+                    broken = deepcopy(saved_run)
+                    broken["steps"]["sign"]["binding"][field] = "0" * 64
+                    advance(broken, {})
+                    self.assertEqual(broken["state"], "failed")
+                broken = deepcopy(saved_run)
+                broken["steps"]["native"]["state"] = "waiting"
+                advance(broken, {})
+                self.assertEqual(broken["state"], "failed")
+            else:
+                self.assertNotIn("request", candidate["steps"]["sign"])
         engine.db.close()
         destination = self.root / "unsigned"
         destination.mkdir()

@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from . import home_source, isolation, network
+from . import home_signing, home_source, isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from .home_evidence import SOURCE_CHECKS, valid_result
 from .isolation import trial_routes
@@ -122,6 +122,19 @@ def advance_home(r, workers):
     if steps.keys() != specs.keys():
         finish(r, "failed", reason="invalid_home_plan")
         return
+    sign = steps.get("sign", {})
+    release = r.get("mode") == "release" and r.get("dry") is False
+    if "request" in sign or "binding" in sign:
+        if (
+            not release
+            or "request" not in sign
+            or any(
+                steps[k]["state"] != "success"
+                for k, spec in specs.items()
+                if "hosts" in spec
+            )
+        ):
+            return home_block(r, sign, "invalid_signing_history")
     now = time.time()
     complete = True
     for name, spec in specs.items():
@@ -224,8 +237,13 @@ def advance_home(r, workers):
     if complete:
         if ci or (r["dry"] and r.get("mode") != "release"):
             finish(r, "success")
+        elif release:
+            try:
+                r["blocker"] = home_signing.reconcile(r)
+            except (KeyError, TypeError, ValueError):
+                return home_block(r, sign, "invalid_signing_history")
         else:
-            r["blocker"] = "signing_unavailable"
+            return home_block(r, sign, "invalid_release_mode")
 
 
 def home_infra(r, s, h, result, workers):
@@ -353,6 +371,38 @@ class Engine:
         self.errors = {}
         self.events = threading.Condition(self.lock)
         self.revision = 0
+
+    def bind_home_statements(
+        self, run_id, request_id, controller_sha256, machine_sha256
+    ):
+        """Internal preparation receipt only. Never accepts a signature or completes sign."""
+        with self.lock:
+            run = self.data["runs"][run_id]
+            if (
+                run["repo"] != "perecix-home"
+                or run["id"] != run_id
+                or run["state"] != "running"
+                or run.get("mode") != "release"
+                or run["dry"] is not False
+            ):
+                raise ValueError("Invalid signing run")
+            advance(run, self.workers)
+            sign = run["steps"]["sign"]
+            pins = sign.get("request")
+            if (
+                run["state"] != "running"
+                or not pins
+                or pins["request_id"] != request_id
+            ):
+                self.notify()
+                raise ValueError("Invalid signing request")
+            receipt = home_signing.binding(pins, controller_sha256, machine_sha256)
+            if sign.get("binding", receipt) != receipt:
+                raise ValueError("Conflicting statements")
+            sign["binding"] = receipt
+            run["blocker"] = home_signing.reconcile(run)
+            self.notify()
+            return receipt["output_id"]
 
     def notify(self):
         self.save()
