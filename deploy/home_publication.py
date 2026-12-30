@@ -33,8 +33,24 @@ def publication_inputs(home, root, run, host, trusted_keys):
     home_signing.companion(
         run, {"RELEASE.json": originals["RELEASE.json"], **downloads}
     )
-    assets = {**originals, **downloads}
-    ev.require(len(downloads) == 4 and len(assets) == 7)
+    return expected_inputs(run)
+
+
+def expected_inputs(run):
+    from .home import RUNTIMES
+
+    steps = run["steps"]
+    sign = steps["sign"]
+    files = steps["build"]["evidence"]["files"]
+    assets = {
+        **sign["evidence"]["files"],
+        "app.tar.gz": files["data/controller/app.tar.gz"],
+        **{
+            f"{p}-runtime.tar.gz": files[f"data/controller/{p}/runtime.tar.gz"]
+            for p in RUNTIMES
+        },
+    }
+    ev.require(len(assets) == 7)
     for receipt in assets.values():
         asset_size(receipt["size"])
     build = steps["build"]["evidence"]
@@ -127,14 +143,17 @@ def _image_receipt(path, pin):
 
 
 def _sources(inputs):
-    from tools.release_artifacts import APP, RUNTIMES, companion
+    from .home import RUNTIMES
 
     source = inputs["source"]
     cache = Path("home-cache", source["run_id"], source["producer_id"])
     signed = Path("home-signing", "outputs", inputs["output_id"])
     downloads = {
-        companion.APP: APP,
-        **{companion.RUNTIMES[k]: v for k, v in RUNTIMES.items()},
+        "app.tar.gz": "data/controller/app.tar.gz",
+        **{
+            f"{p}-runtime.tar.gz": f"data/controller/{p}/runtime.tar.gz"
+            for p in RUNTIMES
+        },
     }
     paths = {
         name: cache / downloads[name] if name in downloads else signed / name

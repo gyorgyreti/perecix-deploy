@@ -109,6 +109,80 @@ class Handoff(unittest.TestCase):
         for path in (self.f.update, self.f.sidecar, self.f.root / "RELEASE.json"):
             shutil.copyfile(path, self.folder / path.name)
 
+    def test_owner_wait(self):
+        from deploy.home_sign_worker import waiting
+        from deploy.home_handoff import local_exchange
+
+        store = self.home / "home-signing"
+        store.mkdir(exist_ok=True)
+        (store / "approved-public.json").write_bytes(b"fixture")
+        with patch.object(fixture.contract.sig, "load_keys", return_value=self.f.keys):
+            local_exchange(self.home, self.f.root, self.run_data)
+        task = {"snapshot": self.run_data}
+        self.assertTrue(waiting(self.home, task))
+        inbox = store / "inputs" / (self.folder.name + ".json")
+        raw = inbox.read_bytes()
+        body = json.loads(raw)
+        body["manifest"]["sha"] = "0" * 40
+        for invalid in (raw + b" ", json.dumps(body, sort_keys=True).encode()):
+            inbox.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                waiting(self.home, task)
+
+    def test_stage_contract(self):
+        from deploy import home_stage as stage
+        from deploy.engine import plan_specs
+
+        done = self.run_data
+        done.update(state="running", approved=True, branch="main", request_id="release")
+        steps = done["steps"]
+        for i, (name, spec) in enumerate(plan_specs(done["repo"], False).items()):
+            item = steps.setdefault(name, {"step": name, "id": f"{100 + i:032x}"})
+            item.update(
+                needs=spec["needs"], where=spec.get("where") or spec["hosts"][0]
+            )
+            if name in ("sign", "publish"):
+                continue
+            item.update(state="success", code=0)
+            if "evidence" not in item:
+                runtime = None
+                if name in ev.PYTHONS:
+                    runtime = {
+                        "host": item["where"],
+                        "kernel": "6.1",
+                        "python": ev.PYTHONS[name] + ".1",
+                        "arch": "x86_64",
+                        "image": "sha256:" + "1" * 64,
+                    }
+                item["evidence"] = ev.record(
+                    self.home, Engine.task(done, item), self.f.root, {}, runtime=runtime
+                )
+        self.sign.pop("binding")
+        self.sign["request"] = home_signing.request(done)
+        self.sign.update(self.check())
+        self.folder = self.folder.with_name(self.sign["binding"]["output_id"])
+        self.deliver()
+        self.sign.update(self.check(), state="success")
+        job = stage.assignment(done)
+        stage.validate(job, "mac")
+        for change in ({"command": "x"}, {"id": "0" * 32}, {"output_id": "0" * 64}):
+            with self.assertRaises(ValueError):
+                stage.validate(job | change, "mac")
+        for change in ({"preview": True}, {"local_only": True}, {"dry": True}):
+            with self.assertRaises(ValueError):
+                stage.assignment(done | change)
+        response = stage.stage(self.home, self.f.root, job, "mac", self.f.keys)
+        manifest, data = stage.accept(done, response, "mac")
+        self.assertEqual(data, (self.folder / "RELEASE.json").read_bytes())
+        self.assertEqual(len(manifest["assets"]), 8)
+        for change in ({"release": "A" * 65536}, {"release": "YQ=="}, {"id": "0" * 32}):
+            with self.assertRaises(ValueError):
+                stage.accept(done, response | change, "mac")
+        manifest["paths"]["RELEASE.json"] = "../bad"
+        manifest.pop("manifest_sha256")
+        with self.assertRaises(ValueError):
+            stage.accept(done, response | {"manifest": stage.seal(manifest)}, "mac")
+
     def test_wait_restart(self):
         inputs = self.check()
         self.assertEqual(inputs, self.check())

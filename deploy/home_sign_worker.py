@@ -1,6 +1,5 @@
 """Fixed Mac-only verification job. Never starts an owner signer."""
 
-import hashlib
 import json
 import re
 import subprocess
@@ -60,16 +59,21 @@ def waiting(home, task):
     inbox = ev.directory(store, ("inputs",), True) / (output + ".json")
     if not present(inbox):
         return False
-    body = json.loads(ev.checked(inbox, False).read_bytes())
-    ev.require(set(body) == {"request", "binding", "controller", "machine"})
+    from .home_owner import read_input
+
+    body = read_input(store, output)
+    run = task["snapshot"]
+    ev.require(
+        home_signing.digest(body["request"])
+        == home_signing.digest(home_signing.request(run))
+    )
     ev.require(
         body["request"] == sign["request"] and body["binding"] == sign["binding"]
     )
-    for name in ("controller", "machine"):
-        ev.require(
-            hashlib.sha256(body[name].encode()).hexdigest()
-            == sign["binding"][name + "_sha256"]
-        )
+    ev.require(
+        home_signing.digest(body["manifest"])
+        == home_signing.digest(run["steps"]["build"]["evidence"])
+    )
     return True
 
 
