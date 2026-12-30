@@ -11,7 +11,10 @@ from pathlib import Path
 from .home import (
     BUILD_FILES,
     BUILD_PARTS,
+    FULL,
     IMAGE,
+    PYTHONS,
+    QUICK,
     MIGRATIONS,
     PI_OUTPUTS,
     WEB_INPUTS,
@@ -20,6 +23,8 @@ from .home import (
 from .packages import digest
 
 KINDS = {
+    **{key: ("linux", "ruff-full-" + v) for key, v in PYTHONS.items()},
+    "api": ("mac", "web-and-quick-api"),
     "windows": ("windows", "windows-tests"),
     "mac": ("mac", "web-dist"),
     "arm64": ("linux-arm64", "pi-payload"),
@@ -133,13 +138,27 @@ def prepare_trial(home, task, path, env, runner):
         )
 
 
+SOURCE_CHECKS = {
+    **{k: ["python " + " ".join(args) for args in FULL] for k in PYTHONS},
+    "windows": list(WINDOWS_CHECKS),
+    "api": [
+        "node22",
+        "npm ci",
+        "tsc central",
+        "tsc devtool",
+        "npm run build",
+        "python " + " ".join(QUICK),
+    ],
+}
+
+
 def validate(task, evidence):
     body = identity(task)
     step = task["step"]
     if step in ("integration", "update"):
         body.update(trial_origin(task))
-    elif step == "windows":
-        body.update(tested=task["sha"], checks=list(WINDOWS_CHECKS))
+    elif step in SOURCE_CHECKS:
+        body.update(tested=task["sha"], checks=SOURCE_CHECKS[step])
     else:
         files = evidence["files"]
         require(isinstance(files, dict))
@@ -256,8 +275,8 @@ def record(home, task, path, env):
         if task["step"] == "integration":
             verify_checkout(path, task["web"])
         return seal(dict(body, **trial_origin(task)))
-    if task["step"] == "windows":
-        body.update(tested=task["sha"], checks=list(WINDOWS_CHECKS))
+    if task["step"] in SOURCE_CHECKS:
+        body.update(tested=task["sha"], checks=SOURCE_CHECKS[task["step"]].copy())
         return seal(body)
     names = PI_OUTPUTS
     if task["step"] == "mac":

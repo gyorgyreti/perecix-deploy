@@ -106,6 +106,39 @@ class HomeWorker(unittest.TestCase):
                     [c.args[0] for c in self.invoke.call_args_list],
                 )
 
+    def test_ci(self):
+        from deploy.home_evidence import valid_result
+
+        for key, version in (("python311", "3.11"), ("python313", "3.13")):
+            task = dict(self.task, step=key, id=key[-1] * 32)
+            with self.assertRaises(ValueError):
+                self.job("mac", **task)
+            self.invoke.reset_mock()
+            with patch(
+                "deploy.home.linux_python", return_value=(["python" + version], None)
+            ) as tools:
+                result = self.job("linux", **task)
+            self.assertEqual(result["state"], "success", result)
+            tools.assert_called_once_with(version)
+            commands = [c.args[0] for c in self.invoke.call_args_list]
+            self.assertEqual(commands[0][0], "python" + version)
+            self.assertEqual(
+                [c[1:] for c in commands[-2:]],
+                [["-m", "ruff", "check", "."], ["tests/full.py"]],
+            )
+            self.assertTrue(valid_result(task, result))
+            self.assertFalse(valid_result(dict(task, step="windows"), result))
+        self.invoke.reset_mock()
+        task = dict(self.task, step="api")
+        result = self.job("mac", **task)
+        self.assertTrue(valid_result(task, result))
+        commands = [c.args[0] for c in self.invoke.call_args_list]
+        self.assertEqual(commands[-2], ["npm", "run", "build"])
+        self.assertEqual(
+            commands[-1][1:],
+            ["tests/e2e_smoke.py", "--quick", "--headless", "--models", "API"],
+        )
+
     def test_rejections(self):
         for args in (
             dict(id="../bad"),

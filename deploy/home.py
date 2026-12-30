@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -39,6 +40,27 @@ def home_environment(root):
         npm_config_cache=str(root / "npm-cache"),
         npm_config_userconfig=str(root / "npmrc"),
     )
+
+
+PYTHONS = {"python311": "3.11", "python313": "3.13"}
+FULL = (("-m", "ruff", "check", "."), ("tests/full.py",))
+QUICK = ("tests/e2e_smoke.py", "--quick", "--headless", "--models", "API")
+
+
+def linux_python(version):
+    if sys.platform != "linux" or not shutil.which("git"):
+        return None
+    exe = shutil.which("python" + version)
+    if exe:
+        try:
+            actual = subprocess.check_output(
+                [exe, "-I", "--version"], text=True, timeout=5
+            )
+            if actual.startswith("Python " + version + "."):
+                return [exe], None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
 
 
 def home_tools(host):
@@ -208,7 +230,10 @@ def pi_commands(path, env, launcher):
 
 
 def execute_home(step, host, path, env, stop, report, invoke):
-    if (step, host) not in (
+    if step in PYTHONS and host == "linux":
+        tools = linux_python(PYTHONS[step])
+    elif (step, host) in (
+        ("api", "mac"),
         ("windows", "windows"),
         ("mac", "mac"),
         ("arm64", "mac"),
@@ -216,8 +241,9 @@ def execute_home(step, host, path, env, stop, report, invoke):
         ("integration", "mac"),
         ("update", "mac"),
     ):
+        tools = home_tools(host)
+    else:
         raise ValueError("Invalid Home stage")
-    tools = home_tools(host)
     if not tools:
         return dict(state="infra", code=-1, log="Home tools unavailable")
     launcher, npm = tools
@@ -277,7 +303,9 @@ def prepare(win, env, launcher):
 def check_commands(step, env, launcher, npm):
     win = step == "windows"
     commands, python = prepare(win, env, launcher)
-    if win:
+    if step in PYTHONS:
+        commands.extend([python, *args] for args in FULL)
+    elif win:
         commands.append(
             [
                 python,
@@ -297,4 +325,6 @@ def check_commands(step, env, launcher, npm):
                 [npm, "run", "build"],
             ]
         )
+        if step == "api":
+            commands.append([python, *QUICK])
     return commands

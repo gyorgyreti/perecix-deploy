@@ -36,10 +36,18 @@ def step(name, where, needs, command):
     )
 
 
-def plan(repo, config):
+def plan_specs(repo, ci):
+    return {
+        k: spec
+        for k, spec in PRODUCTS[repo]["stages"].items()
+        if (spec.get("ci") if ci else not spec.get("ci_only"))
+    }
+
+
+def plan(repo, config, *, ci=False):
     stages = {}
     profile = PRODUCTS[repo]
-    for k, spec in profile["stages"].items():
+    for k, spec in plan_specs(repo, ci).items():
         if "where" in spec:
             stages[k] = step(k, spec["where"], list(spec["needs"]), spec["command"])
             stages[k]["required"] = spec["required"]
@@ -59,7 +67,7 @@ def plan(repo, config):
             stages[k]["workflow"] = spec["workflow"]
             if host == "github":
                 stages[k]["command"] = spec["workflow"] + ".yml"
-    if "publish" in stages:
+    if ci or "publish" in stages:
         return stages
     stages["build"] = step("build", "github", list(stages), profile["build"])
     stages["publish"] = step("publish", "github", ["build"], profile["publish"])
@@ -590,7 +598,10 @@ class Engine:
                     mode = "local" if cfg.get("local_only") is True else "trial"
                 elif "dry" in cfg or "local_only" in cfg:
                     raise ValueError("Conflicting modes")
-                if mode not in ("local", "trial", "release"):
+                ci = (
+                    mode == "ci" and repo == "perecix-home" and op == "get_release_plan"
+                )
+                if not ci and mode not in ("local", "trial", "release"):
                     raise ValueError("Unknown mode")
                 if expected is not None and expected != p["version"]:
                     raise ValueError("Version mismatch")
@@ -599,7 +610,7 @@ class Engine:
                 ):
                     raise ValueError("Release requires main and an exact version")
                 cfg.update(dry=mode != "release", local_only=mode == "local")
-                specs = PRODUCTS[repo]["stages"]
+                specs = plan_specs(repo, ci)
                 specs = {k: v for k, v in specs.items() if "hosts" in v}
                 if set(cfg) - set(specs) - {"dry", "local_only"}:
                     raise ValueError("Unknown configuration")
@@ -626,7 +637,7 @@ class Engine:
                     else:
                         cfg[k] = "github"
                         reasons[k] = "offline"
-                steps = plan(repo, cfg)
+                steps = plan(repo, cfg, ci=ci)
                 for k, v in reasons.items():
                     steps[k]["reason"] = v
                 if op == "get_release_plan":

@@ -9,6 +9,8 @@ from .home import (
     BUILD_FILES,
     BUILD_PARTS,
     PI_OUTPUTS,
+    PYTHONS,
+    linux_python,
     arm_docker,
     home_environment,
     home_tools,
@@ -95,7 +97,30 @@ PRODUCTS = {
         local=True,
         adapter="home",
         stages={
+            **{
+                key: dict(
+                    hosts=["linux"],
+                    script="ruff-full-" + version,
+                    needs=[],
+                    files=[],
+                    outputs=[],
+                    required=True,
+                    ci=True,
+                )
+                for key, version in PYTHONS.items()
+            },
+            "api": dict(
+                hosts=["mac"],
+                script="web-and-quick-api",
+                needs=[],
+                files=[],
+                outputs=[],
+                required=True,
+                ci=True,
+                ci_only=True,
+            ),
             "windows": dict(
+                ci=True,
                 hosts=["windows"],
                 script="windows-tests",
                 needs=[],
@@ -143,7 +168,9 @@ PRODUCTS = {
                 "outputs": [],
                 "required": True,
             },
-            "sign": planned_stage("local", "ed25519", "integration", "update"),
+            "sign": planned_stage(
+                "local", "ed25519", "integration", "update", *PYTHONS
+            ),
             "publish": planned_stage("github", "github-release", "sign"),
         },
     ),
@@ -172,6 +199,8 @@ def build_root():
 
 
 def capabilities(host):
+    if host == "linux":
+        return [k for k, v in PYTHONS.items() if linux_python(v)]
     caps = ["home"] if home_tools(host) else []
     if host == "mac" and "home" in caps:
         if chrome_path(host).is_file():
@@ -221,7 +250,9 @@ def chrome_path(host):
 
 def capable(repo, k, w):
     caps = w.get("capabilities", [])
-    if repo == "perecix-home" and k in ("mac", "integration", "update"):
+    if repo == "perecix-home" and k in PYTHONS:
+        return k in caps
+    if repo == "perecix-home" and k in ("api", "mac", "integration", "update"):
         required = "home-disposable-arm64" if k == "update" else "home-chrome"
         return "home" in caps and required in caps
     if repo == "perecix-home" and k in ("arm64", "build"):

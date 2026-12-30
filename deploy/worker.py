@@ -89,7 +89,7 @@ def execute(task, host, stop, report):
         if task.get("cache_id") or "command" in task:
             raise ValueError("Invalid Home assignment")
         home_evidence.identity(task)
-        if task["step"] in ("mac", "integration"):
+        if task["step"] in ("api", "mac", "integration"):
             from .profiles import chrome_path
 
             if not chrome_path(host).is_file():

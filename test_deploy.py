@@ -155,7 +155,9 @@ class Tests(unittest.TestCase):
                     "build": ["mac", "arm64"],
                     "integration": ["windows", "build"],
                     "update": ["build"],
-                    "sign": ["integration", "update"],
+                    "python311": [],
+                    "python313": [],
+                    "sign": ["integration", "update", "python311", "python313"],
                     "publish": ["sign"],
                 },
             )
@@ -164,6 +166,12 @@ class Tests(unittest.TestCase):
             for web in (True, False):
                 with self.assertRaisesRegex(ValueError, "Read-only"):
                     self.e.call("start_deploy", args, web=web)
+        args["configuration"] = dict(mode="ci")
+        ci = self.e.call("get_release_plan", args)
+        self.assertEqual(set(ci), {"python311", "python313", "windows", "api"})
+        for key in ("python311", "python313"):
+            self.assertEqual(ci[key]["where"], "linux")
+            self.assertTrue(ci[key]["required"])
         with self.assertRaisesRegex(ValueError, "Only discovered"):
             self.e.call("get_release_plan", args | dict(commit_sha="c" * 40))
         with patch("deploy.base.run") as run, self.assertRaises(ValueError):
