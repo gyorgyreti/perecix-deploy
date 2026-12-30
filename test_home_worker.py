@@ -40,6 +40,7 @@ class HomeWorker(unittest.TestCase):
             repo="perecix-home",
             sha=git("rev-parse", "HEAD"),
             id="a" * 32,
+            run_id="b" * 32,
             version="0.122.0",
             step="windows",
         )
@@ -78,6 +79,7 @@ class HomeWorker(unittest.TestCase):
 
     def test_jobs(self):
         for host in ("windows", "mac"):
+            self.inputs = WEB_INPUTS if host == "mac" else ()
             self.invoke.reset_mock()
             with patch.dict(
                 os.environ,
@@ -198,16 +200,17 @@ class HomeWorker(unittest.TestCase):
 
         self.invoke.side_effect = simulate
         tags = set()
-        for i, inputs in enumerate(
-            (WEB_INPUTS[:1], WEB_INPUTS[1:], WEB_INPUTS, WEB_INPUTS)
-        ):
-            self.inputs = inputs
+        self.inputs = WEB_INPUTS
+        web = self.job("mac", step="mac")["evidence"]
+        self.inputs = ()
+        self.task.update(web=web, web_id=self.task["id"])
+        for i in range(2):
             self.invoke.reset_mock()
             result = self.job("mac", step="arm64", id=str(i) * 32)
-            if inputs != WEB_INPUTS:
-                self.assertEqual(result["state"], "infra")
-                self.invoke.assert_not_called()
-                continue
+            self.assertEqual(
+                result["evidence"]["PERECIX_BOOT_TAG"],
+                self.invoke.call_args.args[2]["PERECIX_BOOT_TAG"],
+            )
             self.assertEqual(result["state"], "success")
             build, probe, payload = [c.args[0] for c in self.invoke.call_args_list]
             tag = self.invoke.call_args.args[2]["PERECIX_BOOT_TAG"]
@@ -225,3 +228,157 @@ class HomeWorker(unittest.TestCase):
         self.invoke.reset_mock()
         self.assertEqual(self.job("mac", step="arm64", id="e" * 32)["state"], "infra")
         self.invoke.assert_not_called()
+
+    @patch("deploy.home.arm_docker", return_value="docker")
+    def test_controller_handoff(self, docker):
+        from deploy.engine import Engine, new_run
+        from deploy.home_evidence import restore, valid_result
+
+        asset = "central/dist/assets/main.js"
+
+        def simulate(command, path, env, stop, report):
+            if command[-1] == "build":
+                names = (*WEB_INPUTS, asset)
+            elif command[-1] == "payload":
+                self.assertEqual((path / asset).read_bytes(), b"bundle")
+                names = PI_OUTPUTS
+            else:
+                return
+            for name in names:
+                target = path / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"bundle")
+
+        self.invoke.side_effect = simulate
+        db = self.root / "controller.db"
+        run_data = new_run(self.task, {"local_only": True})
+        engine = Engine(db)
+        engine.data["runs"][run_data["id"]] = run_data
+        msg = {"os": "fixture", "capabilities": ["home", "home-arm64"]}
+        for host, step in (("windows", "windows"), ("mac", "mac"), ("mac", "arm64")):
+            task = engine.heartbeat(host, msg)["task"]
+            self.assertEqual(task["step"], step)
+            result = self.job(host, **task)
+            self.assertTrue(valid_result(task, result))
+            for change in (
+                {"sha": "0" * 40},
+                {"version": "1.0.0"},
+                {"run_id": "1" * 32},
+                {"id": "2" * 32},
+            ):
+                self.assertFalse(valid_result(task | change, result))
+            evidence = result["evidence"]
+            self.assertFalse(
+                valid_result(
+                    task,
+                    dict(result, evidence=dict(evidence, manifest_sha256="0" * 64)),
+                )
+            )
+            engine.heartbeat(host, dict(msg, result=dict(result, id=task["id"])))
+            engine.db.close()
+            engine = Engine(db)
+            saved = engine.data["runs"][run_data["id"]]["steps"][step]
+            self.assertEqual(saved["state"], "success")
+            self.assertEqual(saved["evidence"], evidence)
+        engine.db.close()
+        self.assertEqual(set(evidence["files"]), set(PI_OUTPUTS))
+        from deploy.home_evidence import seal
+
+        body = dict(evidence)
+        del body["manifest_sha256"]
+        for change in (
+            {"PERECIX_BOOT_TAG": ":latest"},
+            {"web_id": "f" * 32},
+            {"files": {PI_OUTPUTS[0]: body["files"][PI_OUTPUTS[0]]}},
+            {
+                "files": {
+                    **body["files"],
+                    "runtime.tar.gz": body["files"][PI_OUTPUTS[0]],
+                }
+            },
+        ):
+            self.assertFalse(
+                valid_result(task, dict(result, evidence=seal(body | change)))
+            )
+        self.assertEqual(
+            evidence["web_manifest_sha256"], task["web"]["manifest_sha256"]
+        )
+        target = self.root / "later"
+        target.mkdir()
+        restore(self.root, task, evidence, target)
+        self.assertEqual((target / PI_OUTPUTS[0]).read_bytes(), b"bundle")
+        self.assertEqual(
+            sum(call.args[0][-1] == "build" for call in self.invoke.call_args_list), 1
+        )
+
+    def test_cache_integrity(self):
+        from deploy.home_evidence import restore, seal
+
+        asset = "central/dist/assets/main.js"
+        self.inputs = (*WEB_INPUTS, asset)
+        task = dict(self.task, step="mac")
+        evidence = self.job("mac", **task)["evidence"]
+        cache = self.root / "home-cache" / task["run_id"] / task["id"]
+        target = self.root / "target"
+        target.mkdir()
+        for bad in (
+            "central/dist/../x",
+            "central/dist//x",
+            "central/dist/a\\b",
+            "/tmp/file",
+            "D:/file",
+        ):
+            body = dict(evidence)
+            del body["manifest_sha256"]
+            body["files"] = {**body["files"], bad: body["files"][asset]}
+            with self.assertRaises(ValueError):
+                restore(self.root, task, seal(body), target)
+        extra = cache / "extra"
+        extra.write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            restore(self.root, task, evidence, target)
+        extra.unlink()
+        (cache / asset).write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            restore(self.root, task, evidence, target)
+        (cache / asset).unlink()
+        with self.assertRaises(ValueError):
+            restore(self.root, task, evidence, target)
+        self.assertEqual(list(target.iterdir()), [])
+        # Simulate a symlink without requiring Windows developer mode.
+        import stat
+
+        original = Path.lstat
+
+        def symlink_info(path):
+            if path == cache / "central":
+                return Mock(st_mode=stat.S_IFLNK, st_file_attributes=0)
+            return original(path)
+
+        (cache / asset).write_bytes(b"fixture")
+        with patch.object(Path, "lstat", symlink_info), self.assertRaises(ValueError):
+            restore(self.root, task, evidence, target)
+
+    def test_incomplete_web(self):
+        for i, inputs in enumerate((WEB_INPUTS[:1], WEB_INPUTS[1:])):
+            self.inputs = inputs
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                self.job("mac", step="mac", id=str(i) * 32)
+
+    def test_controller_rejects_unproven_tests(self):
+        from deploy.engine import Engine, new_run
+
+        engine = Engine(":memory:")
+        self.addCleanup(engine.db.close)
+        data = new_run(self.task, {})
+        engine.data["runs"][data["id"]] = data
+        msg = {"os": "fixture", "capabilities": ["home"]}
+        task = engine.heartbeat("windows", msg)["task"]
+        result = {
+            "id": task["id"],
+            "state": "success",
+            "code": 0,
+            "tested": task["sha"],
+        }
+        engine.heartbeat("windows", dict(msg, result=result))
+        self.assertEqual(data["steps"]["windows"]["state"], "failed")

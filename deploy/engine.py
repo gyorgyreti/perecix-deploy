@@ -12,6 +12,7 @@ import uuid
 from . import isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from .isolation import trial_routes
+from .home_evidence import valid_result
 from .packages import valid_manifest
 from .profiles import DEPLOYABLE, capable, script
 from .publication import resume_blocker
@@ -398,6 +399,12 @@ class Engine:
                             s.pop("start", None)
                             self.save()
                             return {"ack": result["id"]}
+                elif state == "success" and r["repo"] == "perecix-home":
+                    if valid_result(self.task(r, s), result):
+                        s["evidence"] = result["evidence"]
+                    else:
+                        state = "failed"
+                        s["log"] = "Invalid Home evidence"
                 elif state == "success" and s.get("workflow"):
                     if result.get("tested") != r["sha"] or result.get("code") != 0:
                         state = "failed"
@@ -472,7 +479,7 @@ class Engine:
             return {}
 
     def task(self, r, s):
-        return {k: r[k] for k in ("repo", "sha", "dry", "version")} | dict(
+        task = {k: r[k] for k in ("repo", "sha", "dry", "version")} | dict(
             id=s["id"],
             batch=r["steps"]["build"]["id"],
             guest_protocol=isolation.GUEST_PROTOCOL,
@@ -480,6 +487,13 @@ class Engine:
             step=s["step"],
             local_only=r.get("local_only", False),
         )
+
+        if r["repo"] == "perecix-home":
+            task["run_id"] = r["id"]
+            if s["step"] == "arm64":
+                mac = r["steps"]["mac"]
+                task.update(web_id=mac["id"], web=mac.get("evidence"))
+        return task
 
     def call(self, op, a, web=False):
         if a.get("repo") not in DEPLOYABLE and op in (

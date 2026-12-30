@@ -74,6 +74,11 @@ def home_tools(host):
     return launcher, npm
 
 
+WINDOWS_CHECKS = (
+    "tests.test_pairing",
+    "tests.test_updates",
+    "tests.test_release_signature",
+)
 WEB_INPUTS = ("central/dist/index.html", "boot/wifi/page/dist/index.html")
 PI_OUTPUTS = ("data/boot/payload.tar.gz", "data/boot/payload.json")
 
@@ -187,9 +192,7 @@ def check_commands(step, env, launcher, npm):
                 python,
                 "-m",
                 "unittest",
-                "tests.test_pairing",
-                "tests.test_updates",
-                "tests.test_release_signature",
+                *WINDOWS_CHECKS,
             ]
         )
     else:

@@ -1,0 +1,213 @@
+"""Run-scoped Home evidence. The controller pins metadata, never local paths."""
+
+import hashlib
+import json
+import re
+import shutil
+import stat
+import tempfile
+from pathlib import Path
+
+from .home import PI_OUTPUTS, WEB_INPUTS, WINDOWS_CHECKS
+from .packages import digest
+
+KINDS = {
+    "windows": ("windows", "windows-tests"),
+    "mac": ("mac", "web-dist"),
+    "arm64": ("linux-arm64", "pi-payload"),
+}
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("Invalid Home evidence")
+
+
+def identity(task):
+    platform, kind = KINDS[task["step"]]
+    require(task["repo"] == "perecix-home")
+    for field in ("run_id", "id"):
+        require(re.fullmatch("[a-f0-9]{32}", task[field]))
+    require(re.fullmatch("[a-f0-9]{40}", task["sha"]))
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", task["version"]))
+    return {
+        "schema": 1,
+        "repo": task["repo"],
+        "run_id": task["run_id"],
+        "producer_id": task["id"],
+        "step": task["step"],
+        "version": task["version"],
+        "sha": task["sha"],
+        "platform": platform,
+        "kind": kind,
+    }
+
+
+def seal(body):
+    encoded = json.dumps(body, sort_keys=True).encode()
+    # Leave room for escaped worker logs in the existing 64 KiB heartbeat.
+    require(len(encoded) <= 39000)
+    return dict(body, manifest_sha256=hashlib.sha256(encoded).hexdigest())
+
+
+def safe_name(name):
+    parts = name.split("/")
+    require(
+        all(
+            p not in ("", ".", "..") and not re.search(r"[\\:\x00-\x1f]", p)
+            for p in parts
+        )
+    )
+
+
+def validate(task, evidence):
+    body = identity(task)
+    step = task["step"]
+    if step == "windows":
+        body.update(tested=task["sha"], checks=list(WINDOWS_CHECKS))
+    else:
+        files = evidence["files"]
+        require(isinstance(files, dict))
+        required = WEB_INPUTS if step == "mac" else PI_OUTPUTS
+        require(all(name in files and files[name]["size"] > 0 for name in required))
+        for name, item in files.items():
+            safe_name(name)
+            require(
+                name in required or (step == "mac" and name.startswith("central/dist/"))
+            )
+            require(
+                set(item) == {"size", "sha256"}
+                and type(item["size"]) is int
+                and item["size"] >= 0
+                and re.fullmatch("[a-f0-9]{64}", item["sha256"])
+            )
+        body.update(files=files)
+        if step == "arm64":
+            web = task["web"]
+            validate(dict(task, step="mac", id=task["web_id"]), web)
+            tag = evidence["PERECIX_BOOT_TAG"]
+            require(re.fullmatch(":deploy-[a-f0-9]{32}", tag))
+            body.update(
+                PERECIX_BOOT_TAG=tag,
+                web_id=task["web_id"],
+                web_manifest_sha256=web["manifest_sha256"],
+            )
+    require(seal(body) == evidence)
+
+
+def valid_result(task, result):
+    try:
+        require(
+            type(result["code"]) is int
+            and result["code"] == 0
+            and "artifact" not in result
+        )
+        validate(task, result["evidence"])
+        return True
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def checked(path, directory):
+    info = path.lstat()
+    require(
+        not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+    require((stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode))
+    if not directory:
+        require(info.st_nlink == 1)
+    return path
+
+
+def directory(root, parts, create=False):
+    for part in parts:
+        root = root / part
+        if create:
+            root.mkdir(exist_ok=True)
+        checked(root, True)
+    return root
+
+
+def inventory(root, *, hashes=True):
+    checked(root, True)
+    files = {}
+
+    def visit(folder):
+        for path in folder.iterdir():
+            name = path.relative_to(root).as_posix()
+            safe_name(name)
+            if stat.S_ISDIR(path.lstat().st_mode):
+                visit(checked(path, True))
+            else:
+                checked(path, False)
+                files[name] = {
+                    "size": path.stat().st_size,
+                    "sha256": digest(path) if hashes else None,
+                }
+
+    visit(root)
+    return files
+
+
+def copy_files(source, destination, names):
+    checked(source, True)
+    checked(destination, True)
+    for name in names:
+        safe_name(name)
+        *parts, filename = name.split("/")
+        src = checked(directory(source, parts) / filename, False)
+        dst = directory(destination, parts, True) / filename
+        with src.open("rb") as reader, dst.open("xb") as writer:
+            shutil.copyfileobj(reader, writer)
+
+
+def web_names(path):
+    dist = directory(path, ("central", "dist"))
+    return ["central/dist/" + name for name in inventory(dist, hashes=False)] + [
+        WEB_INPUTS[1]
+    ]
+
+
+def record(home, task, path, env):
+    body = identity(task)
+    if task["step"] == "windows":
+        body.update(tested=task["sha"], checks=list(WINDOWS_CHECKS))
+        return seal(body)
+    names = PI_OUTPUTS
+    if task["step"] == "mac":
+        names = web_names(path)
+    else:
+        web = task["web"]
+        verify_checkout(path, web)
+        body.update(
+            PERECIX_BOOT_TAG=env["PERECIX_BOOT_TAG"],
+            web_id=task["web_id"],
+            web_manifest_sha256=web["manifest_sha256"],
+        )
+    cache = directory(home, ("home-cache", task["run_id"]), True)
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        stage = Path(tmp) / "files"
+        stage.mkdir()
+        copy_files(path, stage, names)
+        evidence = seal(dict(body, files=inventory(stage)))
+        validate(task, evidence)
+        stage.rename(cache / task["id"])
+    return evidence
+
+
+def restore(home, task, evidence, path):
+    validate(task, evidence)
+    require(task["step"] != "windows")
+    cache = directory(home, ("home-cache", task["run_id"], task["id"]))
+    require(inventory(cache) == evidence["files"])
+    copy_files(cache, path, evidence["files"])
+    verify_checkout(path, evidence)
+
+
+def verify_checkout(path, evidence):
+    if evidence["step"] == "mac":
+        require(set(web_names(path)) == set(evidence["files"]))
+    for name, item in evidence["files"].items():
+        *parts, filename = name.split("/")
+        file = checked(directory(path, parts) / filename, False)
+        require(file.stat().st_size == item["size"] and digest(file) == item["sha256"])

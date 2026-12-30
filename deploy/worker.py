@@ -18,6 +18,7 @@ from pathlib import Path
 from websockets.sync.client import connect
 
 from .base import HOME, OWNER, PORT, PRODUCTS, clean, parse_version, run, tls
+from . import home_evidence
 from .home import execute_home, home_environment
 from .isolation import capability
 from .network import observe, transient
@@ -87,6 +88,7 @@ def execute(task, host, stop, report):
     if PRODUCTS[repo]["adapter"] == "home":
         if task.get("cache_id") or "command" in task:
             raise ValueError("Invalid Home assignment")
+        home_evidence.identity(task)
         with tempfile.TemporaryDirectory() as root:
             env = home_environment(Path(root))
             return checkout_job(task, host, stop, report, env)
@@ -128,7 +130,13 @@ def checkout_job(task, host, stop, report, home_env=None):
     if stop.is_set():
         return dict(state="cancelled")
     if home_env:
-        return execute_home(task["step"], host, path, home_env, stop, report, invoke)
+        if task["step"] == "arm64":
+            producer = dict(task, step="mac", id=task["web_id"])
+            home_evidence.restore(HOME, producer, task["web"], path)
+        result = execute_home(task["step"], host, path, home_env, stop, report, invoke)
+        if result["state"] == "success":
+            result["evidence"] = home_evidence.record(HOME, task, path, home_env)
+        return result
     bash = (
         str(Path(os.environ.get("ProgramFiles", "")) / "Git/bin/bash.exe")
         if os.name == "nt"
