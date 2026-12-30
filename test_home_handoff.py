@@ -214,3 +214,59 @@ class Handoff(unittest.TestCase):
         ).hexdigest())
         with self.assertRaises(ValueError):
             home_signing.companion(run, changed)
+
+    def test_publication_inputs(self):
+        from deploy.home_publication import asset_size, publication_inputs
+
+        self.deliver()
+        self.sign.update(self.check(), state="success")
+        run = self.run_data
+        run.update(approved=True, branch="main", request_id="release")
+        check = partial(
+            publication_inputs, self.home, self.f.root, run, "mac", self.f.keys
+        )
+        result = check()
+        self.assertEqual(result, check())
+        version = fixture.VERSION
+        self.assertEqual(
+            set(result["assets"]),
+            {
+                "RELEASE.json",
+                "app.tar.gz",
+                "macos-arm64-runtime.tar.gz",
+                "macos-x64-runtime.tar.gz",
+                "windows-x64-runtime.tar.gz",
+                "perecix-home-linux-arm64.json",
+                f"perecix-home-{version}-linux-arm64.update",
+            },
+        )
+        self.assertEqual(result["source"], self.sign["request"])
+        build = run["steps"]["build"]["evidence"]
+        self.assertEqual(
+            result["pending_image"],
+            {
+                "name": f"perecix-home-{version}-linux-arm64.img.gz",
+                "raw": build["files"][ev.IMAGE],
+            },
+        )
+        asset_size(2**31 - 1)
+        for size in (0, True, 2**31, 2**31 + 1):
+            with self.assertRaises(ValueError):
+                asset_size(size)
+        for value in ("99.99.99", "../1.0.0"):
+            with patch.dict(run, version=value), self.assertRaises(ValueError):
+                check()
+        cache = self.home / "home-cache" / run["id"] / build["producer_id"]
+        for path in [
+            *self.folder.iterdir(),
+            cache / "data/controller/app.tar.gz",
+            cache / ev.IMAGE,
+        ]:
+            original = path.read_bytes()
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            with self.assertRaises(ValueError):
+                check()
+            path.write_bytes(original)
+        (self.folder / "RELEASE.json").unlink()
+        with self.assertRaises(ValueError):
+            check()

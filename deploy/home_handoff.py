@@ -40,11 +40,18 @@ def outputs(folder, package, version, payload_size):
 
 
 def handoff(home, root, run, host, trusted_keys):
+    return _verify(home, root, run, host, trusted_keys, publication=False)
+
+
+def _verify(home, root, run, host, trusted_keys, *, publication):
     steps = run["steps"]
     build, sign = steps["build"], steps["sign"]
     ev.require(host == build["where"] == "mac")
     ev.require(run["mode"] == "release" and run["dry"] is False)
-    ev.require(sign["state"] == "waiting" and steps["publish"]["state"] == "waiting")
+    ev.require(
+        sign["state"] == ("success" if publication else "waiting")
+        and steps["publish"]["state"] == "waiting"
+    )
     request = home_signing.request(run)
     ev.require(sign["request"] == request)
     task = Engine.task(run, build)
@@ -73,9 +80,11 @@ def handoff(home, root, run, host, trusted_keys):
         return {"binding": binding}
     ev.require(sign["binding"] == binding)
     output_id = binding["output_id"]
-    store = ev.directory(home, ("home-signing",), True)
-    folder = ev.directory(store, ("outputs",), True) / output_id
+    store = ev.directory(home, ("home-signing",), not publication)
+    folder = ev.directory(store, ("outputs",), not publication) / output_id
     receipt = store / (output_id + ".json")
+    if publication:
+        ev.require(present(folder) and present(receipt))
     payload = cache / contract.PAYLOAD
     if not present(folder):
         ev.require(not present(receipt) and "evidence" not in sign)
@@ -101,6 +110,9 @@ def handoff(home, root, run, host, trusted_keys):
     contract.verify_outputs(folder, trusted_keys, cache, manifest, root=root, **pins)
     ev.require(outputs(*args) == files)
     ev.verify_checkout(root, task["web"])
+    if publication:
+        ev.require(ev.checked(receipt, False).read_bytes() == raw)
+        return json.loads(controller)["downloads"]
     if not present(receipt):
         with receipt.open("xb") as file:
             file.write(raw)
