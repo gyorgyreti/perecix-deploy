@@ -102,7 +102,11 @@ def handle_worker(ws, engine, relay):
         if msg["host"] != host:
             return
         reply = engine.heartbeat(host, msg)
-        if host == "mac" and relay.pending.is_set():
+        if (
+            host == "mac"
+            and relay.pending.is_set()
+            and len(json.dumps(dict(reply, offer_runtime=True)).encode()) <= 65536
+        ):
             reply["offer_runtime"] = True
         ws.send(json.dumps(reply))
 

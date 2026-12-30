@@ -110,8 +110,8 @@ class Handoff(unittest.TestCase):
             shutil.copyfile(path, self.folder / path.name)
 
     def test_owner_wait(self):
-        from deploy.home_sign_worker import waiting
         from deploy.home_handoff import local_exchange
+        from deploy.home_sign_worker import waiting
 
         store = self.home / "home-signing"
         store.mkdir(exist_ok=True)
@@ -129,8 +129,7 @@ class Handoff(unittest.TestCase):
             with self.assertRaises(ValueError):
                 waiting(self.home, task)
 
-    def test_stage_contract(self):
-        from deploy import home_stage as stage
+    def signed_run(self):
         from deploy.engine import plan_specs
 
         done = self.run_data
@@ -163,7 +162,119 @@ class Handoff(unittest.TestCase):
         self.folder = self.folder.with_name(self.sign["binding"]["output_id"])
         self.deliver()
         self.sign.update(self.check(), state="success")
-        publish = steps["publish"]
+        return done
+
+    def test_stage_heartbeat(self):
+        import sqlite3
+        from ssl import DER_cert_to_PEM_cert
+        from unittest.mock import MagicMock
+        from uuid import UUID
+
+        from deploy import cli, home_stage, worker
+
+        run = self.signed_run()
+        db = self.home / "engine.db"
+        engine = Engine(db)
+        engine.data["runs"][run["id"]] = run
+        caps = ["home", "home-stage-v1"]
+        for host in ("mac", "windows"):
+            (self.home / (host + ".crt")).write_text(
+                DER_cert_to_PEM_cert(host.encode())
+            )
+
+        def reconnect():
+            nonlocal engine
+            engine.db.close()
+            engine = Engine(db)
+            return engine.data["runs"][run["id"]]
+
+        self.addCleanup(lambda: engine.db.close())
+
+        def beat(result=None, host="mac", capabilities=caps):
+            ws = MagicMock()
+            ws.request.path = "/"
+            envelope = {"host": host, "os": "test", "capabilities": capabilities}
+            ws.__iter__.return_value = [worker.heartbeat(envelope, result)]
+            relay = MagicMock()
+            relay.pending.is_set.return_value = False
+            ws.socket.getpeercert.return_value = host.encode()
+            with patch.object(cli, "HOME", self.home):
+                cli.handle_worker(ws, engine, relay)
+            raw = ws.send.call_args.args[0]
+            self.assertLessEqual(len(raw.encode()), 65536)
+            return json.loads(raw)
+
+        with (
+            patch.object(worker.sys, "platform", "darwin"),
+            patch.object(worker.subprocess, "run") as probe,
+        ):
+            self.assertFalse(worker.stage_capable("windows", ["home"]))
+            self.assertFalse(worker.stage_capable("mac", []))
+            probe.assert_not_called()
+            self.assertTrue(worker.stage_capable("mac", ["home"]))
+            probe.side_effect = OSError
+            self.assertFalse(worker.stage_capable("mac", ["home"]))
+        self.assertEqual(beat(host="windows"), {})
+        self.assertEqual(beat(capabilities=["home", "home-sign-v1"]), {})
+        self.assertEqual(beat(capabilities=["home-stage-v1"]), {})
+        self.assertNotIn("stage_job", run["steps"]["publish"])
+        with (
+            patch.object(engine, "save", side_effect=sqlite3.OperationalError),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            beat()
+        self.assertNotIn("stage_job", run["steps"]["publish"])
+        job = beat()["task"]
+        key = job["id"]
+        self.assertEqual(UUID(key).hex, key)
+        self.assertEqual(job["step"], "stage_publication")
+        run = reconnect()
+        self.assertEqual(run["steps"]["publish"]["stage_job"], key)
+        self.assertEqual(beat(), {"task": job})
+        running = {"id": key, "state": "running"}
+        self.assertEqual(beat(running), {})
+        result = home_stage.stage(self.home, self.f.root, job, "mac", self.f.keys)
+        self.assertEqual(beat(result, "windows"), {})
+        self.assertEqual(beat(result, capabilities=["home"]), {})
+        self.assertEqual(beat(result | {"id": "0" * 32}), {"ack": "0" * 32})
+        publish = run["steps"]["publish"]
+        self.assertNotIn("stage_result", publish)
+        snapshot = json.dumps(run)
+        ack = {"ack": key}
+        run["state"] = "cancelled"
+        self.assertEqual(beat(running), {"cancel": key})
+        self.assertEqual(beat(result), ack)
+        self.assertNotIn("stage_result", publish)
+        for change in ({"release": "YQ=="}, {"manifest": {}}, {"state": "failed"}):
+            engine.data["runs"][run["id"]] = json.loads(snapshot)
+            self.assertEqual(beat(result | change), ack)
+            failed = reconnect()
+            self.assertEqual(failed["state"], "failed")
+            self.assertNotIn("stage_result", failed["steps"]["publish"])
+        engine.data["runs"][run["id"]] = json.loads(snapshot)
+        with (
+            patch.object(engine, "save", side_effect=sqlite3.OperationalError),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            beat(result)
+        self.assertNotIn(
+            "stage_result", engine.data["runs"][run["id"]]["steps"]["publish"]
+        )
+        self.assertEqual(beat(result | {"log": ""}), ack)
+        saved = reconnect()
+        publish = saved["steps"]["publish"]
+        self.assertEqual(publish["stage_result"], result)
+        self.assertEqual(publish["state"], "waiting")
+        with patch.object(home_stage, "accept") as accept:
+            self.assertEqual(beat(result), ack)
+            self.assertEqual(beat(), {})
+            accept.assert_not_called()
+
+    def test_stage_contract(self):
+        from deploy import home_stage as stage
+
+        done = self.signed_run()
+        publish = done["steps"]["publish"]
         logical_id = publish["id"]
         for invalid in (None, "A" * 32, "a" * 31, logical_id, self.sign["id"]):
             publish["stage_job"] = invalid

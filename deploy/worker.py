@@ -281,11 +281,35 @@ def heartbeat(envelope, result):
     return message
 
 
+def stage_capable(host, caps):
+    if host != "mac" or "home" not in caps or sys.platform != "darwin":
+        return False
+    try:
+        # The isolated child uses the worker interpreter, not the build launcher.
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey",
+            ],
+            check=True,
+            timeout=5,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def worker(address, listen=False):
     host = {"darwin": "mac", "win32": "windows"}[sys.platform]
     caps = capabilities(host) + [capability(host), "resume-handoff-v1"]
     if host == "mac" and "home" in caps:
         caps.append("home-sign-v1")
+    if stage_capable(host, caps):
+        caps.append("home-stage-v1")
     envelope = {"host": host, "os": platform.platform(), "capabilities": caps}
     spool = HOME / "spool"
     spool.mkdir(exist_ok=True)

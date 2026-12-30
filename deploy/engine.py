@@ -532,6 +532,66 @@ class Engine:
             )
         }
 
+    def _home_stage(self, run, host, msg):
+        from . import home_stage
+
+        publish = run["steps"].get("publish", {})
+        job = publish.get("stage_job")
+        result = msg.get("result")
+        if result and (not job or job != result["id"]):
+            return None
+        if host != "mac" or msg.get("host", host) != host:
+            return {} if result else None
+        if run["state"] != "running" or run.get("blocker") != "awaiting_publication":
+            if result and result.get("state") == "running":
+                return {"cancel": job}
+            return None
+        if "stage_result" in publish:
+            return None  # The shared ACK path drains duplicate spool entries.
+        caps = msg["capabilities"]
+        if not isinstance(caps, list) or not all(
+            cap in caps for cap in ("home", "home-stage-v1")
+        ):
+            return {} if result else None
+        if not result:
+            home_stage.bounded(msg)
+            if "stage_job" not in publish:
+                publish["stage_job"] = uid()
+                try:
+                    self.save()
+                except sqlite3.Error:
+                    publish.pop("stage_job")
+                    raise
+            try:
+                task = home_stage.assignment(run)
+            except (KeyError, TypeError, ValueError):
+                home_block(run, publish, "invalid_staging_task")
+                self.notify()
+                return {}
+            return {"task": task}
+        if result.get("state") == "running":
+            return {}
+        try:
+            home_stage.bounded(msg)
+            manifest, _ = home_stage.accept(run, result, host)
+        except (KeyError, TypeError, ValueError):
+            home_block(run, publish, "invalid_staging_result")
+        else:
+            # Keep the canonical base64 wire representation in the JSON store.
+            publish["stage_result"] = {
+                "id": job,
+                "state": "success",
+                "code": 0,
+                "manifest": manifest,
+                "release": result["release"],
+            }
+        try:
+            self.notify()
+        except sqlite3.Error:
+            publish.pop("stage_result", None)
+            raise
+        return {"ack": job}
+
     def heartbeat(self, h, msg):
         with self.lock:
             if h == "github":
@@ -553,7 +613,12 @@ class Engine:
                         self.save()
             # A poll is a separate spool job. The logical stage waits across polls.
             for r in runs:
-                if r["repo"] != "perecix-home" or r["state"] != "running":
+                if r["repo"] != "perecix-home":
+                    continue
+                reply = self._home_stage(r, h, msg)
+                if reply is not None:
+                    return reply
+                if r["state"] != "running":
                     continue
                 sign = r["steps"].get("sign", {})
                 if sign.get("state") != "waiting" or "request" not in sign:
