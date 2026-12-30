@@ -8,7 +8,15 @@ import stat
 import tempfile
 from pathlib import Path
 
-from .home import BUILD_FILES, BUILD_PARTS, PI_OUTPUTS, WEB_INPUTS, WINDOWS_CHECKS
+from .home import (
+    BUILD_FILES,
+    BUILD_PARTS,
+    IMAGE,
+    MIGRATIONS,
+    PI_OUTPUTS,
+    WEB_INPUTS,
+    WINDOWS_CHECKS,
+)
 from .packages import digest
 
 KINDS = {
@@ -16,6 +24,8 @@ KINDS = {
     "mac": ("mac", "web-dist"),
     "arm64": ("linux-arm64", "pi-payload"),
     "build": ("multi", "unsigned-build"),
+    "integration": ("mac", "simulated-gui"),
+    "update": ("linux-arm64", "synthetic-rollback"),
 }
 
 
@@ -66,6 +76,7 @@ def build_origin(task, files):
     validate(dict(task, step="arm64", id=task["payload_id"]), payload)
     require(all(files[name] == payload["files"][name] for name in PI_OUTPUTS))
     return {
+        "image_requires_packaging": files[IMAGE]["size"] >= 2**31,
         "payload_id": task["payload_id"],
         "payload_manifest_sha256": payload["manifest_sha256"],
         "PERECIX_BOOT_TAG": payload["PERECIX_BOOT_TAG"],
@@ -76,10 +87,58 @@ def build_origin(task, files):
     }
 
 
+def trial_origin(task):
+    build = task["build"]
+    require(task["batch"] == task["build_id"])
+    validate(dict(task, step="build", id=task["build_id"]), build)
+    result = {
+        "build_id": task["build_id"],
+        "build_manifest_sha256": build["manifest_sha256"],
+        "web_manifest_sha256": task["web"]["manifest_sha256"],
+    }
+    if task["step"] == "integration":
+        validate(dict(task, step="windows", id=task["windows_id"]), task["windows"])
+        result.update(
+            windows_id=task["windows_id"],
+            windows_manifest_sha256=task["windows"]["manifest_sha256"],
+            checks=[
+                "tests/e2e_smoke.py --headless",
+                "tests/e2e_devtool.py --headless --isolated",
+            ],
+        )
+    else:
+        result.update(
+            image_sha256=build["files"][IMAGE]["sha256"],
+            trial_id=task["id"],
+            checks=[*MIGRATIONS, "synthetic-good-crash-silent-power-cuts"],
+        )
+    return result
+
+
+def prepare_trial(home, task, path, env, runner):
+    trial_origin(task)
+    cache = verified_cache(
+        home, dict(task, step="build", id=task["build_id"]), task["build"]
+    )
+    if task["step"] == "update":
+        boot = directory(path, ("data", "boot"), True)
+        files = {Path(n).name: task["build"]["files"][n] for n in (IMAGE, *PI_OUTPUTS)}
+        with (boot / "trial.json").open("x") as stream:
+            json.dump(files, stream)
+        env.update(
+            HOME_VM=runner,
+            HOME_INPUTS=str(cache / "data/boot"),
+            HOME_TRIAL=task["id"],
+            PERECIX_BOOT_TAG=task["build"]["PERECIX_BOOT_TAG"],
+        )
+
+
 def validate(task, evidence):
     body = identity(task)
     step = task["step"]
-    if step == "windows":
+    if step in ("integration", "update"):
+        body.update(trial_origin(task))
+    elif step == "windows":
         body.update(tested=task["sha"], checks=list(WINDOWS_CHECKS))
     else:
         files = evidence["files"]
@@ -89,7 +148,11 @@ def validate(task, evidence):
         for name, item in files.items():
             safe_name(name)
             require(
-                name in required or (step == "mac" and name.startswith("central/dist/"))
+                name in required
+                or (
+                    step == "mac"
+                    and name.startswith(("central/dist/", "edge/frontend/dist/"))
+                )
             )
             require(
                 set(item) == {"size", "sha256"}
@@ -180,14 +243,19 @@ def copy_files(source, destination, names):
 
 
 def web_names(path):
-    dist = directory(path, ("central", "dist"))
-    return ["central/dist/" + name for name in inventory(dist, hashes=False)] + [
-        WEB_INPUTS[1]
-    ]
+    names = [WEB_INPUTS[1]]
+    for prefix in ("central/dist", "edge/frontend/dist"):
+        dist = directory(path, prefix.split("/"))
+        names.extend(prefix + "/" + n for n in inventory(dist, hashes=False))
+    return names
 
 
 def record(home, task, path, env):
     body = identity(task)
+    if task["step"] in ("integration", "update"):
+        if task["step"] == "integration":
+            verify_checkout(path, task["web"])
+        return seal(dict(body, **trial_origin(task)))
     if task["step"] == "windows":
         body.update(tested=task["sha"], checks=list(WINDOWS_CHECKS))
         return seal(body)
@@ -211,7 +279,13 @@ def record(home, task, path, env):
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         stage = Path(tmp) / "files"
         stage.mkdir()
-        copy_files(path, stage, names)
+        copy_files(path, stage, [name for name in names if name != IMAGE])
+        if IMAGE in names:
+            # Same filesystem only. Preserve holes and avoid a second raw image.
+            source = checked(
+                directory(path, ("data", "boot")) / Path(IMAGE).name, False
+            )
+            source.rename(stage / IMAGE)
         files = inventory(stage)
         if task["step"] == "build":
             body.update(build_origin(task, files))
@@ -223,13 +297,18 @@ def record(home, task, path, env):
     return evidence
 
 
-def restore(home, task, evidence, path):
+def verified_cache(home, task, evidence):
     validate(task, evidence)
     require(task["step"] != "windows")
     cache = directory(home, ("home-cache", task["run_id"], task["id"]))
     pin = checked(cache.with_suffix(".sha256"), False)
     require(pin.read_text() == evidence["manifest_sha256"])
     require(inventory(cache) == evidence["files"])
+    return cache
+
+
+def restore(home, task, evidence, path):
+    cache = verified_cache(home, task, evidence)
     copy_files(cache, path, evidence["files"])
     verify_checkout(path, evidence)
 

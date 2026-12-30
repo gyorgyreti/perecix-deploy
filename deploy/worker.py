@@ -19,7 +19,7 @@ from websockets.sync.client import connect
 
 from .base import HOME, OWNER, PORT, PRODUCTS, clean, parse_version, run, tls
 from . import home_evidence
-from .home import execute_home, home_environment
+from .home import execute_home, home_environment, trial_runner
 from .isolation import capability
 from .network import observe, transient
 from .packages import execute_packages, resume_handoff
@@ -89,6 +89,21 @@ def execute(task, host, stop, report):
         if task.get("cache_id") or "command" in task:
             raise ValueError("Invalid Home assignment")
         home_evidence.identity(task)
+        if task["step"] in ("mac", "integration"):
+            from .profiles import chrome_path
+
+            if not chrome_path(host).is_file():
+                return {
+                    "state": "infra",
+                    "code": -1,
+                    "log": "Missing Google Chrome channel",
+                }
+        if task["step"] == "update" and not trial_runner():
+            return {
+                "state": "infra",
+                "code": -1,
+                "log": "Missing disposable ARM64 kernel isolation",
+            }
         with tempfile.TemporaryDirectory() as root:
             env = home_environment(Path(root))
             return checkout_job(task, host, stop, report, env)
@@ -130,7 +145,9 @@ def checkout_job(task, host, stop, report, home_env=None):
     if stop.is_set():
         return dict(state="cancelled")
     if home_env:
-        if task["step"] in ("arm64", "build"):
+        if task["step"] in ("integration", "update"):
+            home_evidence.prepare_trial(HOME, task, path, home_env, trial_runner())
+        if task["step"] in ("arm64", "build", "integration"):
             producer = dict(task, step="mac", id=task["web_id"])
             home_evidence.restore(HOME, producer, task["web"], path)
         if task["step"] == "build":

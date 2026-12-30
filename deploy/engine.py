@@ -371,6 +371,9 @@ class Engine:
                     return {}
                 if r["state"] == "cancelled":
                     state = "cancelled"
+                elif state == "infra" and r["repo"] == "perecix-home":
+                    s["reason"] = "missing_infrastructure"
+                    state = "failed"
                 elif state == "infra":
                     excluded = s.setdefault("excluded", [])
                     excluded.append(h)
@@ -441,6 +444,8 @@ class Engine:
                 if result.get("guest_failed"):
                     s.update(guest_failed=True, uncertain=True)
                 finish(s, state, code=result.get("code"))
+                if r["repo"] == "perecix-home" and state == "failed":
+                    r.update(state="failed", end=time.time())
                 self.save()
                 return {"ack": s["id"]}
             if result:
@@ -494,10 +499,16 @@ class Engine:
 
         if r["repo"] == "perecix-home":
             task["run_id"] = r["id"]
-            if s["step"] in ("arm64", "build"):
+            if s["step"] in ("arm64", "build", "integration", "update"):
                 mac = r["steps"]["mac"]
                 task.update(web_id=mac["id"], web=mac.get("evidence"))
-            if s["step"] == "build":
+            if s["step"] in ("integration", "update"):
+                build = r["steps"]["build"]
+                task.update(build_id=build["id"], build=build.get("evidence"))
+                if s["step"] == "integration":
+                    win = r["steps"]["windows"]
+                    task.update(windows_id=win["id"], windows=win.get("evidence"))
+            if s["step"] in ("build", "integration", "update"):
                 arm = r["steps"]["arm64"]
                 task.update(payload_id=arm["id"], payload=arm.get("evidence"))
         return task

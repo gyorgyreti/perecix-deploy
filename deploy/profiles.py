@@ -12,6 +12,7 @@ from .home import (
     arm_docker,
     home_environment,
     home_tools,
+    trial_runner,
 )
 
 HOSTS = ("windows", "mac")
@@ -126,10 +127,22 @@ PRODUCTS = {
                 "outputs": list(BUILD_PARTS),
                 "required": True,
             },
-            "integration": planned_stage(
-                "isolated", "simulated-integration-gui", "windows", "build"
-            ),
-            "update": planned_stage("isolated", "migration-update-rollback", "build"),
+            "integration": {
+                "hosts": ["mac"],
+                "script": "simulated-integration-gui",
+                "needs": ["windows", "build"],
+                "files": [],
+                "outputs": [],
+                "required": True,
+            },
+            "update": {
+                "hosts": ["mac"],
+                "script": "migration-update-rollback",
+                "needs": ["build"],
+                "files": [],
+                "outputs": [],
+                "required": True,
+            },
             "sign": planned_stage("local", "ed25519", "integration", "update"),
             "publish": planned_stage("github", "github-release", "sign"),
         },
@@ -161,6 +174,10 @@ def build_root():
 def capabilities(host):
     caps = ["home"] if home_tools(host) else []
     if host == "mac" and "home" in caps:
+        if chrome_path(host).is_file():
+            caps.append("home-chrome")
+        if trial_runner():
+            caps.append("home-disposable-arm64")
         with tempfile.TemporaryDirectory() as root_dir:
             if arm_docker(home_environment(Path(root_dir))):
                 caps.append("home-arm64")
@@ -204,6 +221,9 @@ def chrome_path(host):
 
 def capable(repo, k, w):
     caps = w.get("capabilities", [])
+    if repo == "perecix-home" and k in ("mac", "integration", "update"):
+        required = "home-disposable-arm64" if k == "update" else "home-chrome"
+        return "home" in caps and required in caps
     if repo == "perecix-home" and k in ("arm64", "build"):
         return "home" in caps and "home-arm64" in caps
     return repo.removeprefix("perecix-") in caps and (

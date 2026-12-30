@@ -45,6 +45,9 @@ class HomeWorker(unittest.TestCase):
             step="windows",
         )
 
+        self.enterContext(
+            patch("deploy.profiles.chrome_path", return_value=self.root / "VERSION")
+        )
         self.actual_invoke = worker.invoke
         self.wrong_head = False
         self.inputs = ()
@@ -94,7 +97,7 @@ class HomeWorker(unittest.TestCase):
             self.assertFalse(Path(env["HOME"]).exists())
             self.assertFalse({"GH_TOKEN", "PYTHONPATH", "HOME_API_KEY"} & env.keys())
             self.assertIn(
-                "tests.test_updates" if host == "windows" else "tests/e2e_smoke.py",
+                "tests.test_updates" if host == "windows" else "build",
                 command,
             )
             if host == "mac":
@@ -147,7 +150,7 @@ class HomeWorker(unittest.TestCase):
         self.assertFalse(Path(self.invoke.call_args.args[2]["HOME"]).exists())
 
     def test_failure(self):
-        self.invoke.return_value = dict(state="failed", code=9)
+        self.invoke.return_value = {"state": "failed", "code": 9}
         self.assertEqual(self.job(), self.invoke.return_value)
         self.invoke.assert_called_once()
 
@@ -162,7 +165,7 @@ class HomeWorker(unittest.TestCase):
         ):
             caps = capabilities("windows")
             self.assertEqual(caps, ["home"])
-            self.assertEqual(capabilities("mac"), [])
+            self.assertNotIn("home-arm64", capabilities("mac"))
             workers = {"windows": dict(seen=time.time(), capabilities=caps)}
             self.assertEqual(route("perecix-home", "windows", workers, None), "windows")
             self.assertIsNone(route("perecix-home", "mac", workers, None))
@@ -235,7 +238,7 @@ class HomeWorker(unittest.TestCase):
         from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
 
-        asset = "central/dist/assets/main.js"
+        asset = "edge/frontend/dist/assets/main.js"
 
         def simulate(command, path, env, stop, report):
             if command[-1] == "build":
@@ -262,7 +265,7 @@ class HomeWorker(unittest.TestCase):
         run_data = new_run(self.task, {"local_only": True})
         engine = Engine(db)
         engine.data["runs"][run_data["id"]] = run_data
-        msg = {"os": "fixture", "capabilities": ["home", "home-arm64"]}
+        msg = {"os": "fixture", "capabilities": ["home", "home-arm64", "home-chrome"]}
         for host, step in (("windows", "windows"), ("mac", "mac"), ("mac", "arm64")):
             task = engine.heartbeat(host, msg)["task"]
             self.assertEqual(task["step"], step)
@@ -345,6 +348,10 @@ class HomeWorker(unittest.TestCase):
         proof = result["evidence"]
         self.assertTrue(valid_result(build, result))
         self.assertEqual(set(proof["files"]), set(BUILD_FILES))
+        self.assertFalse(proof["image_requires_packaging"])
+        self.assertFalse(
+            any("--quick" in c.args[0] for c in self.invoke.call_args_list)
+        )
         self.assertEqual(proof["payload_manifest_sha256"], evidence["manifest_sha256"])
         self.assertEqual(len(proof["packages"]), 6)
         unsigned = dict(proof)
@@ -370,6 +377,70 @@ class HomeWorker(unittest.TestCase):
         self.assertEqual(
             engine.data["runs"][run_data["id"]]["steps"]["build"]["evidence"], proof
         )
+        self.invoke.reset_mock()
+        gui = engine.heartbeat("mac", msg)["task"]
+        self.assertEqual(gui["step"], "integration")
+        result = self.job("mac", **gui)
+        self.assertTrue(valid_result(gui, result))
+        self.assertFalse(valid_result(dict(gui, build_id="0" * 32), result))
+        commands = [c.args[0] for c in self.invoke.call_args_list]
+        self.assertEqual(
+            [cmd[1:] for cmd in commands[-3:]],
+            [
+                ["ci"],
+                ["tests/e2e_smoke.py", "--headless"],
+                ["tests/e2e_devtool.py", "--headless", "--isolated"],
+            ],
+        )
+        self.assertEqual(
+            (self.invoke.call_args.args[1] / asset).read_bytes(), b"bundle"
+        )
+        engine.heartbeat("mac", dict(msg, result=dict(result, id=gui["id"])))
+        self.assertNotIn("task", engine.heartbeat("mac", msg))
+        msg["capabilities"].append("home-disposable-arm64")
+        update = engine.heartbeat("mac", msg)["task"]
+        self.assertEqual(update["step"], "update")
+        with patch("deploy.worker.trial_runner", return_value=None):
+            self.assertEqual(self.job("mac", **update)["state"], "infra")
+        self.invoke.reset_mock()
+        with patch("deploy.worker.trial_runner", return_value="fixture-vm"):
+            result = self.job("mac", **update)
+        self.assertTrue(valid_result(update, result))
+        command, checkout, env, *_ = self.invoke.call_args.args
+        self.assertEqual(
+            command,
+            [
+                "fixture-vm",
+                "--inputs",
+                env["HOME_INPUTS"],
+                "--workshop",
+                proof["PERECIX_BOOT_TAG"],
+                "--",
+                "python3",
+                "-m",
+                "tools.boot_env",
+                "update",
+                "--trial-id",
+                update["id"],
+                "--manifest",
+                "data/boot/trial.json",
+            ],
+        )
+        self.assertFalse((checkout / "data/boot/perecix-home.img").exists())
+        self.assertEqual(
+            self.invoke.call_args_list[-2].args[0][1:],
+            ["-m", "unittest", "tests.test_migration", "tests.test_boot_migration"],
+        )
+        self.assertFalse(valid_result(dict(update, sha="0" * 40), result))
+        engine.heartbeat("mac", dict(msg, result=dict(result, id=update["id"])))
+        engine.db.close()
+        engine = Engine(db)
+        saved = engine.data["runs"][run_data["id"]]["steps"]
+        for stage in ("integration", "update"):
+            self.assertEqual(
+                saved[stage]["evidence"]["build_manifest_sha256"],
+                proof["manifest_sha256"],
+            )
         engine.db.close()
         destination = self.root / "unsigned"
         destination.mkdir()
@@ -381,7 +452,7 @@ class HomeWorker(unittest.TestCase):
     def test_cache_integrity(self):
         from deploy.home_evidence import restore, seal
 
-        asset = "central/dist/assets/main.js"
+        asset = "edge/frontend/dist/assets/main.js"
         self.inputs = (*WEB_INPUTS, asset)
         task = dict(self.task, step="mac")
         evidence = self.job("mac", **task)["evidence"]
@@ -426,8 +497,35 @@ class HomeWorker(unittest.TestCase):
         with patch.object(Path, "lstat", symlink_info), self.assertRaises(ValueError):
             restore(self.root, task, evidence, target)
 
+    def test_missing_chrome(self):
+        with patch("deploy.profiles.chrome_path", return_value=self.root / "missing"):
+            self.assertEqual(self.job("mac", step="integration")["state"], "infra")
+        self.invoke.assert_not_called()
+
+    def test_gui_stop(self):
+        from deploy.home import execute_home
+
+        seen = []
+
+        def fail(command, *args):
+            seen.append(command)
+            if "tests/e2e_smoke.py" in command:
+                return {"state": "failed", "code": 9}
+
+        result = execute_home(
+            "integration",
+            "mac",
+            self.root,
+            home_environment(self.root),
+            threading.Event(),
+            Mock(),
+            fail,
+        )
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(seen[-1][1:], ["tests/e2e_smoke.py", "--headless"])
+
     def test_incomplete_web(self):
-        for i, inputs in enumerate((WEB_INPUTS[:1], WEB_INPUTS[1:])):
+        for i, inputs in enumerate((WEB_INPUTS[:2], WEB_INPUTS[1:])):
             self.inputs = inputs
             with self.assertRaises((ValueError, FileNotFoundError)):
                 self.job("mac", step="mac", id=str(i) * 32)
@@ -449,3 +547,8 @@ class HomeWorker(unittest.TestCase):
         }
         engine.heartbeat("windows", dict(msg, result=result))
         self.assertEqual(data["steps"]["windows"]["state"], "failed")
+        self.assertEqual(data["state"], "failed")
+        self.assertNotIn(
+            "task",
+            engine.heartbeat("mac", dict(msg, capabilities=["home", "home-chrome"])),
+        )

@@ -79,7 +79,53 @@ WINDOWS_CHECKS = (
     "tests.test_updates",
     "tests.test_release_signature",
 )
-WEB_INPUTS = ("central/dist/index.html", "boot/wifi/page/dist/index.html")
+WEB_INPUTS = (
+    "central/dist/index.html",
+    "boot/wifi/page/dist/index.html",
+    "edge/frontend/dist/index.html",
+)
+IMAGE = "data/boot/perecix-home.img"
+MIGRATIONS = ("tests.test_migration", "tests.test_boot_migration")
+
+
+def trial_runner():
+    # Only a provisioned disposable VM provider may implement this interface.
+    runner = Path("/usr/local/libexec/perecix-disposable-arm64")
+    if runner.is_file() and not runner.is_symlink() and os.access(runner, os.X_OK):
+        info = runner.stat()
+        if info.st_uid == 0 and not info.st_mode & 0o022:
+            return str(runner)
+
+
+def trial_commands(step, python, env, npm):
+    if step == "integration":
+        return [
+            [npm, "ci"],
+            [python, "tests/e2e_smoke.py", "--headless"],
+            [python, "tests/e2e_devtool.py", "--headless", "--isolated"],
+        ]
+    env["PYTHONPATH"] = "tests"
+    return [
+        [python, "-m", "unittest", *MIGRATIONS],
+        [
+            env["HOME_VM"],
+            "--inputs",
+            env["HOME_INPUTS"],
+            "--workshop",
+            env["PERECIX_BOOT_TAG"],
+            "--",
+            "python3",
+            "-m",
+            "tools.boot_env",
+            "update",
+            "--trial-id",
+            env["HOME_TRIAL"],
+            "--manifest",
+            "data/boot/trial.json",
+        ],
+    ]
+
+
 PI_OUTPUTS = ("data/boot/payload.tar.gz", "data/boot/payload.json")
 
 
@@ -93,7 +139,7 @@ BUILD_PARTS = {
         )
         for target in RUNTIMES
     },
-    "pi-image": ("linux-arm64", ["data/boot/perecix-home.img"]),
+    "pi-image": ("linux-arm64", [IMAGE]),
     "pi-update-inputs": ("linux-arm64", list(PI_OUTPUTS)),
 }
 BUILD_FILES = tuple(name for _, files in BUILD_PARTS.values() for name in files)
@@ -167,13 +213,18 @@ def execute_home(step, host, path, env, stop, report, invoke):
         ("mac", "mac"),
         ("arm64", "mac"),
         ("build", "mac"),
+        ("integration", "mac"),
+        ("update", "mac"),
     ):
         raise ValueError("Invalid Home stage")
     tools = home_tools(host)
     if not tools:
         return dict(state="infra", code=-1, log="Home tools unavailable")
     launcher, npm = tools
-    if step == "build":
+    if step in ("integration", "update"):
+        commands, python = prepare(False, env, launcher)
+        commands.extend(trial_commands(step, python, env, npm))
+    elif step == "build":
         if not arm_docker(env):
             return {"state": "infra", "code": -1, "log": "Missing ARM64 Docker"}
         commands, python = prepare(False, env, launcher)
@@ -244,15 +295,6 @@ def check_commands(step, env, launcher, npm):
                     for app in ("central", "devtool")
                 ],
                 [npm, "run", "build"],
-                [python, "-m", "playwright", "install", "chromium"],
-                [
-                    python,
-                    "tests/e2e_smoke.py",
-                    "--quick",
-                    "--headless",
-                    "--models",
-                    "API",
-                ],
             ]
         )
     return commands
