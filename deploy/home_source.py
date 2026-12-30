@@ -1,19 +1,56 @@
 """Controller-only evidence for the four independent Home workflows."""
 
+import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import quote
 
 from .base import OWNER
 from .home_evidence import SOURCE_CHECKS, identity, require, seal
 
-# Disabled until push-trigger isolation has been verified. Tests inject a fake API.
-source_api = None
 PATH = ".github/workflows/source.yml"
+CI = ".github/workflows/ci.yml"
 PINS = {
+    CI: "e3ad09403c6d6076c0ca937647de36250afe0c1c",
     PATH: "0b949a45a143ff1ffeac2f69113be010e89fa367",
     ".github/verify_source.py": "a7eb94a274232812a3c7dd9f52e2142e509f25b4",
 }
 WORKFLOW = "actions/workflows/source.yml"
+
+
+@dataclass(frozen=True)
+class SourceAccess:
+    """Controller-only approval. Never deserialize from a run or worker."""
+
+    request: Callable
+    main: str
+    candidate: str
+
+    def verify_main(self, repo):
+        head = self.request(repo, "git/ref/heads/main")
+        require(
+            head["ref"] == "refs/heads/main"
+            and head["object"]["type"] == "commit"
+            and head["object"]["sha"] == self.main
+        )
+
+    def authorize(self, repo, sha):
+        require(
+            repo == "perecix-home"
+            and sha == self.candidate
+            and re.fullmatch("[0-9a-f]{40}", sha)
+            and re.fullmatch("[0-9a-f]{40}", self.main)
+        )
+        # Anonymous public reads cannot establish authenticated push access.
+        metadata = self.request(repo, "")
+        require(
+            metadata["full_name"] == OWNER + "/" + repo
+            and metadata["default_branch"] == "main"
+            and metadata["permissions"]["push"] is True
+        )
+        self.verify_main(repo)
+        return self.request
 
 
 def required_steps(key):
@@ -141,12 +178,13 @@ def windows_receipt(r, s):
 def reconcile(engine, r, s, record, submit):
     from .engine import advance, finish
 
-    api = source_api
-    require(api is not None)
+    access = engine.source_api
+    require(isinstance(access, SourceAccess))
     repo = r["repo"]
     inputs, ref, title = contract(r, s)
     full = "refs/heads/" + ref
     sha = r["sha"]
+    api = access.authorize(repo, sha)
 
     def get(path):
         return api(repo, path)
@@ -192,7 +230,7 @@ def reconcile(engine, r, s, record, submit):
     if not s.get("intent") or s["dispatch_phase"] == "creating_ref":
         require(active())
         for path, pin in PINS.items():
-            for revision in ("main", sha):
+            for revision in (access.main, sha):
                 blob = get(f"contents/{path}?ref={revision}")
                 require(
                     blob["type"] == "file"
@@ -222,6 +260,7 @@ def reconcile(engine, r, s, record, submit):
                     dispatch_phase="creating_ref",
                     blocker=None,
                 )
+            access.verify_main(repo)
             try:
                 api(repo, "git/refs", "POST", ref=full, sha=sha)
             except (OSError, RuntimeError) as exc:
@@ -234,6 +273,7 @@ def reconcile(engine, r, s, record, submit):
     verify_ref()
     if s["dispatch_phase"] == "creating_ref":
         require(not history() and active())
+        access.verify_main(repo)
         try:
             submit(api, "source", ref, {f"inputs[{k}]": v for k, v in inputs.items()})
         except (OSError, RuntimeError) as exc:

@@ -335,7 +335,8 @@ def mark_published(product, tag):
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, *, source_api=None):
+        self.source_api = source_api
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute(
@@ -1294,7 +1295,7 @@ class Engine:
             for r in self.data["runs"].values():
                 if r["repo"] == "perecix-home":
                     advance(r, self.workers)
-                    if home_source.source_api is not None:
+                    if self.source_api is not None:
                         for k, s in r["steps"].items():
                             if k not in SOURCE_CHECKS:
                                 continue

@@ -12,14 +12,16 @@ class Source(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "state"
-        self.engine = Engine(self.db)
+        self.engine = Engine(self.db, source_api=self.access())
         self.addCleanup(lambda: self.engine.db.close())
-        self.enterContext(patch.object(source, "source_api", self.api))
         thread = self.enterContext(patch("deploy.engine.threading.Thread"))
         thread.side_effect = lambda target, args, daemon: type(
             "Inline", (), {"start": lambda _: target(*args)}
         )()
         self.reset()
+
+    def access(self, request=None):
+        return source.SourceAccess(request or self.api, "a" * 40, "b" * 40)
 
     def reset(self, key="python311", mode="ci"):
         self.r = new_run(
@@ -105,6 +107,17 @@ class Source(unittest.TestCase):
             if self.lose == path:
                 raise TimeoutError()
             return {}
+        if path == "":
+            return {
+                "full_name": "gyorgyreti/perecix-home",
+                "default_branch": "main",
+                "permissions": {"push": True},
+            }
+        if path == "git/ref/heads/main":
+            return {
+                "ref": "refs/heads/main",
+                "object": {"type": "commit", "sha": "a" * 40},
+            }
         if path == source.WORKFLOW:
             return {"id": 7, "path": source.PATH, "state": "active"}
         if path.startswith("contents/"):
@@ -145,7 +158,7 @@ class Source(unittest.TestCase):
             self.lose = path
             self.tick()
             self.engine.db.close()
-            self.engine = Engine(self.db)
+            self.engine = Engine(self.db, source_api=self.access())
             self.r = self.engine.data["runs"][self.r["id"]]
             self.s = self.r["steps"]["python311"]
             self.tick()
@@ -191,8 +204,44 @@ class Source(unittest.TestCase):
             self.assertEqual(len(self.posts), 2)
             self.assertNotIn("proof", self.s)
 
+    def test_main_moves_after_ref(self):
+        def request(repo, path, method="GET", **fields):
+            data = self.api(repo, path, method, **fields)
+            if path == "git/ref/heads/main" and self.posts:
+                data["object"]["sha"] = "c" * 40
+            return data
+
+        self.engine.source_api = self.access(request)
+        self.tick()
+        self.assertEqual(self.posts, ["git/refs"])
+        self.assertEqual(self.r["state"], "failed")
+
+    def test_activation(self):
+        for fault in ("repo", "push", "main", "candidate", "source", "ci"):
+            self.reset()
+
+            def request(repo, path, method="GET", fault=fault, **fields):
+                data = self.api(repo, path, method, **fields)
+                if not path and fault == "repo":
+                    data["full_name"] = "other/perecix-home"
+                if not path and fault == "push":
+                    data["permissions"]["push"] = False
+                if path == "git/ref/heads/main" and fault == "main":
+                    data["object"]["sha"] = "c" * 40
+                if path.startswith(f"contents/.github/workflows/{fault}.yml?"):
+                    data["sha"] = "c" * 40
+                return data
+
+            candidate = "c" if fault == "candidate" else "b"
+            self.engine.source_api = source.SourceAccess(
+                request, "a" * 40, candidate * 40
+            )
+            self.tick()
+            self.assertEqual(self.r["state"], "failed", fault)
+            self.assertFalse(self.posts)
+
     def test_pins(self):
-        for rev in ("main", self.r["sha"]):
+        for rev in ("a" * 40, self.r["sha"]):
             self.reset()
             self.change = rev
             self.tick()
@@ -254,7 +303,7 @@ class Source(unittest.TestCase):
                 )
             return self.api(repo, path, method, **fields)
 
-        with patch.object(source, "source_api", returning):
+        with patch.object(self.engine, "source_api", self.access(returning)):
             self.tick()
         self.assertFalse(self.posts)
         self.assertEqual(self.s["where"], "mac")
@@ -268,7 +317,7 @@ class Source(unittest.TestCase):
 
     def test_no_live_api(self):
         with (
-            patch.object(source, "source_api", None),
+            patch.object(self.engine, "source_api", None),
             patch("deploy.github.api") as api,
         ):
             self.tick()
@@ -338,7 +387,7 @@ class Source(unittest.TestCase):
                 task = self.engine.heartbeat("mac", msg)["task"]
 
         self.engine.db.close()
-        self.engine = Engine(self.db)
+        self.engine = Engine(self.db, source_api=self.access())
         r = self.engine.data["runs"][self.r["id"]]
         win = r["steps"]["windows"]
         gui = self.engine.heartbeat("mac", msg)["task"]
