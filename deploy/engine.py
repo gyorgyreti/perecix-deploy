@@ -415,7 +415,7 @@ class Engine:
                             self.save()
                             return {"ack": result["id"]}
                 elif state == "success" and r["repo"] == "perecix-home":
-                    if valid_result(self.task(r, s), result):
+                    if valid_result(self.task(r, s), result, h):
                         s["evidence"] = result["evidence"]
                     else:
                         state = "failed"

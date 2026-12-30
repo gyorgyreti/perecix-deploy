@@ -18,7 +18,7 @@ from pathlib import Path
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
-from . import home_evidence, runtime_transfer
+from . import home_evidence, home_linux, runtime_transfer
 from .base import HOME, OWNER, PORT, PRODUCTS, clean, parse_version, run, tls
 from .home import execute_home, home_environment, trial_runner
 from .isolation import capability
@@ -107,16 +107,22 @@ def execute(task, host, stop, report):
             }
         with tempfile.TemporaryDirectory() as root:
             env = home_environment(Path(root))
+            if task["step"] in home_linux.PYTHONS:
+                try:
+                    runner = home_linux.probe(host, task["step"], env)
+                except home_linux.Unavailable as error:
+                    return {"state": "infra", "code": -1, "log": str(error)}
+                return checkout_job(task, host, stop, report, env, runner)
             return checkout_job(task, host, stop, report, env)
     return checkout_job(task, host, stop, report)
 
 
-def checkout_job(task, host, stop, report, home_env=None):
+def checkout_job(task, host, stop, report, home_env=None, runner=None):
     repo, sha = task["repo"], task["sha"]
     git = partial(run, env=home_env) if home_env else run
     if task.get("cache_id"):
         return resume_handoff(task, host, stop, report)
-    path = HOME / "work" / task["id"]
+    path = (Path(home_env["HOME"]) if runner else HOME / "work") / task["id"]
     path.mkdir(parents=True, exist_ok=False)
     report("git fetch " + sha)
     try:
@@ -145,6 +151,13 @@ def checkout_job(task, host, stop, report, home_env=None):
         raise ValueError("Source mismatch")
     if stop.is_set():
         return dict(state="cancelled")
+    if runner:
+        result = home_linux.execute(runner, task, path, home_env, stop, report, invoke)
+        if result["state"] == "success":
+            result["evidence"] = home_evidence.record(
+                HOME, task, path, home_env, runtime=result.pop("runtime")
+            )
+        return result
     if home_env:
         if task["step"] == "native":
             home_evidence.prepare_native(HOME, task, home_env)

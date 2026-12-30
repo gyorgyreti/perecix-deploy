@@ -177,6 +177,11 @@ def validate(task, evidence):
     if step in ("integration", "update", "native"):
         body.update(trial_origin(task))
     elif step in SOURCE_CHECKS:
+        if step in PYTHONS:
+            from .home_linux import valid_runtime
+
+            require(valid_runtime(step, evidence["runtime"]))
+            body["runtime"] = evidence["runtime"]
         body.update(tested=task["sha"], checks=SOURCE_CHECKS[step])
     else:
         files = evidence["files"]
@@ -216,7 +221,7 @@ def validate(task, evidence):
     require(seal(body) == evidence)
 
 
-def valid_result(task, result):
+def valid_result(task, result, host=None):
     try:
         require(
             result["state"] == "success"
@@ -225,6 +230,8 @@ def valid_result(task, result):
             and "artifact" not in result
         )
         validate(task, result["evidence"])
+        if host and task["step"] in PYTHONS:
+            require(result["evidence"]["runtime"]["host"] == host)
         return True
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
@@ -291,12 +298,14 @@ def web_names(path):
     return names
 
 
-def record(home, task, path, env):
+def record(home, task, path, env, *, runtime=None):
     body = identity(task)
     if task["step"] in ("integration", "update", "native"):
         if task["step"] == "integration":
             verify_checkout(path, task["web"])
         return seal(dict(body, **trial_origin(task)))
+    if task["step"] in PYTHONS:
+        body["runtime"] = runtime
     if task["step"] in SOURCE_CHECKS:
         body.update(tested=task["sha"], checks=SOURCE_CHECKS[task["step"]].copy())
         return seal(body)

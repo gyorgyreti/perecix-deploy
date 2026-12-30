@@ -171,7 +171,8 @@ class Tests(unittest.TestCase):
         ci = self.e.call("get_release_plan", args)
         self.assertEqual(set(ci), {"python311", "python313", "windows", "api"})
         for key in ("python311", "python313"):
-            self.assertEqual(ci[key]["where"], "linux")
+            self.assertEqual(ci[key]["where"], "windows")
+            self.assertTrue(ci[key]["command"].startswith("ruff-full-"))
             self.assertTrue(ci[key]["required"])
         with self.assertRaisesRegex(ValueError, "Only discovered"):
             self.e.call("get_release_plan", args | dict(commit_sha="c" * 40))

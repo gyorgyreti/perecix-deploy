@@ -106,29 +106,146 @@ class HomeWorker(unittest.TestCase):
                     [c.args[0] for c in self.invoke.call_args_list],
                 )
 
+    def docker_fixture(self):
+        image = "sha256:" + "1" * 64
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "PERECIX_HOME_PYTHON311_IMAGE": image,
+                    "PERECIX_HOME_PYTHON313_IMAGE": image,
+                    "DOCKER_HOST": "tcp://invalid",
+                    "GH_TOKEN": "fixture",
+                },
+            )
+        )
+        self.enterContext(
+            patch("deploy.home_linux.shutil.which", side_effect=lambda name: name)
+        )
+        return self.enterContext(patch("deploy.home_linux.inspect_output"))
+
+    def test_linux_ci(self):
+        from deploy.home_evidence import valid_result, seal
+
+        probe = self.docker_fixture()
+        for host, key, version in (
+            ("windows", "python311", "3.11"),
+            ("mac", "python313", "3.13"),
+        ):
+            marker = "HOME-CI 6.1.1 " + version + ".9"
+            probe.side_effect = ["linux/x86_64", marker] * 3
+            caps = capabilities(host)
+            self.assertIn(key, caps)
+            self.assertEqual(len({"python311", "python313"}.intersection(caps)), 1)
+            self.invoke.assert_not_called()
+            self.assertIn("--pull=never", probe.call_args.args[0])
+            self.assertNotIn("pip install", probe.call_args.args[0][-1])
+
+            def run_job(command, root, env, stop, report):
+                self.assertEqual(command[:3], ["docker", "run", "--rm"])
+                for flag in (
+                    "--network=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--user=10001:10001",
+                    "--pull=never",
+                    "--env=PYTHONIOENCODING=utf-8",
+                ):
+                    self.assertIn(flag, command)
+                self.assertEqual(command.count("--mount"), 1)
+                self.assertIn(
+                    f"type=bind,src={root.resolve() / task['id'] / '.git'},dst=/input,readonly",
+                    command,
+                )
+                self.assertNotIn("docker.sock", " ".join(command))
+                self.assertNotIn("--privileged", command)
+                self.assertNotIn("GH_TOKEN", env)
+                self.assertNotEqual(env.get("DOCKER_HOST"), "tcp://invalid")
+                self.assertEqual(command[-1], task["sha"])
+                self.assertEqual(command[-5:-3], ["/bin/sh", "-ec"])
+                script = command[-3]
+                # Exercise the container's Git extraction against the real fixture.
+                checkout = root / "src"
+                checkout.mkdir()
+                source = root / task["id"] / ".git"
+                for line in script.splitlines():
+                    if line.startswith("git "):
+                        args = [
+                            part.replace("/input", str(source)).replace(
+                                '"$1"', task["sha"]
+                            )
+                            for part in line.split()
+                        ]
+                        run(
+                            *args,
+                            cwd=checkout,
+                            env=dict(env, GIT_INDEX_FILE=str(root / "ci-index")),
+                        )
+                self.assertEqual((checkout / "VERSION").read_bytes(), b"0.122.0\r\n")
+                self.assertIn("--no-index", script)
+                self.assertIn("-r requirements-dev.txt", script)
+                self.assertTrue(
+                    script.endswith(
+                        "python -m ruff check .\npython tests/full.py\necho HOME-PASSED"
+                    )
+                )
+                report(marker)
+                report("HOME-CHECKS")
+                report("HOME-PASSED")
+
+            self.invoke.side_effect = run_job
+            task = dict(self.task, step=key)
+            result = self.job(host, **task)
+            self.assertTrue(valid_result(task, result, host), result)
+            self.assertFalse(
+                valid_result(task, result, "windows" if host == "mac" else "mac")
+            )
+            self.assertFalse(valid_result(task | dict(run_id="1" * 32), result))
+            self.assertFalse(valid_result(task | dict(sha="1" * 40), result))
+            proof = result["evidence"].copy()
+            proof.pop("manifest_sha256")
+            self.assertEqual(proof["runtime"]["python"], version + ".9")
+            proof["runtime"]["python"] = "3.10.0"
+            self.assertFalse(valid_result(task, dict(result, evidence=seal(proof))))
+            self.assertFalse(self.invoke.call_args.args[1].exists())
+            self.invoke.reset_mock()
+
+    def test_linux_unavailable(self):
+        probe = self.docker_fixture()
+        for value, reason in (
+            (OSError(), "daemon"),
+            ("linux/arm64", "x86-64"),
+            ("windows/amd64", "x86-64"),
+        ):
+            probe.side_effect = [value] * 3
+            self.assertNotIn("python311", capabilities("windows"))
+            result = self.job(step="python311")
+            self.assertEqual(result["state"], "infra")
+            self.assertIn(reason, result["log"])
+        self.invoke.assert_not_called()
+
+    def test_linux_stop(self):
+        probe = self.docker_fixture()
+        marker = "HOME-CI 6.1.1 3.11.9"
+        probe.side_effect = ["linux/amd64", marker] * 3
+        self.assertEqual(self.job(step="python311")["state"], "infra")
+
+        def fail(command, root, env, stop, report):
+            report(marker)
+            report("HOME-CHECKS")
+            return dict(state="failed", code=1)
+
+        self.invoke.side_effect = fail
+        self.assertEqual(self.job(step="python311"), dict(state="failed", code=1))
+        self.wrong_head = True
+        with self.assertRaisesRegex(ValueError, "Source mismatch"):
+            self.job(step="python311")
+        self.assertEqual(self.invoke.call_count, 2)
+
     def test_ci(self):
         from deploy.home_evidence import valid_result
 
-        for key, version in (("python311", "3.11"), ("python313", "3.13")):
-            task = dict(self.task, step=key, id=key[-1] * 32)
-            with self.assertRaises(ValueError):
-                self.job("mac", **task)
-            self.invoke.reset_mock()
-            with patch(
-                "deploy.home.linux_python", return_value=(["python" + version], None)
-            ) as tools:
-                result = self.job("linux", **task)
-            self.assertEqual(result["state"], "success", result)
-            tools.assert_called_once_with(version)
-            commands = [c.args[0] for c in self.invoke.call_args_list]
-            self.assertEqual(commands[0][0], "python" + version)
-            self.assertEqual(
-                [c[1:] for c in commands[-2:]],
-                [["-m", "ruff", "check", "."], ["tests/full.py"]],
-            )
-            self.assertTrue(valid_result(task, result))
-            self.assertFalse(valid_result(dict(task, step="windows"), result))
-        self.invoke.reset_mock()
         task = dict(self.task, step="api")
         result = self.job("mac", **task)
         self.assertTrue(valid_result(task, result))

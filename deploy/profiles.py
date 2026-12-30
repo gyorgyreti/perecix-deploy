@@ -10,7 +10,6 @@ from .home import (
     BUILD_PARTS,
     PI_OUTPUTS,
     PYTHONS,
-    linux_python,
     arm_docker,
     home_environment,
     home_tools,
@@ -99,7 +98,7 @@ PRODUCTS = {
         stages={
             **{
                 key: dict(
-                    hosts=["linux"],
+                    hosts=["windows", "mac"],
                     script="ruff-full-" + version,
                     needs=[],
                     files=[],
@@ -207,8 +206,8 @@ def build_root():
 
 
 def capabilities(host):
-    if host == "linux":
-        return [k for k, v in PYTHONS.items() if linux_python(v)]
+    from .home_linux import linux_capabilities
+
     caps = ["home"] if home_tools(host) else []
     if host == "mac" and "home" in caps:
         if chrome_path(host).is_file():
@@ -218,6 +217,7 @@ def capabilities(host):
         with tempfile.TemporaryDirectory() as root_dir:
             if arm_docker(home_environment(Path(root_dir))):
                 caps.append("home-arm64")
+    caps.extend(linux_capabilities(host))
     root = build_root()
     win = host == "windows"
     ext = ".exe" if win else ""
