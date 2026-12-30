@@ -20,6 +20,7 @@ class Release(unittest.TestCase):
         self.ref = {"ref": "refs/tags/v1.2.3", "object": {"type": "commit", "sha": sha}}
         self.files = [
             {
+                "id": int(name),
                 "name": name,
                 "state": "uploaded",
                 "size": pin["size"],
@@ -59,6 +60,8 @@ class Release(unittest.TestCase):
             step("upload")
             self.assertEqual(saved["intent"]["name"], item["name"])
             self.release["assets"].append(item)
+        with patch.dict(self.files[0], id=99), self.assertRaises(ValueError):
+            decide(self.expected, self.snapshot, saved)
         step("publish")
         with (
             patch.dict(self.release, id=43, url=self.release["url"][:-1] + "3"),
@@ -87,6 +90,8 @@ class Release(unittest.TestCase):
             (self.release, {"assets": self.files * 2}),
             (self.files[0], {"name": "foreign"}),
             (self.files[0], {"size": True}),
+            (self.files[0], {"id": True}),
+            (self.files[0], {"id": 2}),
             (self.files[0], {"state": "starter"}),
             (self.files[0], {"digest": "sha256:" + "0" * 64}),
         ):

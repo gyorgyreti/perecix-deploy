@@ -24,25 +24,11 @@ def assignment(run, saved):
     meta = publish["metadata"]
     pin = home_metadata.Metadata(**meta["pin"])
     require(meta == {"state": "verified", "pin": meta["pin"], "intent": pin.commit})
-    require(pin.source == run["sha"] and pin.stage_digest == stage["manifest_sha256"])
-    require(pin.source != pin.commit and run["mode"] == "release")
-    for oid in (pin.source, pin.commit, pin.tree):
-        require(re.fullmatch(github.OID, oid))
-    identity = {
-        "schema": 1,
-        "repo": github.FULL,
-        "run_id": run["id"],
-        "mode": "release",
-        "source": pin.source,
-        "commit": pin.commit,
-        "tree": pin.tree,
-        "output_id": stage["inputs"]["output_id"],
-        "stage_digest": pin.stage_digest,
-        "version": run["version"],
-        "tag": "v" + run["version"],
-        "assets": stage["assets"],
-    }
-    require(re.fullmatch(github.TAG, identity["tag"]) and len(identity["assets"]) == 8)
+    identity = home_release.build_identity(run, pin, stage)
+    ids = saved["asset_ids"]
+    require(type(ids) is dict and sorted(ids) == saved["confirmed"])
+    require(all(type(i) is int and i > 0 for i in ids.values()))
+    require(len(set(ids.values())) == len(ids))
     rid, names = saved["release_id"], saved["confirmed"]
     require(type(rid) is int and rid > 0 and type(names) is list)
     require(names == sorted(set(names)) and set(names) < identity["assets"].keys())
@@ -52,6 +38,7 @@ def assignment(run, saved):
         "phase": "draft",
         "release_id": rid,
         "confirmed": names,
+        "asset_ids": ids,
         "intent": intent,
     }
     require(digest(expected) == digest(saved))

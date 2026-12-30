@@ -357,7 +357,10 @@ def mark_published(product, tag):
 
 
 class Engine:
-    def __init__(self, path, *, source_api=None, metadata_api=None):
+    def __init__(
+        self, path, *, source_api=None, metadata_api=None, publication_api=None
+    ):
+        self.publication_api = publication_api
         self.metadata_api = metadata_api
         self.source_api = source_api
         self.lock = threading.RLock()
@@ -1463,6 +1466,7 @@ class Engine:
         if run["state"] != "running" or not publish.keys() & {
             "stage_result",
             "metadata",
+            "publication",
         }:
             return
 
@@ -1482,6 +1486,9 @@ class Engine:
             require(run_id == run["id"] and run["blocker"] == "awaiting_publication")
             stage, data = home_stage.accept(snapshot, publish["stage_result"], "mac")
             args = request, snapshot, stage, data
+            if "publication" in publish:
+                require(publish["metadata"]["state"] == "verified")
+                require(type(publish["publication"]) is dict)
             if "metadata" not in publish:
                 pin = git.prepare(*args)
                 unchanged()
@@ -1512,6 +1519,8 @@ class Engine:
                         pin.source == run["sha"]
                         and pin.stage_digest == stage["manifest_sha256"]
                     )
+                    if self.publication_api is not None:
+                        self._home_publication(run, snapshot, pin, unchanged)
                     return
                 head = git.observe(*args, pin)
             unchanged()
@@ -1523,6 +1532,66 @@ class Engine:
         except (KeyError, TypeError, ValueError, AttributeError):
             if run["state"] == "running":
                 home_block(run, publish, "invalid_home_metadata")
+
+    def _home_publication(self, run, snapshot, pin, unchanged):
+        from copy import deepcopy
+
+        from . import home_github as github
+        from . import home_metadata as git
+        from . import home_release, home_stage
+        from .home_evidence import require
+
+        publish = run["steps"]["publish"]
+        saved = publish.get("publication")
+
+        def observe():
+            unchanged()
+            require(
+                self.publication_api is github and self.metadata_api is github.request
+            )
+            stage, data = home_stage.accept(snapshot, publish["stage_result"], "mac")
+            expected = home_release.build_identity(snapshot, pin, stage)
+            require(
+                git.observe(github.request, snapshot, stage, data, pin) == pin.commit
+            )
+            remote = github.snapshot(expected["repo"], expected["tag"])
+            unchanged()
+            return expected, remote, None
+
+        def checkpoint(old, new):
+            unchanged()
+            require(old == publish.get("publication"))
+            publish["publication"] = new
+            snapshot["steps"]["publish"]["publication"] = deepcopy(new)
+            try:
+                self.save()
+            except sqlite3.Error:
+                if old is None:
+                    publish.pop("publication")
+                else:
+                    publish["publication"] = old
+                raise
+            return True
+
+        try:
+            state, status = home_release._one(
+                observe, snapshot, pin, saved, checkpoint, github.WRITER
+            )
+            unchanged()
+            if status == "success":
+                publish["publication"] = state
+                finish(publish, "success")
+                run.pop("blocker", None)
+                finish(run, "success")
+                product = self.data["products"].get(run["repo"])
+                if product and product.get("version"):
+                    mark_published(product, state["identity"]["tag"])
+        except (OSError, RuntimeError):
+            # Keep any durable intent. Only a complete observation can advance it.
+            return
+        except (KeyError, TypeError, ValueError, AttributeError):
+            if run["state"] == "running":
+                home_block(run, publish, "invalid_home_publication")
 
     def tick(self):
         with self.lock:

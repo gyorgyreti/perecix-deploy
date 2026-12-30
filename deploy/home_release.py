@@ -1,10 +1,10 @@
 """Home release decisions and single-step publication."""
 
+import re
 from contextlib import suppress
 from copy import deepcopy
 
 from . import home_metadata as git
-from .base import OWNER
 from .home_evidence import require
 from .home_publication import _check_file, stage_publication
 from .home_signing import digest
@@ -15,10 +15,23 @@ def _verified(request, run, pin, home, root, host, trusted_keys):
     stage = stage_publication(home, root, run, host, trusted_keys, existing=True)
     data = (home / stage["paths"][git.FILE]).read_bytes()
     require(git.observe(request, run, stage, data, pin) == pin.commit)
-    require(len(stage["assets"]) == 8)
+    return build_identity(run, pin, stage), stage["paths"]
+
+
+def build_identity(run, pin, stage):
+    from . import home_github as github
+
+    require(run["repo"] == git.REPO and run["mode"] == "release")
+    require(pin.source == run["sha"] and pin.stage_digest == stage["manifest_sha256"])
+    require(pin.source != pin.commit)
+    for oid in (pin.source, pin.commit, pin.tree):
+        require(re.fullmatch(github.OID, oid))
+    require(
+        re.fullmatch(github.TAG, "v" + run["version"]) and len(stage["assets"]) == 8
+    )
     return {
         "schema": 1,
-        "repo": f"{OWNER}/{git.REPO}",
+        "repo": github.FULL,
         "run_id": run["id"],
         "mode": run["mode"],
         "source": pin.source,
@@ -29,7 +42,7 @@ def _verified(request, run, pin, home, root, host, trusted_keys):
         "version": run["version"],
         "tag": "v" + run["version"],
         "assets": deepcopy(stage["assets"]),
-    }, stage["paths"]
+    }
 
 
 def identity(request, run, pin, home, root, host, trusted_keys):
@@ -44,11 +57,11 @@ def _observe(expected, snapshot):
     require(type(releases) is list and len(releases) <= 1)
     if ref is None:
         require(not releases)
-        return "absent", None, []
+        return "absent", None, {}
     require(ref["ref"] == "refs/tags/" + tag)
     require(ref["object"]["type"] == "commit" and ref["object"]["sha"] == commit)
     if not releases:
-        return "tagged", None, []
+        return "tagged", None, {}
     release = releases[0]
     rid = release["id"]
     require(type(rid) is int and rid > 0)
@@ -56,7 +69,7 @@ def _observe(expected, snapshot):
     require(release["tag_name"] == tag and release["target_commitish"] == commit)
     require(type(release["draft"]) is bool and release["prerelease"] is False)
     require(type(release["assets"]) is list)
-    seen = set()
+    seen = {}
     for item in release["assets"]:
         name = item["name"]
         require(name in expected["assets"] and name not in seen)
@@ -64,11 +77,13 @@ def _observe(expected, snapshot):
         require(item["state"] == "uploaded")
         require(type(item["size"]) is int and item["size"] == pin["size"])
         require(item.get("digest") == "sha256:" + pin["sha256"])
-        seen.add(name)
+        aid = item["id"]
+        require(type(aid) is int and aid > 0 and aid not in seen.values())
+        seen[name] = aid
     if release["draft"]:
-        return "draft", rid, sorted(seen)
-    require(seen == expected["assets"].keys())
-    return "published", rid, sorted(seen)
+        return "draft", rid, seen
+    require(seen.keys() == expected["assets"].keys())
+    return "published", rid, seen
 
 
 def _next(expected, phase, confirmed):
@@ -97,15 +112,18 @@ def reconcile(request, read, run, pin, home, root, host, trusted_keys, saved=Non
 
 def decide(expected, snapshot, saved=None):
     """Pure transition with a freshly verified identity and complete observation."""
-    phase, rid, confirmed = _observe(expected, snapshot)
+    phase, rid, ids = _observe(expected, snapshot)
+    confirmed = sorted(ids)
     state = {
         "identity": deepcopy(expected),
         "phase": phase,
         "release_id": rid,
         "confirmed": confirmed,
+        "asset_ids": ids,
         "intent": None,
     }
     if saved is not None:
+        require(type(saved) is dict and saved.keys() == state.keys())
         old = saved["phase"]
         previous = saved["release_id"]
         require(digest(saved["identity"]) == digest(expected))
@@ -118,7 +136,11 @@ def decide(expected, snapshot, saved=None):
             require(previous is None and not names)
         if previous is not None:
             require(previous == rid)
-        require(set(saved["confirmed"]) <= set(confirmed))
+        require(
+            digest(saved["asset_ids"])
+            == digest({name: ids.get(name) for name in names})
+        )
+        require(set(names) <= set(confirmed))
         intent = saved["intent"]
         require(intent == _next(expected, old, saved["confirmed"]))
         if intent is None:
@@ -170,12 +192,22 @@ def publish_one(
         snapshot = read(expected["repo"], expected["tag"])
         return expected, snapshot, paths
 
+    return _one(observe, run, pin, saved, checkpoint, writer, home, upload)
+
+
+def _one(observe, run, pin, saved, checkpoint, writer, home=None, upload=None):
+    from . import home_github
+
+    live = writer is home_github.WRITER
     expected, snapshot, _ = observe()
     state, status = decide(expected, snapshot, saved)
     if status != "ready":
         return state, status
     before = digest(snapshot)
     require(checkpoint(deepcopy(saved), deepcopy(state)) is True)
+
+    if state["intent"]["op"] == "upload" and upload is None:
+        return state, "awaiting_upload"
 
     current, snapshot, paths = observe()
     require(digest(current) == digest(expected))

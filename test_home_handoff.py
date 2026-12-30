@@ -419,7 +419,7 @@ class Handoff(unittest.TestCase):
                 "unconfirmed" if scenario in ("before", "unchanged") else "verified",
             )
 
-    def test_upload(self):
+    def publication_fixture(self):
         from dataclasses import asdict
 
         from deploy import home_stage
@@ -461,6 +461,137 @@ class Handoff(unittest.TestCase):
             },
             "releases": [release],
         }
+        return run, api, pin, identity, snapshot, stage, data
+
+    def test_publication_guards(self):
+        from copy import deepcopy
+
+        from deploy import home_github as gh
+
+        run, api, pin, _, remote, _, _ = self.publication_fixture()
+        remote.update(tag=None, releases=[])
+
+        def check(scenario):
+            candidate = deepcopy(run)
+            pub = candidate["steps"]["publish"]
+            transport = {"disabled": None, "unknown": object()}.get(scenario, gh)
+            if scenario == "cancel":
+                candidate["state"] = "cancelled"
+            if scenario == "approval":
+                candidate["approved"] = False
+            if scenario == "receipt":
+                pub["stage_result"]["release"] = "YQ=="
+
+            def request(repo, path, *args, **kwargs):
+                result = api(repo, path, *args, **kwargs)
+                if scenario == "main" and path == "git/ref/heads/main":
+                    return {"object": {"type": "commit", "sha": pin.source}}
+                return result
+
+            def read(*args):
+                if scenario == "race" and "publication" in pub:
+                    candidate["approved"] = False
+                return remote | {"complete": scenario != "read"}
+
+            engine = Engine(":memory:", metadata_api=request, publication_api=transport)
+            engine.data["runs"][run["id"]] = candidate
+            with (
+                self.subTest(scenario=scenario),
+                patch.object(gh, "request", request),
+                patch.object(gh, "snapshot", read),
+                patch.object(gh, "_send") as send,
+            ):
+                engine.tick()
+                engine.db.close()
+                send.assert_not_called()
+                self.assertEqual("publication" in pub, scenario == "race")
+
+        for scenario in (
+            "disabled",
+            "unknown",
+            "cancel",
+            "approval",
+            "main",
+            "read",
+            "receipt",
+            "race",
+        ):
+            check(scenario)
+
+    def test_publication_tick(self):
+        from copy import deepcopy
+
+        from deploy import home_github as gh
+        from deploy import home_upload
+
+        run, api, _, identity, remote, _, _ = self.publication_fixture()
+        ref = remote.pop("tag")
+        release = remote["releases"].pop()
+        remote["tag"] = None
+        db = self.home / "publication.db"
+        writes = []
+
+        def send(method, path, body):
+            reader = Engine(db)
+            try:
+                stored = reader.data["runs"][run["id"]]["steps"]["publish"]
+                writes.append((path, stored["publication"]["intent"]["op"]))
+            finally:
+                reader.db.close()
+            raise TimeoutError
+
+        def tick():
+            engine = Engine(db, metadata_api=api, publication_api=gh)
+            try:
+                active = engine.data["runs"].setdefault(run["id"], deepcopy(run))
+                engine.tick()
+                return active["steps"]["publish"]["publication"]
+            finally:
+                engine.db.close()
+
+        with (
+            patch.object(gh, "request", api),
+            patch.object(gh, "snapshot", side_effect=lambda *_: deepcopy(remote)),
+            patch.object(gh, "_send", send),
+            patch("deploy.home_release._verified", side_effect=AssertionError),
+        ):
+            first = tick()
+            self.assertEqual(first["identity"], identity)
+            self.assertEqual(tick(), first)
+            self.assertEqual(writes, [("git/refs", "tag")])
+            remote["tag"] = ref
+            draft = tick()
+            self.assertEqual(tick(), draft)
+            self.assertEqual(writes[-1], ("releases", "draft"))
+            remote["releases"].append(release)
+            for i, name in enumerate(sorted(identity["assets"]), 1):
+                saved = tick()
+                self.assertEqual(saved["intent"], {"op": "upload", "name": name})
+                self.assertEqual(home_upload.assignment(run, saved)["name"], name)
+                self.assertEqual(tick(), saved)
+                self.assertEqual(len(writes), 2)
+                receipt = identity["assets"][name]
+                release["assets"].append(
+                    {
+                        "id": i,
+                        "name": name,
+                        "state": "uploaded",
+                        "size": receipt["size"],
+                        "digest": "sha256:" + receipt["sha256"],
+                    }
+                )
+            pending = tick()
+            self.assertEqual(tick(), pending)
+            self.assertEqual(writes[2:], [("releases/42", "publish")])
+            release["draft"] = False
+            self.assertEqual(tick()["phase"], "published")
+            self.assertEqual(len(writes), 3)
+
+    def test_upload(self):
+        from deploy import home_upload as up
+
+        run, api, pin, identity, snapshot, stage, data = self.publication_fixture()
+        release = snapshot["releases"][0]
         saved, _ = up.home_release.decide(identity, snapshot)
         task = up.assignment(run, saved)
 
@@ -532,6 +663,7 @@ class Handoff(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             release["assets"].append(
                 {
+                    "id": 1,
                     "name": task["name"],
                     "state": "uploaded",
                     "size": task["size"],
@@ -552,6 +684,7 @@ class Handoff(unittest.TestCase):
             self.assertEqual(sent[-1][2], path.read_bytes())
             release["assets"].append(
                 {
+                    "id": 2,
                     "name": second["name"],
                     "state": "uploaded",
                     "size": second["size"],

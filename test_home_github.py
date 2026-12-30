@@ -232,7 +232,8 @@ class Adapter(unittest.TestCase):
             )
         }
         self.assertEqual(
-            _observe(expected, result), ("draft", 8, ["RELEASE.json", "app.tar.gz"])
+            _observe(expected, result),
+            ("draft", 8, {"RELEASE.json": 10, "app.tar.gz": 9}),
         )
         self.assertEqual(
             [c.args[1] for c in fake.call_args_list],
