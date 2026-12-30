@@ -11,6 +11,7 @@ import uuid
 
 from . import home_signing, home_source, isolation, network
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
+from .eligibility import HOME, READ_ONLY, eligible_profiles
 from .home_evidence import SOURCE_CHECKS, valid_result
 from .isolation import trial_routes
 from .packages import valid_manifest
@@ -358,8 +359,15 @@ def mark_published(product, tag):
 
 class Engine:
     def __init__(
-        self, path, *, source_api=None, metadata_api=None, publication_api=None
+        self,
+        path,
+        *,
+        source_api=None,
+        metadata_api=None,
+        publication_api=None,
+        home_grant=None,
     ):
+        self.home_grant = home_grant
         self.publication_api = publication_api
         self.metadata_api = metadata_api
         self.source_api = source_api
@@ -380,6 +388,25 @@ class Engine:
         self.events = threading.Condition(self.lock)
         self.revision = 0
 
+    def _eligible(self, run):
+        mode = run.get("mode")
+        repo = run["repo"]
+        products = self.data["products"]
+        if repo not in eligible_profiles(self.home_grant, products, mode):
+            return False
+        return repo != HOME or (
+            run.get("branch") == "main"
+            and run.get("sha") == products[HOME]["sha"]
+            and run.get("version") == products[HOME]["version"]
+            and run.get("dry") is (mode != "release")
+            and run.get("local_only") is (mode == "local")
+            and run.get("approved") is (mode == "release")
+        )
+
+    def _source_allowed(self, run):
+        # Wait for a restricted source transport before permitting dispatch.
+        return False
+
     def bind_home_statements(
         self, run_id, request_id, controller_sha256, machine_sha256
     ):
@@ -387,7 +414,8 @@ class Engine:
         with self.lock:
             run = self.data["runs"][run_id]
             if (
-                run["repo"] != "perecix-home"
+                not self._eligible(run)
+                or run["repo"] != "perecix-home"
                 or run["id"] != run_id
                 or run["state"] != "running"
                 or run.get("mode") != "release"
@@ -679,7 +707,11 @@ class Engine:
                 capabilities=msg["capabilities"],
                 task=result and result["id"],
             )
-            runs = self.data["runs"].values()
+            runs = [
+                r
+                for r in self.data["runs"].values()
+                if r["repo"] != HOME or self._eligible(r)
+            ]
             for r in runs:
                 if r["repo"] == "perecix-home" and r["state"] == "running":
                     before = json.dumps(r)
@@ -688,7 +720,7 @@ class Engine:
                         self.save()
             # A poll is a separate spool job. The logical stage waits across polls.
             for r in runs:
-                if r["repo"] != "perecix-home":
+                if r["repo"] != HOME or r.get("mode") != "release":
                     continue
                 reply = self._home_upload(r, h, msg)
                 if reply is not None:
@@ -954,7 +986,6 @@ class Engine:
         if a.get("repo") not in DEPLOYABLE and op in (
             "verify_candidate",
             "configure",
-            "start_deploy",
         ):
             raise ValueError("Read-only repository / Csak olvasható tároló")
         candidate_product = None
@@ -1014,10 +1045,27 @@ class Engine:
                 "configure",
                 "verify_candidate",
             ):
+                config = a.get("configuration", {})
+                if not isinstance(config, dict):
+                    raise ValueError("Invalid configuration")
+                profiles = eligible_profiles(
+                    self.home_grant,
+                    products,
+                    config.get("mode"),
+                    preview=op == "get_release_plan",
+                )
+                if repo not in profiles:
+                    raise ValueError(READ_ONLY)
+                if repo == HOME and (
+                    set(a) - {"repo", "commit_sha", "configuration", "request_id"}
+                    or set(config) - {"mode", "version"}
+                ):
+                    raise ValueError(READ_ONLY)
                 p = candidate_product or products[repo]
                 if p["sha"] != a["commit_sha"]:
                     raise ValueError("Only discovered main revisions are accepted")
-                cfg = self.data["config"].get(repo, {}) | a.get("configuration", {})
+                defaults = {} if repo == HOME else self.data["config"].get(repo, {})
+                cfg = defaults | config
                 mode = cfg.pop("mode", None)
                 expected = cfg.pop("version", None)
                 if mode is None:
@@ -1100,6 +1148,8 @@ class Engine:
                     raise ValueError(
                         "Local trial requires capable local workers for every platform"
                     )
+                if repo == HOME and not self._eligible(r):
+                    raise ValueError(READ_ONLY)
                 request_id = a.get("request_id", "default") if r["dry"] else "release"
                 if not isinstance(request_id, str) or not re.fullmatch(
                     "[a-zA-Z0-9_-]{1,64}", request_id
@@ -1120,6 +1170,8 @@ class Engine:
                             or old["state"] in ("running", "approval")
                         )
                     ):
+                        if repo == HOME and not self._eligible(old):
+                            raise ValueError(READ_ONLY)
                         return {"run_id": old["id"]}
                     if old["state"] in ("running", "approval") or any(
                         s["state"] == "running" for s in old["steps"].values()
@@ -1131,7 +1183,7 @@ class Engine:
                     raise ValueError(
                         "Version already published or awaiting confirmation"
                     )
-                if mode != "local":
+                if repo != HOME and mode != "local":
                     sources = [
                         x["id"]
                         for x in reversed(list(runs.values()))
@@ -1157,8 +1209,23 @@ class Engine:
                 self.notify()
                 return {"run_id": r["id"]}
             r = runs[a["run_id"]]
-            if r["repo"] not in DEPLOYABLE and op in ("approve", "retry_step"):
-                raise ValueError("Read-only repository / Csak olvasható tároló")
+            if op in ("approve", "retry_step", "cancel_deploy"):
+                if not self._eligible(r):
+                    raise ValueError(READ_ONLY)
+                if r["repo"] == HOME:
+                    allowed = {"run_id", "step_id"} if op == "retry_step" else {"run_id"}
+                    if op == "approve" or set(a) != allowed:
+                        raise ValueError(READ_ONLY)
+                    if op == "retry_step":
+                        item = r["steps"].get(a["step_id"], {})
+                        if (
+                            item.get("where") not in HOSTS
+                            or item.get("step") != a["step_id"]
+                            or item.get("intent")
+                            or item.get("verifying")
+                            or a["step_id"] in ("sign", "publish")
+                        ):
+                            raise ValueError("Unsafe retry")
             steps = r["steps"]
             if op == "get_deploy_status":
                 return self.summary(r)
@@ -1672,10 +1739,12 @@ class Engine:
             before = json.dumps(self.data)
             for run_id, r in self.data["runs"].items():
                 if r["repo"] == "perecix-home":
+                    if not self._eligible(r):
+                        continue
                     advance(r, self.workers)
-                    if self.metadata_api is not None:
+                    if r.get("mode") == "release" and self.metadata_api is not None:
                         self._home_metadata(run_id, r)
-                    if self.source_api is not None:
+                    if self.source_api is not None and self._source_allowed(r):
                         for k, s in r["steps"].items():
                             if k not in SOURCE_CHECKS:
                                 continue
@@ -1755,6 +1824,8 @@ class Engine:
         operation = s["id"]
         try:
             if r["repo"] == "perecix-home":
+                if not self._eligible(r) or not self._source_allowed(r):
+                    return
                 reconcile(self, r, s)
             elif s.get("verifying"):
                 self.verify_publication(r, s)

@@ -3,8 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from deploy.engine import Engine, new_run
+from deploy.engine import new_run
 from deploy.home_evidence import record
+from home_fixture import FixtureEngine as Engine
 
 
 class HomeRouting(unittest.TestCase):

@@ -411,10 +411,11 @@ class HomeWorker(unittest.TestCase):
         from copy import deepcopy
 
         from deploy import cli
-        from deploy.engine import Engine, advance, new_run
+        from deploy.engine import advance, new_run
         from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
         from deploy.windows_smoke import RUNTIME
+        from home_fixture import FixtureEngine as Engine
 
         # A tiny pinned contract exercises the real isolated interpreter.
         tools = self.root / "tools"
@@ -1167,7 +1168,8 @@ def verify_outputs(folder, *args, **kwargs):
                 self.job("mac", step="mac", id=str(i) * 32)
 
     def test_controller_rejects_unproven_tests(self):
-        from deploy.engine import Engine, new_run
+        from deploy.engine import new_run
+        from home_fixture import FixtureEngine as Engine
 
         engine = Engine(":memory:")
         self.addCleanup(engine.db.close)

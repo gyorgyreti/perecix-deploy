@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deploy import home_source as source
-from deploy.engine import Engine, new_run
+from deploy.engine import new_run
+from home_fixture import FixtureEngine as Engine
 
 
 class Source(unittest.TestCase):

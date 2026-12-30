@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from deploy import home_evidence as ev
 from deploy import home_signing
-from deploy.engine import Engine
 from deploy.home_handoff import handoff
+from home_fixture import FixtureEngine as Engine
 
 try:
     import tests.test_release_artifacts as fixture
