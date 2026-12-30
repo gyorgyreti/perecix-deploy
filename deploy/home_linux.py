@@ -1,5 +1,6 @@
 """Offline Home CI on a locally approved Linux x86-64 image."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -15,7 +16,36 @@ class Unavailable(Exception):
     pass
 
 
-CHECK = """
+REQUIREMENTS = (
+    "requirements-dev.txt",
+    "requirements.txt",
+    "requirements-controller.txt",
+)
+
+
+def source_hashes(path, sha, env):
+    return [
+        hashlib.sha256(
+            subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{sha}:{name}"],
+                cwd=path,
+                env=env,
+                timeout=10,
+                stderr=subprocess.DEVNULL,
+            )
+        ).hexdigest()
+        for name in REQUIREMENTS
+    ]
+
+
+CHECK = f"""
+test "$(id -u)" = 10001
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+grep -Eq '^[^ ]+ / [^ ]+ ro(,| )' /proc/mounts
+test "$(ls /sys/class/net)" = lo
+test ! -e /var/run/docker.sock
+test -x /usr/bin/timeout
 test "$(uname -s)" = Linux
 test "$(uname -m)" = x86_64
 test -n "$(ls /wheels/*.whl)"
@@ -23,7 +53,17 @@ git --version >/dev/null
 node --version >/dev/null
 pwsh -NoProfile -NonInteractive -Command 'exit 0'
 command -v cmp >/dev/null
-python -I -c 'import ensurepip, platform, venv; print("HOME-CI", platform.release(), platform.python_version())'
+cd /opt/home
+hashes=$(sha256sum {" ".join(REQUIREMENTS)})
+python -I -c 'import ensurepip, platform, venv, sys; print("HOME-CI", platform.release(), platform.python_version(), *sys.argv[1::2])' $hashes
+cd /tmp
+"""
+INSTALL = """
+python -I -m venv /tmp/venv
+export PATH=/tmp/venv/bin:$PATH
+python -m pip install --no-index --only-binary=:all: --find-links=/wheels -r requirements-dev.txt
+python -m pip check
+python -c 'import av, tinytuya'
 """
 JOB = (
     CHECK
@@ -35,10 +75,13 @@ export GIT_INDEX_FILE=/tmp/ci-index
 git -c safe.directory=/input --git-dir=/input read-tree "$1"
 git -c safe.directory=/input -c core.symlinks=true --git-dir=/input --work-tree=. checkout-index -a
 unset GIT_INDEX_FILE
-python -I -m venv /tmp/venv
-export PATH=/tmp/venv/bin:$PATH
-python -m pip install --no-index --only-binary=:all: --find-links=/wheels -r requirements-dev.txt
-python -c 'import av, tinytuya'
+for file in requirements-dev.txt requirements.txt requirements-controller.txt; do
+    test ! -L "$file"
+    cmp "/opt/home/$file" "$file"
+done
+"""
+    + INSTALL
+    + """
 echo HOME-CHECKS
 """
     + "\n".join("python " + " ".join(args) for args in FULL)
@@ -73,6 +116,12 @@ def probe(host, step, env):
     docker = shutil.which("docker")
     if not docker:
         raise Unavailable("Docker CLI unavailable")
+    try:
+        free = shutil.disk_usage(env["HOME"]).free
+    except OSError as error:
+        raise Unavailable("Cannot check workspace") from error
+    if free < 4 * 1024**3:
+        raise Unavailable("Insufficient local workspace")
     if host == "mac":
         socket = Path.home() / ".docker/run/docker.sock"
         if socket.is_socket():
@@ -111,7 +160,11 @@ def probe(host, step, env):
             "Local image or offline CI tools unavailable: " + step
         ) from error
     parts = output.split()
-    if len(parts) != 3 or parts[0] != "HOME-CI":
+    if (
+        len(parts) != 6
+        or parts[0] != "HOME-CI"
+        or not all(re.fullmatch("[0-9a-f]{64}", digest) for digest in parts[3:])
+    ):
         raise Unavailable("Invalid Linux CI probe")
     runtime = {
         "host": host,
@@ -122,7 +175,7 @@ def probe(host, step, env):
     }
     if not valid_runtime(step, runtime):
         raise Unavailable("Incompatible Linux Python for " + step)
-    return base, runtime
+    return base, runtime, parts[3:]
 
 
 def linux_capabilities(host):
@@ -136,7 +189,18 @@ def linux_capabilities(host):
 
 
 def execute(runner, task, path, env, stop, report, invoke):
-    base, runtime = runner
+    base, runtime, expected = runner
+    try:
+        actual = source_hashes(path, task["sha"], env)
+    except (OSError, subprocess.SubprocessError):
+        actual = None
+    if actual != expected:
+        return {
+            "state": "infra",
+            "code": -1,
+            "not_started": True,
+            "log": "Offline requirements mismatch",
+        }
     name = "home-ci-" + uuid.uuid4().hex
     source = path.resolve() / ".git"
     if "," in str(source):
@@ -166,7 +230,7 @@ def execute(runner, task, path, env, stop, report, invoke):
         nonlocal observed, checks, passed
         if line.startswith("run --rm "):
             return report("Linux Docker CI " + task["step"])
-        if line == "HOME-CI " + runtime["kernel"] + " " + runtime["python"]:
+        if line.split() == ["HOME-CI", runtime["kernel"], runtime["python"], *expected]:
             observed = True
         if line == "HOME-CHECKS" and observed:
             checks = True

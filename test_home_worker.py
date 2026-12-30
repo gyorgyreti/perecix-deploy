@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from deploy import worker
+from deploy import home_linux, worker
 from deploy.base import run
 from deploy.engine import route, time
 from deploy.home import PI_OUTPUTS, WEB_INPUTS, home_environment
@@ -26,7 +27,12 @@ class HomeWorker(unittest.TestCase):
 
         git("init", "-q")
         (self.root / "VERSION").write_bytes(b"0.122.0\r\n")
-        git("add", "VERSION")
+        for name in home_linux.REQUIREMENTS:
+            (self.root / name).write_bytes(name.encode())
+        self.hashes = " " + " ".join(
+            hashlib.sha256(n.encode()).hexdigest() for n in home_linux.REQUIREMENTS
+        )
+        git("add", "VERSION", *home_linux.REQUIREMENTS)
         git(
             "-c",
             "user.name=Perecix",
@@ -132,7 +138,7 @@ class HomeWorker(unittest.TestCase):
             ("windows", "python311", "3.11"),
             ("mac", "python313", "3.13"),
         ):
-            marker = "HOME-CI 6.1.1 " + version + ".9"
+            marker = "HOME-CI 6.1.1 " + version + ".9" + self.hashes
             probe.side_effect = ["linux/x86_64", marker] * 3
             caps = capabilities(host)
             self.assertIn(key, caps)
@@ -158,7 +164,8 @@ class HomeWorker(unittest.TestCase):
                     f"type=bind,src={root.resolve() / task['id'] / '.git'},dst=/input,readonly",
                     command,
                 )
-                self.assertNotIn("docker.sock", " ".join(command))
+                self.assertNotIn("docker.sock", " ".join(command[:-3]))
+                self.assertIn("test ! -e /var/run/docker.sock", command[-3])
                 self.assertNotIn("--privileged", command)
                 self.assertNotIn("GH_TOKEN", env)
                 self.assertNotEqual(env.get("DOCKER_HOST"), "tcp://invalid")
@@ -225,9 +232,25 @@ class HomeWorker(unittest.TestCase):
             self.assertIn(reason, result["log"])
         self.invoke.assert_not_called()
 
-    def test_linux_stop(self):
+    def test_linux_inputs(self):
         probe = self.docker_fixture()
         marker = "HOME-CI 6.1.1 3.11.9"
+        with patch.dict(os.environ, {"PERECIX_HOME_PYTHON311_IMAGE": "python:latest"}):
+            self.assertTrue(self.job(step="python311")["not_started"])
+            probe.assert_not_called()
+        with patch("deploy.home_linux.shutil.disk_usage", return_value=Mock(free=0)):
+            self.assertTrue(self.job(step="python311")["not_started"])
+            probe.assert_not_called()
+        for suffix in ("", self.hashes[:-64] + "0" * 64):
+            probe.side_effect = ["linux/amd64", marker + suffix]
+            result = self.job(step="python311")
+            self.assertTrue(result["not_started"])
+            self.assertIn("mismatch" if suffix else "probe", result["log"])
+        self.invoke.assert_not_called()
+
+    def test_linux_stop(self):
+        probe = self.docker_fixture()
+        marker = "HOME-CI 6.1.1 3.11.9" + self.hashes
         probe.side_effect = ["linux/amd64", marker] * 3
         self.assertEqual(self.job(step="python311")["state"], "infra")
 
