@@ -4,10 +4,13 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from types import SimpleNamespace
+from urllib.parse import quote
 
 from . import home_signing, network
 from .base import OWNER
+from .eligibility import HomeGrant
 from .home import RUNTIMES
 from .home_evidence import require
 from .home_metadata import REPO
@@ -108,6 +111,12 @@ def _send(method, path, body):
             raise ConnectionError("GitHub connection failed")
         raise RuntimeError("Missing GitHub status")
     status = int(match[1])
+    if method == "POST" and path == "actions/workflows/source.yml/dispatches":
+        if status != 204:
+            raise HTTPError(status)
+        if result.returncode or payload:
+            raise RuntimeError("Invalid source dispatch response")
+        return None
     if status != 404 and status != (201 if method == "POST" else 200):
         raise HTTPError(status)
     if result.returncode and status != 404:
@@ -177,6 +186,88 @@ def request(repo, path, method="GET", **fields):
     body = json.dumps(fields, allow_nan=False).encode("utf8")
     _prove()
     return _gh(method, path, body)
+
+
+@dataclass(frozen=True)
+class GitHubSource:
+    """Controller capability tied to one in-memory trial approval."""
+
+    grant: HomeGrant
+
+    def bind(self, engine, run, step):
+        from .home_source import PINS, WORKFLOW, SourceAccess, contract, positive
+
+        inputs, ref, _ = contract(run, step)
+        sha = self.grant.main
+        require(inputs["sha"] == sha and inputs["version"] == self.grant.version)
+        reads = {
+            "",
+            "git/ref/heads/main",
+            WORKFLOW,
+            "git/ref/heads/" + ref,
+            "git/matching-refs/heads/" + ref,
+            WORKFLOW + "/runs?branch=" + quote(ref, safe="") + "&per_page=100",
+            *(f"contents/{path}?ref={sha}" for path in PINS),
+        }
+        writes = (
+            {
+                "git/refs": ("creating_ref", {"ref": "refs/heads/" + ref, "sha": sha}),
+                WORKFLOW + "/dispatches": ("sending", {"ref": ref, "inputs": inputs}),
+            }
+            if not step.get("intent")
+            else {}
+        )
+
+        def request(repo, path, method="GET", **fields):
+            require(repo == REPO)
+            if method == "GET":
+                remote = step.get("remote")
+                require(
+                    not fields
+                    and (
+                        path in reads
+                        or (
+                            positive(remote)
+                            and path
+                            in (
+                                f"actions/runs/{remote}",
+                                f"actions/runs/{remote}/attempts/1/jobs?per_page=100",
+                            )
+                        )
+                    )
+                )
+
+                def read():
+                    with engine.lock:
+                        require(
+                            engine.source_api is self and engine._source_allowed(run)
+                        )
+                    return _send("GET", path, None)
+
+                result = network.read(read)
+                if not path:
+                    require(result["permissions"]["pull"] is True)
+                return result
+            require(method == "POST" and path in writes)
+            phase, expected = writes[path]
+            require(fields == expected)
+            body = json.dumps(expected, allow_nan=False).encode("utf8")
+            with engine.lock:
+                require(
+                    engine.source_api is self
+                    and engine._source_allowed(run)
+                    and engine.data["runs"].get(inputs["run_id"]) is run
+                    and run["steps"].get(inputs["step"]) is step
+                    and contract(run, step)[0] == inputs
+                    and step["state"] == "running"
+                    and step["operation"] == inputs["step_id"]
+                    and step["intent"] == ref
+                    and step["dispatch_phase"] == phase
+                )
+                del writes[path]
+                return _send(method, path, body)
+
+        return SourceAccess(request, sha, sha)
 
 
 class _LinkedPage(list):

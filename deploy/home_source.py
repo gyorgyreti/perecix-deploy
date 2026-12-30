@@ -177,8 +177,14 @@ def windows_receipt(r, s):
 
 def reconcile(engine, r, s, record, submit):
     from .engine import advance, finish
+    from .home_github import GitHubSource
 
-    access = engine.source_api
+    capability = access = engine.source_api
+    restricted = type(access) is GitHubSource
+    recovering = restricted and bool(s.get("intent"))
+    if restricted:
+        require(engine._source_allowed(r))
+        access = access.bind(engine, r, s)
     require(isinstance(access, SourceAccess))
     repo = r["repo"]
     inputs, ref, title = contract(r, s)
@@ -230,7 +236,7 @@ def reconcile(engine, r, s, record, submit):
     if not s.get("intent") or s["dispatch_phase"] == "creating_ref":
         require(active())
         for path, pin in PINS.items():
-            for revision in (access.main, sha):
+            for revision in dict.fromkeys((access.main, sha)):
                 blob = get(f"contents/{path}?ref={revision}")
                 require(
                     blob["type"] == "file"
@@ -260,7 +266,7 @@ def reconcile(engine, r, s, record, submit):
                     dispatch_phase="creating_ref",
                     blocker=None,
                 )
-            access.verify_main(repo)
+            access.authorize(repo, sha)
             try:
                 api(repo, "git/refs", "POST", ref=full, sha=sha)
             except (OSError, RuntimeError) as exc:
@@ -273,9 +279,12 @@ def reconcile(engine, r, s, record, submit):
     verify_ref()
     if s["dispatch_phase"] == "creating_ref":
         require(not history() and active())
-        access.verify_main(repo)
+        if recovering:
+            record(uncertain=True)
+            raise ValueError("Source ref outcome unknown, dispatch withheld")
+        access.authorize(repo, sha)
         try:
-            submit(api, "source", ref, {f"inputs[{k}]": v for k, v in inputs.items()})
+            submit(api, "source", ref, {"inputs": inputs})
         except (OSError, RuntimeError) as exc:
             raise ConnectionError("Confirm source dispatch before continuing") from exc
     require(s["dispatch_phase"] in ("sending", "accepted", "confirmed"))
@@ -305,7 +314,7 @@ def reconcile(engine, r, s, record, submit):
         )
         expired = time.time() - s["sent_at"] > 1800
         if not active() or expired:
-            if not s.get("cancel_sent"):
+            if not restricted and not s.get("cancel_sent"):
                 record(cancel_sent=True)
                 api(repo, path + "/cancel", "POST")
             require(not expired)
@@ -325,6 +334,8 @@ def reconcile(engine, r, s, record, submit):
     require(latest[0]["status"] == "completed" and latest[0]["conclusion"] == "success")
     with engine.lock:
         require(active())
+        if restricted:
+            require(engine.source_api is capability and engine._source_allowed(r))
         finish(s, "success", code=0, proof=evidence, log=title)
         advance(r, engine.workers)
         engine.save()

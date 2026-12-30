@@ -55,19 +55,16 @@ class Source(unittest.TestCase):
             elif path.endswith("/dispatches"):
                 self.assertEqual(
                     fields,
-                    dict(
-                        ref=ref,
-                        **{
-                            f"inputs[{k}]": v
-                            for k, v in {
-                                "step": key,
-                                "step_id": s["id"],
-                                "run_id": r["id"],
-                                "version": r["version"],
-                                "sha": r["sha"],
-                            }.items()
+                    {
+                        "ref": ref,
+                        "inputs": {
+                            "step": key,
+                            "step_id": s["id"],
+                            "run_id": r["id"],
+                            "version": r["version"],
+                            "sha": r["sha"],
                         },
-                    ),
+                    },
                 )
                 origin = {"full_name": "gyorgyreti/perecix-home"}
                 row = {

@@ -449,8 +449,17 @@ class Engine:
                 self.notify()
 
     def _source_allowed(self, run):
-        # Wait for a restricted source transport before permitting dispatch.
-        return False
+        from .home_github import GitHubSource
+
+        with self.lock:
+            return (
+                type(self.source_api) is GitHubSource
+                and self.source_api.grant is self.home_grant
+                and run["repo"] == HOME
+                and run.get("mode") == "trial"
+                and run["state"] == "running"
+                and self._eligible(run)
+            )
 
     def bind_home_statements(
         self, run_id, request_id, controller_sha256, machine_sha256
@@ -1914,6 +1923,11 @@ class Engine:
                         or s.get("blocker") != "hosted_workflow_pending"
                     )
                 ):
+                    return
+                if self._home_trial(r) and (
+                    not self._eligible(r) or r["state"] == "cancelled"
+                ):
+                    self._stop_home(r)
                     return
                 s["log"] = clean(e)
                 s["api_error"] = network.transient(e)
