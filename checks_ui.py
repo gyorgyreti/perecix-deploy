@@ -1,13 +1,14 @@
 """Offline browser regression check. All network traffic is intercepted."""
 
-import time
 import sys
+import time
 
 from playwright.sync_api import sync_playwright
 
-from deploy.cli import ui_path, ui_html, FAVICON, DEPLOY_LINE
+from deploy.cli import DEPLOY_LINE, FAVICON, ui_html, ui_path
 from deploy.engine import new_run
-from deploy.profiles import DEPLOYABLE
+from deploy.home_status import public_run
+from deploy.profiles import DEPLOYABLE, PRODUCTS
 
 repo = "perecix-capture"
 p = dict(repo=repo, version="1.5.2", latest="v1.5.1", pending=True, sha="a" * 40)
@@ -41,15 +42,76 @@ with sync_playwright() as pw:
         assert not errors, errors
 
     if "--home" in sys.argv:
-        data["products"]["perecix-home"] = dict(p, repo="perecix-home")
+        page.set_default_timeout(2500)
+        home = "perecix-home"
+        data["profiles"] = PRODUCTS
+        product = data["products"][home] = dict(p, repo=home, read_only=True)
         send()
         card = page.locator('[data-app="perecix-home"]')
         assert page.locator(".tile").count() == 5 and card.is_visible()
-        assert all(x in card.inner_text() for x in ("1.5.1", "1.5.2", p["sha"], "Új verzió"))
-        assert not card.locator("a, button").count()
-        data["products"]["perecix-home"].update(pending=False, latest="v1.5.2")
+        assert "Csak olvasás" in card.inner_text()
+        card.click()
+        assert ui_path("/apps/perecix-home") and page.url.endswith("/apps/" + home)
+        assert page.locator(".node").count() == len(PRODUCTS[home]["stages"]) + 1
+        assert not page.locator("#action button").count()
+        product.update(read_only=False, eligible_modes=["local"])
+        for host in ("mac", "windows"):
+            data["workers"][host] = {
+                "online": True,
+                "busy": False,
+                "seen": time.time(),
+                "capabilities": [
+                    "home",
+                    "home-arm64",
+                    "home-chrome",
+                    "python311",
+                    "python313",
+                ],
+            }
         send()
-        assert "Csak olvasás" in card.inner_text() and "1.5.1" not in card.inner_text()
+        assert "vendéggép" in page.inner_text("#notice")
+        product.update(guest_ready=True)
+        send()
+        assert page.locator("#action button").count() == 1
+        page.click("#local")
+        assert js("sent.configuration") == {"mode": "local", "version": p["version"]}
+        run = new_run(product, {"mode": "trial"})
+        stage = run["steps"]["python311"]
+        stage.update(
+            state="running", start=time.time(), where="mac", reason="other_local"
+        )
+        data["runs"][run["id"]] = public_run(run)
+        send()
+        assert not page.locator("#action button").count()
+        assert "Mac" in page.inner_text("#node-python311")
+        stage.update(state="failed", end=stage["start"] + 2, proof="private-fixture")
+        run.update(state="failed", end=stage["end"])
+        data["runs"][run["id"]] = public_run(run)
+        send()
+        assert "Igazolás rögzítve" in page.inner_text("#issue")
+        assert "private-fixture" not in page.content()
+        for tab in range(1, 5):
+            page.click(f'[data-tab="{tab}"]')
+            assert not errors, errors
+        page.go_back()
+        page.click("#view [data-run]")
+        assert run["id"] in page.url
+        page.click("#back")
+        assert card.is_visible()
+        page.go_back()
+        assert page.locator("#node-python311.failed").is_visible()
+        assert not errors, errors
+        product.update(eligible_modes=["release", "trial"])
+        send()
+        assert page.locator("#start, #test").count() == 2
+        html = html.replace('data-monitor="off"', 'data-monitor="on"')
+        js("localStorage.lang='en'")
+        page.goto("http://localhost/apps/perecix-home")
+        send()
+        assert "LAN monitor" in page.inner_text("#notice")
+        assert not page.locator("#action button").count()
+        assert "Owner signing" in page.inner_text("#node-sign")
+        assert not errors, errors
         browser.close()
         sys.exit(0)
 
@@ -431,7 +493,6 @@ with sync_playwright() as pw:
     for invalid in [
         "/api/foo",
         "/events",
-        "/apps/perecix-home",
         "/apps/perecix-app/runs/../logs",
     ]:
         assert not ui_path(invalid)

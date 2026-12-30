@@ -102,7 +102,7 @@ document.body.classList.toggle('dark',localStorage.theme=='dark'||(!localStorage
 $('lang').textContent=en?'HU':'EN'
 $('lang').onclick=()=>{localStorage.lang=en?'hu':'en';location.reload()}
 $('theme').onclick=()=>{localStorage.theme=document.body.classList.toggle('dark')?'dark':'light'}
-const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={passed:T('Sikeres','Passed'),starting:T('VM indul','Starting VM'),in_progress:T('Fut','Running'),failure:T('Hiba','Failed'),queued:T('Sorban','Queued'),not_run:T('Nem futott','Not run'),offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={chrome:T('Chrome-bővítményteszt','Chrome extension test'),extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
+const names={windows:'Windows',mac:'Mac',github:'GitHub Actions'},status={infra:T('Géphiba','Infrastructure failure'),passed:T('Sikeres','Passed'),starting:T('VM indul','Starting VM'),in_progress:T('Fut','Running'),failure:T('Hiba','Failed'),queued:T('Sorban','Queued'),not_run:T('Nem futott','Not run'),offline:T('Kapcsolatra vár','Reconnecting'),success:T('Sikeres','Passed'),failed:T('Hiba','Failed'),waiting:T('Várakozik','Waiting'),running:T('Fut','Running'),fallback:T('Átirányítva','Fallback'),approval:T('Jóváhagyás','Approval'),cancelled:T('Megszakítva','Cancelled'),hosted:T('GitHubon','Hosted'),skipped:T('Kihagyva','Skipped')},color=k=>'var(--'+({offline:'red',success:'accent',running:'sky',failed:'red',approval:'amber',fallback:'amber',hosted:'sky'}[k]||'muted')+')',titles={chrome:T('Chrome-bővítményteszt','Chrome extension test'),extension:T('Chrome-bővítmény','Chrome extension'),android:T('Android csomag','Android package'),source:T('Forráskód','Source'),windows:T('Windows csomag','Windows package'),mac:T('Mac csomag','Mac package'),build:T('Izolált próbák','Isolated checks'),publish:T('Aláírás és kiadás','Sign and publish')}
 let D,repo='',rid='',tab=0,zoom=0,step='',query='',now,plan,preview=false
 const prod=()=>D.products[repo],current=()=>D.runs[rid],historyFor=()=>Object.values(D.runs).filter(x=>x.repo==repo).reverse()
 async function api(op,args){
@@ -140,6 +140,7 @@ function elapsed(n){
  return String(Math.floor(d/600)).padStart(2,'0')+':'+String(Math.floor(d/10)%60).padStart(2,'0')+'.'+d%10
 }
 function timer(s){
+ if(isHome()&&s?.seconds!=null&&(s.end||(!s.start&&s.seconds)))return elapsed(s.seconds)
  if(!s?.start)return '—'
  if(s.end)return elapsed(s.end-s.start)
  return '<span data-clock="'+s.start+'">'+elapsed(time()-s.start)+'</span>'
@@ -150,14 +151,14 @@ setInterval(()=>{
   if(el.textContent!==value)el.textContent=value
  }
 },100)
-const modeName=r=>r.local_only?T('Helyi próba','Local trial'):r.dry?T('Teljes próba','Full trial'):T('Éles kiadás','Production release')
+const modeName=r=>r.mode==='ci'?'CI':r.local_only?T('Helyi próba','Local trial'):r.dry?T('Teljes próba','Full trial'):T('Éles kiadás','Production release')
 function table(headers,rows,times=[]){
  const cells=(row,tag)=>'<tr>'+row.map((v,i)=>'<'+tag+(times.includes(i)?' class="num"':'')+'>'+(v||'—')+'</'+tag+'>').join('')+'</tr>'
  return '<div class="gridScroll"><table><thead>'+cells(headers,'th')+'</thead><tbody>'+rows.map(row=>cells(row,'td')).join('')+'</tbody></table></div>'
 }
 function historyTable(h){
  const keys=[...new Set([...platforms(),'build','publish',...h.flatMap(x=>Object.keys(x.steps))])]
- const headers=[T('Verzió','Version'),T('Futás','Run'),T('Dátum','Date'),T('Állapot','Status'),...keys.map(k=>titles[k]||E(k)),T('Összesen','Total')]
+ const headers=[T('Verzió','Version'),T('Futás','Run'),T('Dátum','Date'),T('Állapot','Status'),...keys.map(k=>stageLabel(k)||E(k)),T('Összesen','Total')]
  return table(headers,h.map(x=>['<button data-run="'+x.id+'">'+E(x.version)+' ↗</button>',modeName(x)+' · '+E(x.branch||'main')+' · '+x.sha.slice(0,8),stamp(x.start),status[x.state],...keys.map(k=>x.steps[k]?'<span style="color:'+color(x.steps[k].state)+'">'+status[x.steps[k].state]+' · '+timer(x.steps[k])+'</span>':'—'),timer(x)]),keys.concat('total').map((_,i)=>4+i))
 }
 function trials(){
@@ -196,7 +197,7 @@ function retryButton(run,s){
 }
 function displayState(s){
  if(s.state==='waiting'&&['failed','cancelled'].includes(current()?.state))return 'not_run'
- return disconnected(s)?'offline':s.state
+ return !isHome()&&disconnected(s)?'offline':s.state
 }
 function releaseBanner(p,active,name,published){
  const failed=!active&&failureFor(p,historyFor())
@@ -234,6 +235,7 @@ function overview(p,r,active){
  const name=repo.slice(8).replace(/^./,x=>x.toUpperCase()),published=(p.latest||'—').replace(/^v/,'')
  patch($('title'),lockup(repo.slice(8),active?'running':'idle'))
  label('subtitle',T('Publikálva','Published')+'  '+published+'     ·     '+T('Kiadásra vár','Pending')+'  '+(p.pending?p.version:'—'))
+ if(isHome())return homeOverview(p,r,active)
  patch($('active'),active?'<button data-run="'+active.id+'">● '+modeName(active)+' '+E(active.version)+' · '+status[active.state]+'</button>':trials())
  if(active)$('trialMenu').hidePopover()
  patch($('trialMenu'),active?'':'<button id="test">'+T('Teljes próba','Full trial')+'</button>'+(platforms().length?'<button id="local"'+(platforms().some(k=>choices(k).length===1)?' disabled':'')+'>'+T('Helyi próba','Local trial')+'</button>':''))
@@ -304,6 +306,10 @@ function navigate(path){
 window.addEventListener('popstate',readPath)
 const ongoing=x=>['running','approval'].includes(x.state)
 function locationName(s){
+ if(isHome()){
+  const host=s.execution_host||s.where
+  return names[host]||({controller:T('Vezérlő','Controller'),local:'Mac'})[host]||'—'
+ }
  return s?.where==='github'&&networkText(s)&&(!s.remote||s.publish_only||s.verifying)?T('Vezérlő','Controller'):names[s?.where]
 }
 function networkText(s,compact=false){
@@ -315,6 +321,7 @@ function networkText(s,compact=false){
  return ''
 }
 function failureMessage(bad){
+ if(isHome())return homeSummary(bad)
  if(networkText(bad))return networkText(bad)
  const last=bad?.log?.trim().split('\n').at(-1)||T('A futás leállt','Run stopped')
  // gh prefixes network errors with a long URL. Keep the cause visible on narrow screens.
@@ -340,19 +347,75 @@ function liveDetails(run){
  else for(const s of queued)lines.push(title(s)+' · '+T('Vár: ','Awaiting ')+names[s.where])
  if(!lines.length){
   const blocked=steps.find(s=>s.state==='waiting')
-  if(blocked)lines.push(title(blocked)+' ← '+blocked.needs.filter(k=>!done(run.steps[k])).map(k=>titles[k]).join(', '))
+  if(blocked)lines.push(title(blocked)+' ← '+blocked.needs.filter(k=>!done(run.steps[k])).map(k=>stageLabel(k)).join(', '))
  }
  return {count,total:steps.length,waiting,lines,text:lines.join('\n')||status.waiting}
+}
+const HOME='perecix-home',isHome=()=>repo===HOME
+const homeTitles={
+ python311:'Python 3.11',python313:'Python 3.13',api:T('Web és API · CI','Web and API · CI'),
+ windows:T('Windows-tesztek','Windows tests'),mac:T('Mac web és eszközök','Mac web and tools'),
+ arm64:T('ARM64 Pi-csomag','ARM64 Pi build'),build:T('Telepítő és frissítés','Installer and update'),
+ native:T('Windows futtatókörnyezet','Windows runtime'),integration:T('Integráció és GUI','Integration and GUI'),
+ update:T('ARM64 visszaállítás','ARM64 rollback'),sign:T('Tulajdonosi aláírás','Owner signing'),
+ publish:T('Közzététel','Publication')
+}
+const stageLabel=k=>(isHome()&&homeTitles[k])||titles[k]||E(k)
+const homeModes={local:T('Helyi próba','Local trial'),trial:T('Teljes próba','Full trial'),release:T('Éles kiadás','Production release')}
+function homeAccess(p){
+ const modes=Object.keys(homeModes).filter(m=>Array.isArray(p?.eligible_modes)&&p.eligible_modes.includes(m))
+ let reason=''
+ if(monitor)reason=T('LAN-monitor · csak olvasás','LAN monitor · read only')
+ else if(!p||p.read_only!==false||!modes.length)reason=T('Csak olvasás · nincs indítási engedély','Read only · no start grant')
+ else if(!p.sha||!p.version||!D.profiles[HOME])reason=T('Hiányos kiadási adatok','Incomplete release data')
+ else {
+  const ready=(host,cap)=>D.workers[host]?.online&&D.workers[host].capabilities?.includes(cap)
+  if(!ready('windows','home'))reason=T('A Windows-gép nem áll készen','Windows worker unavailable')
+  else if(!['home','home-chrome','home-arm64'].every(c=>ready('mac',c)))reason=T('A Mac nem áll készen Chrome és ARM64 futtatására','Mac needs Chrome and ARM64 support')
+  else if(!p.guest_ready)reason=T('Az ARM64 vendéggép nem áll készen','ARM64 guest unavailable')
+  else if(Object.keys(D.profiles[HOME].stages).some(k=>k.startsWith('python')&&!['mac','windows'].some(h=>ready(h,k))))reason=T('Hiányzó Python-környezet','Python worker unavailable')
+ }
+ return {reason,modes:reason?[]:modes}
+}
+function homeOverview(p,r,active){
+ const {reason,modes}=homeAccess(p)
+ $('banner').hidden=false
+ $('banner').className='row '+(active?'running':'pending')
+ label('notice',active?status[active.state]:reason||T('Indítható','Ready'))
+ label('target','Home '+(active||p).version)
+ label('revision','main · '+(active||p).sha)
+ patch($('action'),active?'':modes.map(m=>'<button class="primary" id="'+({local:'local',trial:'test',release:'start'})[m]+'"'+(submitting?' disabled':'')+'>'+homeModes[m]+'</button>').join(''))
+ patch($('trialMenu'),'')
+ patch($('active'),active?'<button data-run="'+active.id+'">'+modeName(active)+' · '+timer(active)+'</button>':'')
+ label('context',r?[modeName(r),r.version,status[r.state],stamp(r.start),homeReason(r)].filter(Boolean).join(' · '):T('Futási terv','Run plan'))
+ patch($('controls'),r&&!active&&p.pending?'<button id="plan">'+T('Terv','Plan')+'</button>':preview&&historyFor().length?'<button id="closeRun">'+T('Vissza','Back')+'</button>':'')
+}
+function homeReason(s){
+ const reasons={offline:T('A gép nem elérhető','Worker offline'),other_local:T('Másik helyi gép vette át','Alternate local worker'),
+ fetch:T('Forráshiba','Source fetch failed'),hosted_workflow_pending:T('GitHub-futásra vár','Waiting for GitHub'),
+ awaiting_worker:T('Gépre vár','Waiting for worker'),missing_capability:T('Hiányzó futtatókörnyezet','Missing worker capability'),
+ missing_infrastructure:T('Hiányzó infrastruktúra','Missing infrastructure'),isolated_kernel_required:T('Elkülönített ARM64 gép szükséges','Isolated ARM64 guest required'),
+ awaiting_verified_statements:T('Igazolásokra vár','Awaiting verified statements'),awaiting_owner_signature:T('Tulajdonosi aláírásra vár','Awaiting owner signature'),
+ invalid_home_evidence:T('Érvénytelen igazolás','Invalid proof'),unconfirmed_execution:T('Nem igazolt futás','Unconfirmed execution'),
+ local_cache_required:T('Helyi gyorsítótár szükséges','Local cache required'),windows_runtime_required:T('Windows-környezet szükséges','Windows runtime required'),
+ awaiting_publication:T('Közzétételre vár','Awaiting publication'),remote_status_unknown:T('Ismeretlen távoli állapot','Remote status unknown')}
+ return [reasons[s.reason],reasons[s.blocker]].filter(Boolean).join(" · ")||(s.reason||s.blocker?T('A vezérlő ellenőrzést kér','Controller check required'):'')
+}
+function homeSummary(s){
+ const proof={recorded:T('Igazolás rögzítve','Proof recorded'),missing:T('Hiányzó igazolás','Proof missing'),pending:T('Igazolásra vár','Proof pending')}
+ return [locationName(s),status[s.state],homeReason(s),proof[s.proof_status],status[s.guest_state],s.seconds!=null?elapsed(s.seconds):''].filter(Boolean).join(' · ')
 }
 function tile(key){
  const id='perecix-'+key,p=D.products[id]
  if(key==='home'){
-  const badge=p?.pending?T('Új verzió','New version'):T('Csak olvasás','Read only')
-  return `<article class="tile" data-app="${id}">
-   <div class="row"><h3>${lockup(key)}</h3><span class="badge">${badge}</span></div>
+  const {reason,modes}=homeAccess(p)
+  const runs=Object.values(D.runs).filter(x=>x.repo===id).reverse(),run=runs.find(ongoing)||runs[0]
+  const badge=run&&ongoing(run)?status[run.state]:run?.state==='failed'?status.failed:p?.pending?T('Új verzió','New version'):modes.length?T('Indítható','Ready'):T('Csak olvasás','Read only')
+  return `<a href="/apps/${id}" class="tile ${run?.state||'idle'}" data-app="${id}">
+   <div class="row"><h3>${lockup(key,run?.state||'idle')}</h3><span class="badge">${badge}</span></div>
    <div class="versions">${T('Publikálva','Published')} ${E(p?.latest?.replace(/^v/,'')||'—')}</div>
    <div class="detail"><b>main · VERSION ${E(p?.version||'—')}</b><small>SHA ${E(p?.sha||'—')}</small></div>
-   <div class="meta">${T('Kiadás nem indítható','Releases disabled')}</div></article>`
+   <div class="meta">${run?timer(run)+' · ':''}${reason||modes.map(m=>homeModes[m]).join(' · ')}</div></a>`
  }
  const h=Object.values(D.runs).filter(x=>x.repo===id).reverse()
  const active=h.find(ongoing),failed=p&&failureFor(p,h),last=h.find(x=>!x.dry&&x.end)
@@ -396,6 +459,7 @@ function hostOptions(k){
  return options.map(x=>'<option value="'+x+'" '+(x===chosen?'selected':'')+'>'+(x==='auto'?T('Automatikus','Automatic'):names[x])+'</option>').join('')
 }
 function previewPlan(){
+ if(isHome())return Object.fromEntries(Object.entries(profile().stages).map(([step,v])=>[step,{step,state:'waiting',where:v.where||v.hosts[0],needs:v.needs}]))
  const p=profile(),keys=platforms()
  return Object.fromEntries([...keys,'build','publish'].map(k=>{
   const stage=p.stages[k],where=choices(k).find(x=>x!=='github'&&x===settings()[k])||choices(k)[0]
@@ -403,22 +467,33 @@ function previewPlan(){
  }))
 }
 function draw(){
- const local=plan.build.needs.length,items={source:{state:'success',where:'github'},...plan}
- const layout=Object.keys(items).join(',')
+ const local=plan.build?.needs.length,items={source:{state:'success',where:'github'},...plan}
+ const layout=repo+JSON.stringify(Object.values(items).map(s=>[s.step,s.needs]))
  if($('canvas')?.dataset.layout!==layout){
  let paths='',nodes=''
  const points={source:[20,165],build:[548,165],publish:[804,165]}
- plan.build.needs.forEach((k,i)=>points[k]=[278,Math.round((i+.5)*436/local-53)])
- if(!local)points.source=[276,165]
+ let width=1020,height=444
+ if(isHome()){
+  const depths={source:0},columns=[['source']]
+  function depth(k){
+   return depths[k]??=1+Math.max(0,...items[k].needs.filter(a=>items[a]).map(depth))
+  }
+  for(const k of Object.keys(plan))(columns[depth(k)]??=[]).push(k)
+  height=Math.max(...columns.map(c=>c.length))*142
+  width=columns.length*250
+  columns.forEach((col,i)=>col.forEach((k,j)=>points[k]=[24+i*250,(j+.5)*height/col.length-53]))
+ }else plan.build.needs.forEach((k,i)=>points[k]=[278,Math.round((i+.5)*436/local-53)])
+ if(!isHome()&&!local)points.source=[276,165]
  for(const [k,s] of Object.entries(items)){
   const [x,y]=points[k]
   for(const a of s.needs?.length?s.needs:k=='source'?[]:['source']){
+   if(!items[a])continue
    let [u,v]=points[a];u+=196;v+=53
    paths+='<path data-edge="'+k+'" d="M'+u+' '+v+' C'+(u+32)+' '+v+' '+(x-32)+' '+(y+53)+' '+x+' '+(y+53)+'" fill="none" stroke-width="2.5"/>'
   }
-  nodes+='<button id="node-'+k+'" data-step="'+k+'" style="left:'+x+'px;top:'+y+'px"><div class="row"><em id="state-'+k+'"></em><small></small></div><b>'+titles[k]+'</b><div class="dim" id="info-'+k+'"></div></button>'
+  nodes+='<button id="node-'+k+'" data-step="'+k+'" style="left:'+x+'px;top:'+y+'px"><div class="row"><em id="state-'+k+'"></em><small></small></div><b>'+stageLabel(k)+'</b><div class="dim" id="info-'+k+'"></div></button>'
  }
- patch($('view'),'<div class="scroller" id="canvas" data-layout="'+layout+'"><div class="diagram"><svg class="links" width="1020" height="444">'+paths+'</svg>'+nodes+'</div></div>')
+ patch($('view'),'<div class="scroller" id="canvas" data-layout="'+E(layout)+'"><div class="diagram" style="width:'+width+'px;height:'+height+'px"><svg class="links" width="'+width+'" height="'+height+'">'+paths+'</svg>'+nodes+'</div></div>')
  }
  for(const [k,s] of Object.entries(items)){
   const node=$('node-'+k),state=k=='publish'&&current()?.state=='approval'?'approval':displayState(s)
@@ -433,14 +508,19 @@ function draw(){
    }
   }
   node.classList.toggle('selected',step===k)
-  const clock=node.querySelector('small'),key=[s.start,s.end].join('/')
+  const clock=node.querySelector('small'),key=[s.start,s.end,s.end&&s.seconds].join('/')
   if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
-  const short=state==='not_run'?status.not_run:s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha).slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
+  if(isHome()&&k!=='source'){
+   label('info-'+k,[locationName(s),homeReason(s)].filter(Boolean).join(' · '))
+   node.title=homeSummary(s)
+   continue
+  }
+  const short=state==='not_run'?status.not_run:s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha||'—').slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
   const host=locationName(s)
   label('info-'+k,(k=='source'?'':host+' · ')+(networkText(s,true)||short||''))
   node.title=networkText(s)?host+' · '+networkText(s):''
  }
- const scale=zoom||Math.max(.73,Math.min(1,($('view').clientWidth-8)/1020))
+ const scale=zoom||Math.max(isHome() ? .55 : .73,Math.min(1,($('view').clientWidth-8)/$('canvas').firstElementChild.offsetWidth))
  label('fit',Math.round(100*scale)+'%')
  const diagram=$('canvas').firstElementChild
  if(Number(diagram.style.zoom)!==scale)diagram.style.zoom=scale
@@ -499,14 +579,16 @@ function reason(s){
  return ''
 }
 function logText(z){
+ if(isHome())return homeSummary(z)
  return monitor?[stamp(z.start),status[z.state]||z.state,z.code].filter(x=>x!=null).join(' · '):z.log
 }
 function inspect(k,refresh=false){
  step=k
  if(!refresh&&!tab)draw()
  const s=plan[k],r=current()
- label('caption',titles[k])
+ label('caption',stageLabel(k))
  if(k=='source')patch($('detail'),'<pre>'+E(r?.sha||prod().sha)+'</pre>')
+ else if(isHome())patch($('detail'),'<p>'+E(homeSummary(s))+'</p>')
  else if(!r){
  if(refresh)return
  patch($('detail'),'<p>'+T('Futási hely','Execution host')+'</p><select id="where">'+hostOptions(k)+'</select> <button class="primary" id="save">'+T('Mentés','Save')+'</button><p>'+E(s.command)+'</p>')
@@ -530,7 +612,7 @@ function drawHosts(){
   const v=D.workers[k]||{}
   const tasks=Object.values(D.runs).filter(ongoing).flatMap(x=>Object.values(x.steps)
    .filter(s=>s.state==='running'&&s.where===k)
-   .map(s=>(apps[x.repo.slice(8)]?.[0]||x.repo)+' · '+stepTitle(s)))
+   .map(s=>(apps[x.repo.slice(8)]?.[0]||x.repo)+' · '+(x.repo===HOME?homeTitles[s.step]||stepTitle(s):stepTitle(s))))
   const busy=v.busy||tasks.length>0
   const label=!v.online?'Offline':busy?T('Foglalt','Busy'):T('Szabad','Idle')
   const info=!v.online?T('Nincs kapcsolat','Disconnected'):busy?T('Feladat előkészítése','Preparing task'):T('Nincs aktív feladat','No active task')
@@ -552,6 +634,15 @@ function render(){
   return
  }
  const p=prod(),h=historyFor(),active=h.find(ongoing)
+ if(isHome()&&(!p||!profile())){
+  for(const id of ['title','subtitle','active','action','controls','trialMenu','tabs','view','jobs','context','issue'])if($(id))patch($(id),'')
+  $('banner').hidden=true
+  $('band').hidden=true
+  $('zoom').classList.add('hidden')
+  label('title','Perecix Home')
+  label('subtitle',T('Csak olvasás · a Home adatai még nem érhetők el','Read only · Home data unavailable'))
+  return
+ }
  if(!p){label('error',T('Adatok betöltése…','Loading…'));return}
  const chosen=selected&&h.find(x=>x.id===selected)
  preview=location.pathname.replace(/\/$/,'').endsWith('/plan')&&p.pending&&!active
@@ -565,25 +656,25 @@ function render(){
   $('zoom').classList.add('hidden');$('band').hidden=true
   return
  }
- $('zoom').classList.toggle('hidden',tab!=0||(!r&&!preview))
+ $('zoom').classList.toggle('hidden',tab!=0||(!r&&!preview&&!isHome()))
  $('band').hidden=!r&&!preview
  plan=r?.steps||previewPlan()
  let items=Object.values(plan)
  let issue=$('issue')
  if(!issue){issue=document.createElement('div');issue.id='issue';$('band').after(issue)}
  const failure=items.find(s=>s.state==='failed')
- patch(issue,r&&failure?'<div class="panel" style="border-left:4px solid var(--red);overflow-wrap:anywhere"><b>'+T('Hibajegy','Failure')+' · '+E(titles[failure.step])+' · '+E(locationName(failure))+'</b><p>'+E(failureMessage(failure))+'</p><p>SHA '+E(r.sha)+' · Run ID '+E(r.id)+'</p><button data-step="'+E(failure.step)+'">'+T('Hibanapló','View error')+'</button> <button id="copyIssue">'+T('Diagnosztika másolása','Copy diagnostics')+'</button></div>':'')
+ patch(issue,r&&failure?'<div class="panel" style="border-left:4px solid var(--red);overflow-wrap:anywhere"><b>'+T('Hibajegy','Failure')+' · '+E(stageLabel(failure.step))+' · '+E(locationName(failure))+'</b><p>'+E(failureMessage(failure))+'</p><p>SHA '+E(r.sha)+' · Run ID '+E(r.id)+'</p><button data-step="'+E(failure.step)+'">'+T('Hibanapló','View error')+'</button> <button id="copyIssue">'+T('Diagnosztika másolása','Copy diagnostics')+'</button></div>':'')
  if($('copyIssue'))$('copyIssue').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,failure.step,failure.where,failure.remote||'',failure.command,failure.code,failure.log].join('\n'))
- if(!r&&!preview&&tab<=1)patch($('view'),tab?'<div class="panel">'+T('Még nincs futás','No runs yet')+'</div>':'')
+ if(!r&&(tab===1||(!tab&&!preview&&!isHome())))patch($('view'),tab?'<div class="panel">'+T('Még nincs futás','No runs yet')+'</div>':'')
  else if(!tab)draw()
  else if(tab==1){
  const lanes=[...new Set([...platforms(),'build','publish',...Object.keys(plan)])]
  const scale=Math.max(1,(r.end||now)-r.start)
  const rows=lanes.map(k=>{
   const s=plan[k]
-  if(!s)return [titles[k],'—','—','—','—']
+  if(!s)return [stageLabel(k),'—','—','—','—']
   const rail=s.start?'<div class="rail"><button data-step="'+k+'" style="background:'+color(s.state)+';left:'+100*(s.start-r.start)/scale+'%;width:'+100*duration(s)/scale+'%"></button></div>':'—'
-  return [titles[k],names[s.where],status[displayState(s)],rail,timer(s)]
+  return [stageLabel(k),locationName(s),status[displayState(s)],rail,timer(s)]
  })
  patch($('view'),table([T('Lépés','Step'),T('Gép','Host'),T('Állapot','Status'),T('Idővonal','Timeline'),T('Időtartam','Duration')],rows,[4]))
  }else if(tab==2){
@@ -592,13 +683,16 @@ function render(){
  if(monitor)$('search').placeholder=T('Keresés az állapotokban · teljes napló a PC-n','Search status · full logs on PC')
  $('search').value=query;$('search').oninput=e=>{query=e.target.value;render()}
  }
- patch($('matches'),(r?[r]:h).map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>logText(z)&&logText(z).toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+titles[s.step]+' #'+z.attempt+'</p><pre>'+E(logText(z))+'</pre>':'').join('')).join('')).join('')||'—')
+ patch($('matches'),(r?[r]:h).map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>logText(z)&&logText(z).toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+stageLabel(s.step)+' #'+z.attempt+'</p><pre>'+E(logText(z))+'</pre>':'').join('')).join('')).join('')||'—')
+ }else if(tab==4&&isHome()){
+ const access=homeAccess(p)
+ patch($('view'),'<div class="panel">'+E(access.reason||access.modes.map(m=>homeModes[m]).join(' · '))+'</div>')
  }else if(tab==4){
  const hosts=platforms()
  const key=repo+p.sha+JSON.stringify([settings(),hosts.map(choices)])
  if($('preferences')?.dataset.key!==key){
  const pending=Object.fromEntries(hosts.filter(k=>$('host-'+k)?.dataset.edited).map(k=>[k,$('host-'+k).value]))
- patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+(hosts.includes('android')?'<p class="route">'+T('Az automatikus Android-feladat egyetlen elérhető gépen fut. Ha egyik gép sem alkalmas, a teljes próbánál és kiadásnál a GitHub veszi át.','Automatic Android routing picks one available machine. If neither is eligible, full trials and releases use GitHub.')+'</p>':'')+hosts.map(k=>'<p><label>'+titles[k]+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
+ patch($('view'),'<div id="preferences" class="panel"><h2>'+T('Következő futás','Next run')+'</h2>'+(hosts.includes('android')?'<p class="route">'+T('Az automatikus Android-feladat egyetlen elérhető gépen fut. Ha egyik gép sem alkalmas, a teljes próbánál és kiadásnál a GitHub veszi át.','Automatic Android routing picks one available machine. If neither is eligible, full trials and releases use GitHub.')+'</p>':'')+hosts.map(k=>'<p><label>'+stageLabel(k)+' <select id="host-'+k+'">'+hostOptions(k)+'</select></label></p>').join('')+(hosts.length?'<button id="apply" class="primary">'+T('Mentés','Save')+'</button>':'GitHub Actions')+'</div>')
  $('preferences').dataset.key=key
  for(const k of hosts){
   const el=$('host-'+k)
@@ -610,7 +704,14 @@ function render(){
  if($('apply'))$('apply').onclick=async()=>{await api('configure',{repo,commit_sha:p.sha,configuration:Object.fromEntries(hosts.map(k=>[k,$('host-'+k).value]))});for(const k of hosts)delete $('host-'+k).dataset.edited;$('apply').textContent=T('Mentve','Saved')}
  }
  }else patch($('view'),historyTable(h))
- patch($('band'),'<span>'+(!r?monitor?T('Futási terv','Run plan'):T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
+ patch($('band'),'<span>'+(!r?monitor||isHome()?T('Futási terv','Run plan'):T('A futási hely beállításához kattints egy csomópontra.','Select a node to assign a host.'):T('Eltelt idő','Elapsed')+'　'+timer(r)+'　·　'+items.filter(s=>s.state=='success').length+' / '+items.filter(s=>!['skipped','fallback','hosted'].includes(s.state)).length+' ✓')+'</span><small>'+(r?.reused?T('Ellenőrzött build újrahasználva','Verified build reused'):r?.dry?T('Publikálás nélkül','No publication'):T('Éles módban sikeres tesztek után automatikus publikálás','Production publishes automatically after successful tests'))+'</small>')
+ if(isHome()){
+  if(!r)$('band').querySelector('small').textContent=''
+  if($('copyIssue'))$('copyIssue').remove()
+  patch($('jobs'),'')
+  if($('modal').open&&step&&plan[step])inspect(step,true)
+  return
+ }
  if(!tab&&r&&(r.steps.chrome?.jobs?.length||r.steps.build.jobs?.length||r.steps.publish.jobs?.length)){
  const jobs=['chrome','build','publish'].filter(k=>r.steps[k]).flatMap(k=>(r.steps[k].jobs||[]).filter(j=>j.status!=='skipped').map(j=>({...j,k})))
  patch($('jobs'),trialTable(r)+'<div class="panel"><div class="row"><b>GitHub Actions · '+jobs.filter(j=>j.status=='success').length+' / '+jobs.length+'</b><a href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+'" target="_blank" rel="noopener">#'+Number(r.steps.build.remote||r.steps.chrome?.remote||r.steps.publish.remote)+' ↗</a></div>'+table([T('Feladat','Job'),T('Gép','Host'),T('Fázis','Phase'),T('Állapot','Status'),T('Időtartam','Duration')],jobs.map(j=>['<button data-step="'+j.k+'">'+E(j.name)+'</button>',E(j.labels?.join(' ')||j.runner),E(j.phase),E(j.status),j.start?seconds(Math.max(0,((j.end?Date.parse(j.end):Date.now())-Date.parse(j.start))/1000)):'—']),[4])+'</div>')
@@ -649,10 +750,11 @@ document.addEventListener('click',async e=>{
  if(['local','test','start'].includes(b.id)){
  $('trialMenu').hidePopover()
  const mode={local:'local',test:'trial',start:'release'}[b.id],p=prod()
+ if(isHome()&&(!homeAccess(p).modes.includes(mode)||historyFor().some(ongoing)))return
  if(mode=='release'&&!confirm(T('Sikeres tesztek után automatikus aláírás és nyilvános kiadás. Folytatod?','Sign and publish automatically after successful tests. Continue?')+'\n\n'+repo+' · v'+p.version+'\nmain · '+p.sha))return
  submitting=true;render()
  try{
- const ret=await api('start_deploy',{repo,request_id:crypto.randomUUID(),commit_sha:p.sha,configuration:{mode,version:p.version,...(mode=='local'?Object.fromEntries(platforms().map(k=>[k,choices(k).find(x=>x===settings()[k]&&x!=='github')||choices(k)[0]])):{})}})
+ const ret=await api('start_deploy',{repo,request_id:crypto.randomUUID(),commit_sha:p.sha,configuration:{mode,version:p.version,...(mode=='local'&&!isHome()?Object.fromEntries(platforms().map(k=>[k,choices(k).find(x=>x===settings()[k]&&x!=='github')||choices(k)[0]])):{})}})
  if(repo===p.repo)navigate(basePath())
  }finally{submitting=false;render()}
  }
