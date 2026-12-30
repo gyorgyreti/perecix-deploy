@@ -270,3 +270,64 @@ class Handoff(unittest.TestCase):
         (self.folder / "RELEASE.json").unlink()
         with self.assertRaises(ValueError):
             check()
+
+    def test_publication_stage(self):
+        import gzip
+
+        from deploy import home_publication as pub
+
+        self.deliver()
+        self.sign.update(self.check(), state="success")
+        run = self.run_data
+        run.update(approved=True, branch="main", request_id="release")
+        stage = partial(
+            pub.stage_publication, self.home, self.f.root, run, "mac", self.f.keys
+        )
+        raw = (
+            self.home
+            / "home-cache"
+            / run["id"]
+            / run["steps"]["build"]["id"]
+            / ev.IMAGE
+        )
+        original = raw.read_bytes()
+        final = self.home / "home-publication" / self.sign["binding"]["output_id"]
+        with patch.object(pub, "LIMIT", 20), self.assertRaises(ValueError):
+            stage()
+        self.assertEqual(list(final.parent.iterdir()), [])
+        with (
+            patch.object(pub.os, "fsync", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            stage()
+        self.assertEqual(list(final.parent.iterdir()), [])
+        final.mkdir()
+        with self.assertRaises(OSError):
+            stage()
+        final.rmdir()
+        with patch.object(pub, "CHUNK", 3):
+            result = stage()
+        self.assertEqual(len(result["paths"]), 8)
+        image = self.home / result["paths"][result["inputs"]["pending_image"]["name"]]
+        data = image.read_bytes()
+        self.assertEqual(gzip.decompress(data), original)
+        self.assertEqual(data[3:8], bytes(5))
+        other = self.home / "test.gz"
+        pub._compress(raw, other, result["inputs"]["pending_image"]["raw"])
+        self.assertEqual(data, other.read_bytes())
+        self.assertEqual(set(final.iterdir()), {image, final / "manifest.json"})
+        with patch.object(pub, "_compress", side_effect=AssertionError):
+            self.assertEqual(stage(), result)
+            for path, bad in [
+                (image, data[:-1]),
+                (image, gzip.compress(b"wrong")),
+                (raw, b""),
+                (final / "manifest.json", b"{}"),
+                (self.folder / "RELEASE.json", b"{}"),
+            ]:
+                saved = path.read_bytes()
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    stage()
+                self.assertEqual(path.read_bytes(), bad)
+                path.write_bytes(saved)
