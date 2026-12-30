@@ -419,6 +419,156 @@ class Handoff(unittest.TestCase):
                 "unconfirmed" if scenario in ("before", "unchanged") else "verified",
             )
 
+    def test_upload(self):
+        from dataclasses import asdict
+
+        from deploy import home_stage
+        from deploy import home_upload as up
+        from test_home_metadata import check_metadata
+
+        run = self.signed_run()
+        pub = run["steps"]["publish"]
+        pub["stage_job"] = "a" * 32
+        pub["stage_result"] = home_stage.stage(
+            self.home, self.f.root, home_stage.assignment(run), "mac", self.f.keys
+        )
+        stage, data = home_stage.accept(run, pub["stage_result"], "mac")
+        api, pin = check_metadata(self, run, stage, data)
+        pub["metadata"] = {
+            "pin": asdict(pin),
+            "state": "verified",
+            "intent": pin.commit,
+        }
+        identity = up.home_release.identity(
+            api, run, pin, self.home, self.f.root, "mac", self.f.keys
+        )
+        tag = identity["tag"]
+        release = {
+            "id": 42,
+            "url": up.github.URL + "/releases/42",
+            "tag_name": tag,
+            "target_commitish": pin.commit,
+            "draft": True,
+            "prerelease": False,
+            "assets": [],
+        }
+        snapshot = {
+            "repo": up.github.FULL,
+            "complete": True,
+            "tag": {
+                "ref": "refs/tags/" + tag,
+                "object": {"type": "commit", "sha": pin.commit},
+            },
+            "releases": [release],
+        }
+        saved, _ = up.home_release.decide(identity, snapshot)
+        task = up.assignment(run, saved)
+
+        def execute(job=task):
+            return up.upload(self.home, self.f.root, job, "mac", self.f.keys)
+
+        with (
+            patch.object(up.sys, "platform", "darwin"),
+            patch.object(up.github, "request", api),
+            patch.object(up.github, "snapshot", return_value=snapshot),
+            patch.object(up, "_sync_directory"),
+            patch.object(up, "_run") as gh,
+            patch.object(up.http.client, "HTTPSConnection") as connect,
+        ):
+            gh.return_value.stdout = b"fake_secret"
+            client = connect.return_value
+            client.getresponse.return_value.status = 201
+            sent = []
+
+            def send(method, target, *, body, headers):
+                sent.append((method, target, body.read(), headers["Content-Length"]))
+
+            client.request.side_effect = send
+            for change in (
+                {"size": 0},
+                {"name": "../x"},
+                {"id": "f" * 32},
+                {"commit": pin.source},
+                {"path": "other"},
+            ):
+                with self.assertRaises(ValueError):
+                    execute(task | change)
+            for obj, change in (
+                (snapshot, {"complete": False}),
+                (release, {"id": 43}),
+                (release, {"draft": False}),
+                (release, {"target_commitish": pin.source}),
+            ):
+                with patch.dict(obj, change), self.assertRaises(ValueError):
+                    execute()
+            with (
+                patch.object(up.sys, "platform", "win32"),
+                self.assertRaises(ValueError),
+            ):
+                execute()
+            gh.assert_not_called()
+            result = execute()
+            connect.assert_called_once_with("uploads.github.com", timeout=60)
+            self.assertEqual(
+                gh.call_args.args[0],
+                ["gh", "auth", "token", "--hostname", "github.com"],
+            )
+            with self.assertRaises(ValueError):
+                up.accept(run, saved, result | {"id": "f" * 32}, "mac")
+            self.assertEqual(result["state"], "success")
+            self.assertEqual(up.accept(run, saved, result, "mac"), "readback_required")
+            self.assertEqual(
+                sent,
+                [
+                    (
+                        "POST",
+                        "/" + up.github.ROOT + "/releases/42/assets?name=RELEASE.json",
+                        data,
+                        str(len(data)),
+                    )
+                ],
+            )
+            self.assertEqual(execute()["state"], "unconfirmed")
+            self.assertEqual(len(sent), 1)
+            release["assets"].append(
+                {
+                    "name": task["name"],
+                    "state": "uploaded",
+                    "size": task["size"],
+                    "digest": "sha256:" + task["sha256"],
+                }
+            )
+            with self.assertRaises(ValueError):
+                execute()
+            saved, _ = up.home_release.decide(identity, snapshot)
+            second = up.assignment(run, saved)
+            client.getresponse.side_effect = TimeoutError("fake_secret")
+            lost = execute(second)
+            self.assertNotIn("fake_secret", str(lost))
+            self.assertEqual(lost["state"], "unconfirmed")
+            self.assertEqual(execute(second), lost)
+            self.assertEqual(len(sent), 2)
+            path = self.home / stage["paths"][second["name"]]
+            self.assertEqual(sent[-1][2], path.read_bytes())
+            release["assets"].append(
+                {
+                    "name": second["name"],
+                    "state": "uploaded",
+                    "size": second["size"],
+                    "digest": "sha256:" + second["sha256"],
+                }
+            )
+            third = up.assignment(run, up.home_release.decide(identity, snapshot)[0])
+            client.getresponse.side_effect = None
+            client.getresponse.return_value.status = 422
+            self.assertEqual(execute(third)["state"], "unconfirmed")
+            self.assertEqual(execute(third)["state"], "unconfirmed")
+            self.assertEqual(len(sent), 3)
+            release["assets"].pop()
+            path.write_bytes(b"x" * second["size"])
+            with self.assertRaises(ValueError):
+                execute(second)
+
     def test_stage_contract(self):
         from deploy import home_stage as stage
 
