@@ -167,3 +167,33 @@ def accept(run, result):
             sign["evidence"] = result["evidence"]
             return True
     return False
+
+
+def companion(run, files):
+    """Match Home verifier receipts to an already validated Controller run."""
+    from .engine import Engine
+    from .home import RUNTIMES
+    from .home_evidence import validate
+
+    build = run["steps"]["build"]
+    sign = run["steps"]["sign"]
+    require(build["state"] == sign["state"] == "success")
+    validate(Engine.task(run, build), build["evidence"])
+    require(reconcile(run) == "awaiting_publication")
+    source = build["evidence"]["files"]
+    expected = {
+        "RELEASE.json": sign["evidence"]["files"]["RELEASE.json"],
+        "app.tar.gz": source["data/controller/app.tar.gz"],
+        **{
+            f"{p}-runtime.tar.gz": source[f"data/controller/{p}/runtime.tar.gz"]
+            for p in RUNTIMES
+        },
+    }
+    require(digest(files) == digest(expected))
+    return dict(
+        sha=run["sha"],
+        version=run["version"],
+        manifest_sha256=build["evidence"]["manifest_sha256"],
+        output_id=sign["binding"]["output_id"],
+        files=files,
+    )

@@ -166,3 +166,46 @@ class Handoff(unittest.TestCase):
         (self.f.root / ev.WEB_INPUTS[0]).write_bytes(b"bad")
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_companion(self):
+        import subprocess
+        import sys
+
+        self.deliver()
+        run = self.run_data
+        run.update(approved=True, branch="main", request_id="release")
+        self.assertTrue(home_signing.accept(run, dict(self.check(), code=0, state="success")))
+        self.sign.update(state="success")
+        stage = self.home / "desktop"
+        stage.mkdir()
+        cache = self.home / "home-cache" / run["id"] / self.f.pins["producer_id"]
+        shutil.copyfile(self.folder / "RELEASE.json", stage / "RELEASE.json")
+        shutil.copyfile(cache / fixture.contract.APP, stage / "app.tar.gz")
+        for platform, path in fixture.contract.RUNTIMES.items():
+            shutil.copyfile(cache / path, stage / f"{platform}-runtime.tar.gz")
+
+        def receipts():
+            return json.loads(subprocess.check_output([
+                sys.executable, "-m", "server.controller_companion", str(stage),
+                run["version"], str(self.f.root / fixture.FILES[1]),
+            ]))
+
+        files = receipts()
+        proof = home_signing.companion(run, files)
+        self.assertEqual(proof["output_id"], self.folder.name)
+        self.assertEqual(proof["manifest_sha256"], self.sign["request"]["manifest_sha256"])
+        for obj, key in (
+            (run, "sha"),
+            (self.sign["binding"], "output_id"),
+            (run["steps"]["build"]["evidence"], "manifest_sha256"),
+            (files["RELEASE.json"], "sha256"),
+        ):
+            with patch.dict(obj, {key: "0" * len(obj[key])}), self.assertRaises(ValueError):
+                home_signing.companion(run, files)
+        # A gzip timestamp change preserves signed contents but breaks provenance.
+        with (stage / "app.tar.gz").open("r+b") as stream:
+            stream.seek(4)
+            stream.write(b"TIME")
+        changed = receipts()
+        with self.assertRaises(ValueError):
+            home_signing.companion(run, changed)
