@@ -64,6 +64,10 @@ def profile(prefix, folder=".github/scripts", mobile=False, extras=None, capture
     )
 
 
+def planned_stage(where, command, *needs):
+    return dict(where=where, command=command, needs=list(needs), required=True)
+
+
 PRODUCTS = {
     "perecix-capture": profile("Perecix-Capture", capture=True),
     "perecix-app": profile(
@@ -75,6 +79,22 @@ PRODUCTS = {
         mobile=True,
         extras={"mac": ["keychain-test"], "windows": ["keychain-test.exe"]},
     ),
+    "perecix-home": dict(
+        version="VERSION",
+        local=False,
+        stages={
+            "windows": planned_stage("windows", "windows-tests"),
+            "mac": planned_stage("mac", "web-and-dev-tool"),
+            "arm64": planned_stage("local", "docker-arm64-pi"),
+            "build": planned_stage("local", "installer-runtime-update", "mac", "arm64"),
+            "integration": planned_stage(
+                "isolated", "simulated-integration-gui", "windows", "build"
+            ),
+            "update": planned_stage("isolated", "migration-update-rollback", "build"),
+            "sign": planned_stage("local", "ed25519", "integration", "update"),
+            "publish": planned_stage("github", "github-release", "sign"),
+        },
+    ),
 }
 
 # Windows registration writes HKCU even with a disposable user-data directory.
@@ -85,6 +105,13 @@ PRODUCTS["perecix-safe"]["stages"]["chrome"] = {
     "files": [],
     "outputs": [],
     "workflow": "test-safe-chrome",
+}
+
+
+# Registration permits planning only. Execution and repository writes require opt-in.
+DEPLOYABLE = {
+    name: PRODUCTS[name]
+    for name in ("perecix-capture", "perecix-app", "perecix-notes", "perecix-safe")
 }
 
 

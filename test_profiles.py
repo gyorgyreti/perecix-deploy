@@ -10,7 +10,7 @@ from unittest.mock import patch
 from deploy.engine import Engine, advance, finish
 from deploy.github import complete
 from deploy.packages import collect, digest, handoff, valid_manifest
-from deploy.profiles import PRODUCTS, build_ref
+from deploy.profiles import DEPLOYABLE, build_ref
 
 
 class Profiles(unittest.TestCase):
@@ -27,7 +27,7 @@ class Profiles(unittest.TestCase):
             "extension",
             "chrome",
         ]
-        for repo in PRODUCTS:
+        for repo in DEPLOYABLE:
             self.e.data["products"][repo] = dict(
                 repo=repo, sha=self.sha, version="1.0.0", pending=True
             )
@@ -55,7 +55,7 @@ class Profiles(unittest.TestCase):
             ),
         )
         a = result["artifact"]
-        spec = PRODUCTS[t["repo"]]
+        spec = DEPLOYABLE[t["repo"]]
         if spec["local"]:
             a.pop("sha256")
             a["files"] = {
@@ -70,7 +70,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(self.beat(h, result), dict(ack=t["id"]))
 
     def test_platforms(self):
-        for repo, spec in PRODUCTS.items():
+        for repo, spec in DEPLOYABLE.items():
             for mode in ["local", "trial"]:
                 with self.subTest(repo=repo, mode=mode):
                     r = self.start(repo, mode=mode)
@@ -235,7 +235,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(mobile["state"], "fallback")
 
     def test_fallback(self):
-        for i, repo in enumerate(PRODUCTS):
+        for i, repo in enumerate(DEPLOYABLE):
             r = self.start(repo)
             h = "windows"
             t = self.beat(h)["task"]
@@ -304,7 +304,7 @@ class Profiles(unittest.TestCase):
         )
 
     def test_inputs(self):
-        for repo, spec in PRODUCTS.items():
+        for repo, spec in DEPLOYABLE.items():
             names = {s["outputs"][0] for s in spec["stages"].values() if s["outputs"]}
             self.assertTrue(complete(repo, names))
             self.assertFalse(complete(repo, names - {next(iter(names))}))

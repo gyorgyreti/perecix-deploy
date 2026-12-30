@@ -7,7 +7,8 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore
 
-from .base import PORT, PRODUCTS, VERSION_FILES
+from .base import PORT, VERSION_FILES
+from .profiles import DEPLOYABLE
 from .cli import FAVICON, ui_html, ui_path
 
 
@@ -23,7 +24,7 @@ def job(item):
 
 def snapshot(data):
     result = pick(data, "server_time max_attempts")
-    result["profiles"] = PRODUCTS
+    result["profiles"] = DEPLOYABLE
     result["products"] = {
         k: pick(p, "repo version latest pending sha seen")
         for k, p in data["products"].items()
@@ -35,12 +36,12 @@ def snapshot(data):
     result["config"] = {
         k: pick(v, "windows mac android chrome extension")
         for k, v in data["config"].items()
-        if k in PRODUCTS
+        if k in DEPLOYABLE
     }
     result["runs"] = {}
     result["trial_routes"] = {}
     for key, r in data["runs"].items():
-        if r["repo"] not in PRODUCTS:
+        if r["repo"] not in DEPLOYABLE:
             continue
         run = pick(r, "id repo version sha dry state start end mode branch local_only")
         result["runs"][key] = run

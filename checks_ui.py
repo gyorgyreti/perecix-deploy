@@ -7,14 +7,14 @@ from playwright.sync_api import sync_playwright
 
 from deploy.cli import ui_path, ui_html, FAVICON, DEPLOY_LINE
 from deploy.engine import new_run
-from deploy.profiles import PRODUCTS
+from deploy.profiles import DEPLOYABLE
 
 repo = "perecix-capture"
 p = dict(repo=repo, version="1.5.2", latest="v1.5.1", pending=True, sha="a" * 40)
 r = new_run(p, {})
 r.update(state="success", end=r["start"])
 data = dict(
-    profiles=PRODUCTS,
+    profiles=DEPLOYABLE,
     products={repo: p},
     runs={r["id"]: r},
     config={},
@@ -232,7 +232,7 @@ with sync_playwright() as pw:
             )
             for h in ["mac", "windows"]
         }
-        for name, spec in PRODUCTS.items():
+        for name, spec in DEPLOYABLE.items():
             data["products"][name] = {**p, "repo": name}
             send()
             page.click("#back")
@@ -271,7 +271,7 @@ with sync_playwright() as pw:
             assert not errors, errors
         page.click("#back")
     data["products"] = {
-        name: {**p, "repo": name, "version": "1.5.3"} for name in PRODUCTS
+        name: {**p, "repo": name, "version": "1.5.3"} for name in DEPLOYABLE
     }
     data["workers"] = {
         k: {"online": True, "busy": False, "capabilities": []}

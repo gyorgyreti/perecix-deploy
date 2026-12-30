@@ -9,14 +9,13 @@ from pathlib import Path
 
 from .network import read
 from .profiles import HOSTS as HOSTS
-from .profiles import PRODUCTS as PRODUCTS
+from .profiles import DEPLOYABLE, PRODUCTS as PRODUCTS
 
 HOME = Path(os.environ.get("DEPLOY_HOME", Path.home() / ".perecix-deploy")).resolve()
 HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 OWNER = "gyorgyreti"
 VERSION_FILES = {repo: spec["version"] for repo, spec in PRODUCTS.items()}
-VERSION_FILES["perecix-home"] = "VERSION"
 PORT = 14640
 
 
@@ -60,7 +59,7 @@ def run(*a, cwd=None, timeout=60):
 
 
 def api(repo, path, method="GET", **fields):
-    if repo not in VERSION_FILES or (repo not in PRODUCTS and method != "GET"):
+    if repo not in VERSION_FILES or (repo not in DEPLOYABLE and method != "GET"):
         raise ValueError("Unknown repository")
     args = ["gh", "api", "--method", method, f"repos/{OWNER}/{repo}/{path}"]
     for k, v in fields.items():

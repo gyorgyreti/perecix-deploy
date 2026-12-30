@@ -105,7 +105,9 @@ class Tests(unittest.TestCase):
         repo, sha = "perecix-home", "b" * 40
         replies = {
             "commits/main": {"sha": sha},
-            "contents/VERSION?ref=" + sha: {"content": base64.b64encode(b"0.122.0\r\n")},
+            "contents/VERSION?ref=" + sha: {
+                "content": base64.b64encode(b"0.122.0\r\n")
+            },
             "releases?per_page=50": [],
         }
         with patch("deploy.base.api", side_effect=lambda r, path: replies[path]):
@@ -120,11 +122,52 @@ class Tests(unittest.TestCase):
                     (p["repo"], p["sha"], p["version"], p["latest"], p["pending"]),
                     (repo, sha, "0.122.0", tag, pending),
                 )
-        args = dict(repo=repo, commit_sha=sha,
-                    configuration=dict(mode="release", version="0.122.0"))
-        for op in ("start_deploy", "configure", "get_release_plan", "verify_candidate"):
+        args = dict(
+            repo=repo,
+            commit_sha=sha,
+            configuration=dict(mode="release", version="0.122.0"),
+        )
+        for op in ("start_deploy", "configure", "verify_candidate"):
             with self.assertRaisesRegex(ValueError, "Read-only"):
                 self.e.call(op, args)
+        self.assertFalse(self.e.data["runs"])
+
+    def test_home_plan(self):
+        from graphlib import TopologicalSorter
+        from deploy.base import api
+
+        repo, sha = "perecix-home", "b" * 40
+        self.e.data["products"][repo] = dict(repo=repo, sha=sha, version="0.122.0")
+        args = dict(repo=repo, commit_sha=sha)
+        for mode in ("local", "trial", "release"):
+            args["configuration"] = dict(mode=mode, version="0.122.0")
+            steps = self.e.call("get_release_plan", args)
+            graph = {k: s["needs"] for k, s in steps.items()}
+            self.assertEqual(
+                list(TopologicalSorter(graph).static_order())[-1], "publish"
+            )
+            self.assertEqual(
+                graph,
+                {
+                    "windows": [],
+                    "mac": [],
+                    "arm64": [],
+                    "build": ["mac", "arm64"],
+                    "integration": ["windows", "build"],
+                    "update": ["build"],
+                    "sign": ["integration", "update"],
+                    "publish": ["sign"],
+                },
+            )
+            self.assertTrue(all(s["required"] for s in steps.values()))
+            for web in (True, False):
+                with self.assertRaisesRegex(ValueError, "Read-only"):
+                    self.e.call("start_deploy", args, web=web)
+        with self.assertRaisesRegex(ValueError, "Only discovered"):
+            self.e.call("get_release_plan", args | dict(commit_sha="c" * 40))
+        with patch("deploy.base.run") as run, self.assertRaises(ValueError):
+            api(repo, "releases", "POST")
+        run.assert_not_called()
         self.assertFalse(self.e.data["runs"])
 
     def test_only_new_main(self):

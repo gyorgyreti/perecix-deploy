@@ -13,7 +13,7 @@ from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from . import isolation, network
 from .isolation import trial_routes
 from .packages import valid_manifest
-from .profiles import capable, script
+from .profiles import DEPLOYABLE, capable, script
 from .publication import resume_blocker
 
 
@@ -39,6 +39,10 @@ def plan(repo, config):
     stages = {}
     profile = PRODUCTS[repo]
     for k, spec in profile["stages"].items():
+        if "where" in spec:
+            stages[k] = step(k, spec["where"], list(spec["needs"]), spec["command"])
+            stages[k]["required"] = spec["required"]
+            continue
         host = config.get(k, spec["hosts"][0])
         if host not in spec["hosts"] + ["github"]:
             raise ValueError("Incompatible platform")
@@ -52,6 +56,8 @@ def plan(repo, config):
             stages[k]["workflow"] = spec["workflow"]
             if host == "github":
                 stages[k]["command"] = spec["workflow"] + ".yml"
+    if "publish" in stages:
+        return stages
     stages["build"] = step("build", "github", list(stages), profile["build"])
     stages["publish"] = step("publish", "github", ["build"], profile["publish"])
     return stages
@@ -474,14 +480,14 @@ class Engine:
         )
 
     def call(self, op, a, web=False):
-        if a.get("repo") in VERSION_FILES and a["repo"] not in PRODUCTS and op in (
-            "verify_candidate", "get_release_plan", "configure", "start_deploy"
+        if a.get("repo") not in DEPLOYABLE and op in (
+            "verify_candidate",
+            "configure",
+            "start_deploy",
         ):
             raise ValueError("Read-only repository / Csak olvasható tároló")
         candidate_product = None
         if op == "verify_candidate":
-            if a["repo"] not in PRODUCTS:
-                raise ValueError("Unknown repository")
             from .github import candidate
 
             candidate_product = candidate(a["repo"], a["branch"], a["commit_sha"])
@@ -505,7 +511,7 @@ class Engine:
                             trial_routes={k: trial_routes(r) for k, r in runs.items()},
                             server_time=time.time(),
                             workers=self.hosts(),
-                            profiles=PRODUCTS,
+                            profiles=DEPLOYABLE,
                             publication_blocks={
                                 x["id"]: resume_blocker(self.data, x)
                                 for x in runs.values()
@@ -560,6 +566,7 @@ class Engine:
                     raise ValueError("Release requires main and an exact version")
                 cfg.update(dry=mode != "release", local_only=mode == "local")
                 specs = PRODUCTS[repo]["stages"]
+                specs = {k: v for k, v in specs.items() if "hosts" in v}
                 if set(cfg) - set(specs) - {"dry", "local_only"}:
                     raise ValueError("Unknown configuration")
                 reasons = {}
@@ -671,6 +678,8 @@ class Engine:
                 self.notify()
                 return {"run_id": r["id"]}
             r = runs[a["run_id"]]
+            if r["repo"] not in DEPLOYABLE and op in ("approve", "retry_step"):
+                raise ValueError("Read-only repository / Csak olvasható tároló")
             steps = r["steps"]
             if op == "get_deploy_status":
                 return self.summary(r)

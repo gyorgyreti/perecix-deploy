@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from deploy import github, guest, isolation, packages
 from deploy.engine import Engine, advance
-from deploy.profiles import PRODUCTS
+from deploy.profiles import DEPLOYABLE
 
 
 class Isolation(unittest.TestCase):
@@ -30,7 +30,7 @@ class Isolation(unittest.TestCase):
     def data(self, repo, host):
         files = {
             pattern.replace("*", "sample"): "b" * 64
-            for pattern in PRODUCTS[repo]["stages"][host]["files"]
+            for pattern in DEPLOYABLE[repo]["stages"][host]["files"]
         }
         meta = dict(platform=host, files=files, key="c" * 40, commit=self.sha)
         req = dict(input=meta, id="d" * 32, repo=repo, boot="1" * 32)
@@ -49,7 +49,7 @@ class Isolation(unittest.TestCase):
 
     @patch.object(isolation, "GUEST_PROTOCOL", 1)
     def test_receipt_requires_complete_ordered_checks_and_correct_source(self):
-        for repo in PRODUCTS:
+        for repo in DEPLOYABLE:
             for host in isolation.PROVIDERS:
                 req, ok = self.data(repo, host)
                 for bad in [
@@ -144,7 +144,7 @@ class Isolation(unittest.TestCase):
             self.assertTrue(isolation.check_handoff(run, []))
 
     def test_remote_evidence(self):
-        for repo in PRODUCTS:
+        for repo in DEPLOYABLE:
             for host in ["windows", "mac"]:
                 req, result = self.data(repo, host)
                 run = dict(

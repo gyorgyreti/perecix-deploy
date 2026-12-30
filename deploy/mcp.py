@@ -5,7 +5,7 @@ import sys
 import urllib.request
 
 from .base import HOME, PORT, clean
-from .profiles import PRODUCTS
+from .profiles import DEPLOYABLE
 
 
 def stdio(ops):
@@ -41,7 +41,7 @@ def stdio(ops):
                                     + ["github"]
                                     + (["auto"] if len(spec["hosts"]) > 1 else [])
                                 }
-                                for product in PRODUCTS.values()
+                                for product in DEPLOYABLE.values()
                                 for k, spec in product["stages"].items()
                             },
                         },
