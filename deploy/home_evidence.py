@@ -8,13 +8,14 @@ import stat
 import tempfile
 from pathlib import Path
 
-from .home import PI_OUTPUTS, WEB_INPUTS, WINDOWS_CHECKS
+from .home import BUILD_FILES, BUILD_PARTS, PI_OUTPUTS, WEB_INPUTS, WINDOWS_CHECKS
 from .packages import digest
 
 KINDS = {
     "windows": ("windows", "windows-tests"),
     "mac": ("mac", "web-dist"),
     "arm64": ("linux-arm64", "pi-payload"),
+    "build": ("multi", "unsigned-build"),
 }
 
 
@@ -60,6 +61,21 @@ def safe_name(name):
     )
 
 
+def build_origin(task, files):
+    payload = task["payload"]
+    validate(dict(task, step="arm64", id=task["payload_id"]), payload)
+    require(all(files[name] == payload["files"][name] for name in PI_OUTPUTS))
+    return {
+        "payload_id": task["payload_id"],
+        "payload_manifest_sha256": payload["manifest_sha256"],
+        "PERECIX_BOOT_TAG": payload["PERECIX_BOOT_TAG"],
+        "packages": {
+            kind: {"platform": platform, "files": list(names)}
+            for kind, (platform, names) in BUILD_PARTS.items()
+        },
+    }
+
+
 def validate(task, evidence):
     body = identity(task)
     step = task["step"]
@@ -68,7 +84,7 @@ def validate(task, evidence):
     else:
         files = evidence["files"]
         require(isinstance(files, dict))
-        required = WEB_INPUTS if step == "mac" else PI_OUTPUTS
+        required = {"mac": WEB_INPUTS, "arm64": PI_OUTPUTS, "build": BUILD_FILES}[step]
         require(all(name in files and files[name]["size"] > 0 for name in required))
         for name, item in files.items():
             safe_name(name)
@@ -82,6 +98,8 @@ def validate(task, evidence):
                 and re.fullmatch("[a-f0-9]{64}", item["sha256"])
             )
         body.update(files=files)
+        if step == "build":
+            body.update(build_origin(task, files))
         if step == "arm64":
             web = task["web"]
             validate(dict(task, step="mac", id=task["web_id"]), web)
@@ -176,6 +194,11 @@ def record(home, task, path, env):
     names = PI_OUTPUTS
     if task["step"] == "mac":
         names = web_names(path)
+    elif task["step"] == "build":
+        names = BUILD_FILES
+        verify_checkout(path, task["web"])
+        verify_checkout(path, task["payload"])
+        require(env["PERECIX_BOOT_TAG"] == task["payload"]["PERECIX_BOOT_TAG"])
     else:
         web = task["web"]
         verify_checkout(path, web)
@@ -189,8 +212,13 @@ def record(home, task, path, env):
         stage = Path(tmp) / "files"
         stage.mkdir()
         copy_files(path, stage, names)
-        evidence = seal(dict(body, files=inventory(stage)))
+        files = inventory(stage)
+        if task["step"] == "build":
+            body.update(build_origin(task, files))
+        evidence = seal(dict(body, files=files))
         validate(task, evidence)
+        with (cache / (task["id"] + ".sha256")).open("x") as pin:
+            pin.write(evidence["manifest_sha256"])
         stage.rename(cache / task["id"])
     return evidence
 
@@ -199,6 +227,8 @@ def restore(home, task, evidence, path):
     validate(task, evidence)
     require(task["step"] != "windows")
     cache = directory(home, ("home-cache", task["run_id"], task["id"]))
+    pin = checked(cache.with_suffix(".sha256"), False)
+    require(pin.read_text() == evidence["manifest_sha256"])
     require(inventory(cache) == evidence["files"])
     copy_files(cache, path, evidence["files"])
     verify_checkout(path, evidence)

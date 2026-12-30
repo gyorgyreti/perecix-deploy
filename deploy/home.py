@@ -83,6 +83,22 @@ WEB_INPUTS = ("central/dist/index.html", "boot/wifi/page/dist/index.html")
 PI_OUTPUTS = ("data/boot/payload.tar.gz", "data/boot/payload.json")
 
 
+RUNTIMES = ("macos-arm64", "macos-x64", "windows-x64")
+BUILD_PARTS = {
+    "controller-app": ("portable", ["data/controller/app.tar.gz"]),
+    **{
+        "controller-runtime-" + target: (
+            target,
+            [f"data/controller/{target}/runtime.tar.gz"],
+        )
+        for target in RUNTIMES
+    },
+    "pi-image": ("linux-arm64", ["data/boot/perecix-home.img"]),
+    "pi-update-inputs": ("linux-arm64", list(PI_OUTPUTS)),
+}
+BUILD_FILES = tuple(name for _, files in BUILD_PARTS.values() for name in files)
+
+
 def arm_docker(env):
     # Use the same local daemon for discovery, the workshop and boot_env.
     docker = shutil.which("docker")
@@ -146,13 +162,32 @@ def pi_commands(path, env, launcher):
 
 
 def execute_home(step, host, path, env, stop, report, invoke):
-    if (step, host) not in (("windows", "windows"), ("mac", "mac"), ("arm64", "mac")):
+    if (step, host) not in (
+        ("windows", "windows"),
+        ("mac", "mac"),
+        ("arm64", "mac"),
+        ("build", "mac"),
+    ):
         raise ValueError("Invalid Home stage")
     tools = home_tools(host)
     if not tools:
         return dict(state="infra", code=-1, log="Home tools unavailable")
     launcher, npm = tools
-    if step == "arm64":
+    if step == "build":
+        if not arm_docker(env):
+            return {"state": "infra", "code": -1, "log": "Missing ARM64 Docker"}
+        commands, python = prepare(False, env, launcher)
+        commands.extend(
+            [python, "devtool/python/build_runtime.py", "--platform", target]
+            for target in RUNTIMES
+        )
+        commands.extend(
+            [
+                [python, "-m", "tools.controller_packages"],
+                [python, "-m", "tools.boot_env", "image", "--reuse-payload"],
+            ]
+        )
+    elif step == "arm64":
         commands = pi_commands(path, env, launcher)
         if not commands:
             return {
@@ -175,8 +210,7 @@ def execute_home(step, host, path, env, stop, report, invoke):
     return dict(state="success", code=0)
 
 
-def check_commands(step, env, launcher, npm):
-    win = step == "windows"
+def prepare(win, env, launcher):
     venv = Path(env["HOME"]) / "venv"
     python = str(venv / ("Scripts/python.exe" if win else "bin/python"))
     env.update(
@@ -186,6 +220,12 @@ def check_commands(step, env, launcher, npm):
         [*launcher, "-I", "-m", "venv", str(venv)],
         [python, "-m", "pip", "install", "-r", "requirements-dev.txt"],
     ]
+    return commands, python
+
+
+def check_commands(step, env, launcher, npm):
+    win = step == "windows"
+    commands, python = prepare(win, env, launcher)
     if win:
         commands.append(
             [

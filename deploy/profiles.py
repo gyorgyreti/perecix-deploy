@@ -5,7 +5,14 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .home import PI_OUTPUTS, arm_docker, home_environment, home_tools
+from .home import (
+    BUILD_FILES,
+    BUILD_PARTS,
+    PI_OUTPUTS,
+    arm_docker,
+    home_environment,
+    home_tools,
+)
 
 HOSTS = ("windows", "mac")
 
@@ -111,7 +118,14 @@ PRODUCTS = {
                 "outputs": ["home-pi-payload"],
                 "required": True,
             },
-            "build": planned_stage("local", "installer-runtime-update", "mac", "arm64"),
+            "build": {
+                "hosts": ["mac"],
+                "script": "installer-runtime-update",
+                "needs": ["mac", "arm64"],
+                "files": list(BUILD_FILES),
+                "outputs": list(BUILD_PARTS),
+                "required": True,
+            },
             "integration": planned_stage(
                 "isolated", "simulated-integration-gui", "windows", "build"
             ),
@@ -190,7 +204,7 @@ def chrome_path(host):
 
 def capable(repo, k, w):
     caps = w.get("capabilities", [])
-    if repo == "perecix-home" and k == "arm64":
+    if repo == "perecix-home" and k in ("arm64", "build"):
         return "home" in caps and "home-arm64" in caps
     return repo.removeprefix("perecix-") in caps and (
         k not in ("android", "extension", "chrome") or k in caps

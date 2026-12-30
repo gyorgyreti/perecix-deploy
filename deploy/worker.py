@@ -130,9 +130,13 @@ def checkout_job(task, host, stop, report, home_env=None):
     if stop.is_set():
         return dict(state="cancelled")
     if home_env:
-        if task["step"] == "arm64":
+        if task["step"] in ("arm64", "build"):
             producer = dict(task, step="mac", id=task["web_id"])
             home_evidence.restore(HOME, producer, task["web"], path)
+        if task["step"] == "build":
+            producer = dict(task, step="arm64", id=task["payload_id"])
+            home_evidence.restore(HOME, producer, task["payload"], path)
+            home_env["PERECIX_BOOT_TAG"] = task["payload"]["PERECIX_BOOT_TAG"]
         result = execute_home(task["step"], host, path, home_env, stop, report, invoke)
         if result["state"] == "success":
             result["evidence"] = home_evidence.record(HOME, task, path, home_env)

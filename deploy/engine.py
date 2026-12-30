@@ -107,6 +107,10 @@ def advance(r, workers):
     if any(s["state"] == "failed" for s in steps.values()):
         r.update(state="failed", end=time.time())
         return
+    # Home builds are worker jobs. Desktop hosted fallback and local trial
+    # completion would dispatch or skip the build before evidence arrives.
+    if r["repo"] == "perecix-home":
+        return
     for name, s in steps.items():
         if s["state"] != "waiting" or not all(
             steps[k]["state"] in ("success", "fallback", "hosted") for k in s["needs"]
@@ -490,9 +494,12 @@ class Engine:
 
         if r["repo"] == "perecix-home":
             task["run_id"] = r["id"]
-            if s["step"] == "arm64":
+            if s["step"] in ("arm64", "build"):
                 mac = r["steps"]["mac"]
                 task.update(web_id=mac["id"], web=mac.get("evidence"))
+            if s["step"] == "build":
+                arm = r["steps"]["arm64"]
+                task.update(payload_id=arm["id"], payload=arm.get("evidence"))
         return task
 
     def call(self, op, a, web=False):
@@ -1080,6 +1087,8 @@ class Engine:
                         ).start()
                     continue
                 advance(r, self.workers)
+                if r["repo"] == "perecix-home":
+                    continue
                 for k, s in r["steps"].items():
                     if k not in ("build", "publish") and not (
                         s.get("workflow") and s["where"] == "github"

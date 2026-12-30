@@ -159,6 +159,7 @@ class Tests(unittest.TestCase):
                     "publish": ["sign"],
                 },
             )
+            self.assertEqual(steps["build"]["where"], "mac")
             self.assertTrue(all(s["required"] for s in steps.values()))
             for web in (True, False):
                 with self.assertRaisesRegex(ValueError, "Read-only"):

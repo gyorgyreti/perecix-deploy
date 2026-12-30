@@ -232,6 +232,7 @@ class HomeWorker(unittest.TestCase):
     @patch("deploy.home.arm_docker", return_value="docker")
     def test_controller_handoff(self, docker):
         from deploy.engine import Engine, new_run
+        from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
 
         asset = "central/dist/assets/main.js"
@@ -242,6 +243,13 @@ class HomeWorker(unittest.TestCase):
             elif command[-1] == "payload":
                 self.assertEqual((path / asset).read_bytes(), b"bundle")
                 names = PI_OUTPUTS
+            elif command[-1] == "tools.controller_packages":
+                names = [
+                    name for name in BUILD_FILES if name.startswith("data/controller/")
+                ]
+            elif command[-1] == "--reuse-payload":
+                self.assertEqual(env["PERECIX_BOOT_TAG"], evidence["PERECIX_BOOT_TAG"])
+                names = ["data/boot/perecix-home.img"]
             else:
                 return
             for name in names:
@@ -280,7 +288,12 @@ class HomeWorker(unittest.TestCase):
             saved = engine.data["runs"][run_data["id"]]["steps"][step]
             self.assertEqual(saved["state"], "success")
             self.assertEqual(saved["evidence"], evidence)
-        engine.db.close()
+        with patch("deploy.engine.threading.Thread") as remote:
+            engine.tick()
+            build = engine.heartbeat("mac", msg)["task"]
+            engine.tick()
+            remote.assert_not_called()
+        self.assertEqual(build["step"], "build")
         self.assertEqual(set(evidence["files"]), set(PI_OUTPUTS))
         from deploy.home_evidence import seal
 
@@ -309,6 +322,60 @@ class HomeWorker(unittest.TestCase):
         self.assertEqual((target / PI_OUTPUTS[0]).read_bytes(), b"bundle")
         self.assertEqual(
             sum(call.args[0][-1] == "build" for call in self.invoke.call_args_list), 1
+        )
+
+        self.invoke.reset_mock()
+        wrong_tag = seal(body | {"PERECIX_BOOT_TAG": ":deploy-" + "a" * 32})
+        with self.assertRaises(ValueError):
+            self.job("mac", **dict(build, id="d" * 32, payload=wrong_tag))
+        self.invoke.assert_not_called()
+        result = self.job("mac", **build)
+        commands = [c.args[0] for c in self.invoke.call_args_list]
+        self.assertEqual(
+            [cmd[1:] for cmd in commands[2:]],
+            [
+                ["devtool/python/build_runtime.py", "--platform", target]
+                for target in ("macos-arm64", "macos-x64", "windows-x64")
+            ]
+            + [
+                ["-m", "tools.controller_packages"],
+                ["-m", "tools.boot_env", "image", "--reuse-payload"],
+            ],
+        )
+        proof = result["evidence"]
+        self.assertTrue(valid_result(build, result))
+        self.assertEqual(set(proof["files"]), set(BUILD_FILES))
+        self.assertEqual(proof["payload_manifest_sha256"], evidence["manifest_sha256"])
+        self.assertEqual(len(proof["packages"]), 6)
+        unsigned = dict(proof)
+        del unsigned["manifest_sha256"]
+        for change in (
+            {"packages": {}},
+            {"payload_id": "a" * 32},
+            {"kind": "signed"},
+            {
+                "files": {
+                    **proof["files"],
+                    PI_OUTPUTS[0]: {"size": 1, "sha256": "0" * 64},
+                }
+            },
+            {"files": {**proof["files"], "linux-x64": proof["files"][PI_OUTPUTS[0]]}},
+        ):
+            self.assertFalse(
+                valid_result(build, dict(result, evidence=seal(unsigned | change)))
+            )
+        engine.heartbeat("mac", dict(msg, result=dict(result, id=build["id"])))
+        engine.db.close()
+        engine = Engine(db)
+        self.assertEqual(
+            engine.data["runs"][run_data["id"]]["steps"]["build"]["evidence"], proof
+        )
+        engine.db.close()
+        destination = self.root / "unsigned"
+        destination.mkdir()
+        restore(self.root, build, proof, destination)
+        self.assertTrue(
+            all((destination / name).read_bytes() == b"bundle" for name in BUILD_FILES)
         )
 
     def test_cache_integrity(self):
