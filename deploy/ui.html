@@ -339,7 +339,7 @@ function liveDetails(run){
  const count=steps.filter(done).length
  const tasks=steps.filter(s=>s.state==='running')
  const queued=steps.filter(s=>s.state==='waiting'&&s.needs.every(k=>done(run.steps[k])))
- const title=stepTitle
+ const title=s=>run.repo===HOME?homeTitles[s.step]||s.step:stepTitle(s)
  const waiting=!tasks.length||tasks.every(disconnected)
  const lines=tasks.map(s=>title(s)+' · '+locationName(s)+(disconnected(s)?' ('+status.offline+')':''))
  if(run.state==='approval')lines.push(status.approval)
@@ -363,8 +363,8 @@ const homeTitles={
 const stageLabel=k=>(isHome()&&homeTitles[k])||titles[k]||E(k)
 const homeModes={local:T('Helyi próba','Local trial'),trial:T('Teljes próba','Full trial'),release:T('Éles kiadás','Production release')}
 function homeAccess(p){
- const modes=Object.keys(homeModes).filter(m=>Array.isArray(p?.eligible_modes)&&p.eligible_modes.includes(m))
- let reason=''
+ let modes=Object.keys(homeModes).filter(m=>Array.isArray(p?.eligible_modes)&&p.eligible_modes.includes(m))
+ let reason='',warning=''
  if(monitor)reason=T('LAN-monitor · csak olvasás','LAN monitor · read only')
  else if(!p||p.read_only!==false||!modes.length)reason=T('Csak olvasás · nincs indítási engedély','Read only · no start grant')
  else if(!p.sha||!p.version||!D.profiles[HOME])reason=T('Hiányos kiadási adatok','Incomplete release data')
@@ -373,22 +373,26 @@ function homeAccess(p){
   if(!ready('windows','home'))reason=T('A Windows-gép nem áll készen','Windows worker unavailable')
   else if(!['home','home-chrome','home-arm64'].every(c=>ready('mac',c)))reason=T('A Mac nem áll készen Chrome és ARM64 futtatására','Mac needs Chrome and ARM64 support')
   else if(!p.guest_ready)reason=T('Az ARM64 vendéggép nem áll készen','ARM64 guest unavailable')
-  else if(Object.keys(D.profiles[HOME].stages).some(k=>k.startsWith('python')&&!['mac','windows'].some(h=>ready(h,k))))reason=T('Hiányzó Python-környezet','Python worker unavailable')
+  else if(Object.keys(D.profiles[HOME].stages).some(k=>k.startsWith('python')&&!['mac','windows'].some(h=>ready(h,k)))){
+   modes=modes.filter(m=>m!=='local')
+   if(modes.length)warning=T('Hiányzó helyi Python · a GitHub veszi át az érintett teszteket','Local Python unavailable · GitHub fallback required')
+   else reason=T('Hiányzó helyi Python','Local Python unavailable')
+  }
  }
- return {reason,modes:reason?[]:modes}
+ return {reason,warning,modes:reason?[]:modes}
 }
 function homeOverview(p,r,active){
- const {reason,modes}=homeAccess(p)
+ const {reason,warning,modes}=homeAccess(p)
  $('banner').hidden=false
  $('banner').className='row '+(active?'running':'pending')
- label('notice',active?status[active.state]:reason||T('Indítható','Ready'))
+ label('notice',active?status[active.state]:reason||warning||T('Indítható','Ready'))
  label('target','Home '+(active||p).version)
  label('revision','main · '+(active||p).sha)
  patch($('action'),active?'':modes.map(m=>'<button class="primary" id="'+({local:'local',trial:'test',release:'start'})[m]+'"'+(submitting?' disabled':'')+'>'+homeModes[m]+'</button>').join(''))
  patch($('trialMenu'),'')
  patch($('active'),active?'<button data-run="'+active.id+'">'+modeName(active)+' · '+timer(active)+'</button>':'')
  label('context',r?[modeName(r),r.version,status[r.state],stamp(r.start),homeReason(r)].filter(Boolean).join(' · '):T('Futási terv','Run plan'))
- patch($('controls'),r&&!active&&p.pending?'<button id="plan">'+T('Terv','Plan')+'</button>':preview&&historyFor().length?'<button id="closeRun">'+T('Vissza','Back')+'</button>':'')
+ patch($('controls'),active&&!monitor?'<button id="cancel" class="danger" data-cancel-id="'+E(active.id)+'">'+T('Megszakítás','Cancel')+'</button>':r&&!active&&p.pending?'<button id="plan">'+T('Terv','Plan')+'</button>':preview&&historyFor().length?'<button id="closeRun">'+T('Vissza','Back')+'</button>':'')
 }
 function homeReason(s){
  const reasons={offline:T('A gép nem elérhető','Worker offline'),other_local:T('Másik helyi gép vette át','Alternate local worker'),
@@ -407,18 +411,9 @@ function homeSummary(s){
 }
 function tile(key){
  const id='perecix-'+key,p=D.products[id]
- if(key==='home'){
-  const {reason,modes}=homeAccess(p)
-  const runs=Object.values(D.runs).filter(x=>x.repo===id).reverse(),run=runs.find(ongoing)||runs[0]
-  const badge=run&&ongoing(run)?status[run.state]:run?.state==='failed'?status.failed:p?.pending?T('Új verzió','New version'):modes.length?T('Indítható','Ready'):T('Csak olvasás','Read only')
-  return `<a href="/apps/${id}" class="tile ${run?.state||'idle'}" data-app="${id}">
-   <div class="row"><h3>${lockup(key,run?.state||'idle')}</h3><span class="badge">${badge}</span></div>
-   <div class="versions">${T('Publikálva','Published')} ${E(p?.latest?.replace(/^v/,'')||'—')}</div>
-   <div class="detail"><b>main · VERSION ${E(p?.version||'—')}</b><small>SHA ${E(p?.sha||'—')}</small></div>
-   <div class="meta">${run?timer(run)+' · ':''}${reason||modes.map(m=>homeModes[m]).join(' · ')}</div></a>`
- }
+ const home=id===HOME
  const h=Object.values(D.runs).filter(x=>x.repo===id).reverse()
- const active=h.find(ongoing),failed=p&&failureFor(p,h),last=h.find(x=>!x.dry&&x.end)
+ const active=h.find(ongoing),failed=home?(h[0]?.state==='failed'?h[0]:null):p&&failureFor(p,h),last=h.find(x=>!x.dry&&x.end)
  let state='idle',badge=T('Nyugalomban','Idle'),head='',line='',foot='—'
  if(active){
   const info=liveDetails(active)
@@ -428,9 +423,16 @@ function tile(key){
  }else if(failed){
   const bad=Object.values(failed.steps).find(s=>s.state==='failed')
   state='failed';badge=status.failed
-  head=bad?.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[bad?.step]||status.failed
-  line=(locationName(bad)||'')+' · '+failureMessage(bad)
+  head=home?homeTitles[bad?.step]||status.failed:bad?.verifying?T('Publikálás ellenőrzése','Verifying publication'):titles[bad?.step]||status.failed
+  line=home?(homeReason(bad||{})||homeReason(failed)||T('A lépés sikertelen','Step failed')):(locationName(bad)||'')+' · '+failureMessage(bad)
   foot=modeName(failed)+' '+E(failed.version)+' · '+timer(failed)
+ }else if(home){
+  const {reason,warning,modes}=homeAccess(p)
+  state=p?.pending?'pending':h[0]?.state||'idle'
+  badge=p?.pending?T('Kiadásra vár','Pending'):modes.length?T('Indítható','Ready'):T('Csak olvasás','Read only')
+  head='main · VERSION '+(p?.version||'—')
+  line='SHA '+(p?.sha||'—')
+  foot=reason||warning||modes.map(m=>homeModes[m]).join(' · ')
  }else{
   if(p?.pending){state='pending';badge=T('Kiadásra vár','Pending')}
   else if(last?.state==='success'){state='success';badge='✓ '+T('Kiadva','Released')}
@@ -686,7 +688,7 @@ function render(){
  patch($('matches'),(r?[r]:h).map(x=>Object.values(x.steps).map(s=>[...s.history,s].map(z=>logText(z)&&logText(z).toLowerCase().includes(query.toLowerCase())?'<p>'+stamp(x.start)+' · '+E(x.version)+' · '+stageLabel(s.step)+' #'+z.attempt+'</p><pre>'+E(logText(z))+'</pre>':'').join('')).join('')).join('')||'—')
  }else if(tab==4&&isHome()){
  const access=homeAccess(p)
- patch($('view'),'<div class="panel">'+E(access.reason||access.modes.map(m=>homeModes[m]).join(' · '))+'</div>')
+ patch($('view'),'<div class="panel">'+E(access.reason||access.warning||access.modes.map(m=>homeModes[m]).join(' · '))+'</div>')
  }else if(tab==4){
  const hosts=platforms()
  const key=repo+p.sha+JSON.stringify([settings(),hosts.map(choices)])
@@ -758,7 +760,7 @@ document.addEventListener('click',async e=>{
  if(repo===p.repo)navigate(basePath())
  }finally{submitting=false;render()}
  }
- if(b.id=='cancel'&&confirm(T('Megszakítod a futást?','Cancel this run?')))await api('cancel_deploy',{run_id:rid})
+ if(b.id=='cancel'&&confirm(T('Megszakítod a futást?','Cancel this run?')))await api('cancel_deploy',{run_id:d.cancelId||rid})
  if(b.id=='approve'){
  const v='v'+current().version
  if(prompt(T('A nyilvános kiadáshoz írd be ','Type to publish ')+v)===v)await api('approve',{run_id:rid,confirm:v})

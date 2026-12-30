@@ -31,7 +31,7 @@ with sync_playwright() as pw:
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=html))
     page.add_init_script("""window.EventSource=class{constructor(){window.streamMock=this}}
-    window.fetch=async (url,args)=>{window.sent=JSON.parse(args.body);return {json:async()=>({result:{run_id:'0123456789abcdef0123456789abcdef'}})}}
+    window.fetch=async (url,args)=>{window.endpoint=url;window.sent=JSON.parse(args.body);return {json:async()=>({result:{run_id:'0123456789abcdef0123456789abcdef'}})}}
     """)
     page.goto("http://localhost/")
     js = page.evaluate
@@ -75,6 +75,15 @@ with sync_playwright() as pw:
         assert page.locator("#action button").count() == 1
         page.click("#local")
         assert js("sent.configuration") == {"mode": "local", "version": p["version"]}
+        for worker in data["workers"].values():
+            worker["capabilities"].remove("python313")
+        send()
+        assert not page.locator("#action button").count()
+        product.update(eligible_modes=["local", "trial"])
+        send()
+        assert "GitHub" in page.inner_text("#notice")
+        assert page.locator("#test").is_visible() and not page.locator("#local").count()
+        product.update(read_only=True, eligible_modes=[])
         run = new_run(product, {"mode": "trial"})
         stage = run["steps"]["python311"]
         stage.update(
@@ -84,6 +93,15 @@ with sync_playwright() as pw:
         send()
         assert not page.locator("#action button").count()
         assert "Mac" in page.inner_text("#node-python311")
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#cancel")
+        assert js("endpoint") == "/api/cancel_deploy"
+        assert js("sent") == {"run_id": run["id"]}
+        page.click("#back")
+        assert card.locator(".track").is_visible()
+        assert "Python 3.11" in card.inner_text() and "1.5.1" in card.inner_text()
+        card.click()
+        stage["reason"] = "fetch"
         stage.update(state="failed", end=stage["start"] + 2, proof="private-fixture")
         run.update(state="failed", end=stage["end"])
         data["runs"][run["id"]] = public_run(run)
@@ -97,19 +115,27 @@ with sync_playwright() as pw:
         page.click("#view [data-run]")
         assert run["id"] in page.url
         page.click("#back")
-        assert card.is_visible()
+        assert "Forráshiba" in card.inner_text()
         page.go_back()
         assert page.locator("#node-python311.failed").is_visible()
         assert not errors, errors
-        product.update(eligible_modes=["release", "trial"])
+        product.update(read_only=False, eligible_modes=["release", "trial"])
         send()
         assert page.locator("#start, #test").count() == 2
+        js("localStorage.lang='en'")
+        page.reload()
+        send()
+        assert "GitHub fallback" in page.inner_text("#notice")
         html = html.replace('data-monitor="off"', 'data-monitor="on"')
         js("localStorage.lang='en'")
         page.goto("http://localhost/apps/perecix-home")
         send()
         assert "LAN monitor" in page.inner_text("#notice")
         assert not page.locator("#action button").count()
+        run.update(state="running")
+        data["runs"][run["id"]] = public_run(run)
+        send()
+        assert not page.locator("#cancel").count()
         assert "Owner signing" in page.inner_text("#node-sign")
         assert not errors, errors
         browser.close()
