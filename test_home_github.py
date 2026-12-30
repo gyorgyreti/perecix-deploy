@@ -117,24 +117,17 @@ class Adapter(unittest.TestCase):
     def test_published(self):
         from deploy.home_release import publish_one
 
-        names = [
-            "app.tar.gz",
-            "RELEASE.json",
-            "perecix-home-linux-arm64.json",
-            "perecix-home-1.2.3-linux-arm64.img.gz",
-            "perecix-home-1.2.3-linux-arm64.update",
-            *(p + "-runtime.tar.gz" for p in gh.RUNTIMES),
-        ]
-        assets = [
-            ASSET | {"name": name, "id": i, "url": f"{gh.URL}/releases/assets/{i}"}
-            for i, name in enumerate(names, 1)
-        ]
-        expected = EXPECTED | {
-            "assets": dict.fromkeys(names, EXPECTED["assets"]["app.tar.gz"])
-        }
+        assets, expected = complete()
         self.run.side_effect = [
             response(200, item)
-            for item in [PROOF, REF, [RELEASE | {"draft": False}], assets, [], []]
+            for item in [
+                PROOF,
+                REF,
+                [RELEASE | {"draft": False, "assets": assets}],
+                assets,
+                [],
+                [],
+            ]
         ]
         with patch("deploy.home_release._verified", return_value=(expected, {})):
             state, status = publish_one(
@@ -220,7 +213,16 @@ class Adapter(unittest.TestCase):
         with patch.object(
             gh,
             "_gh",
-            side_effect=[PROOF, REF, [older], [RELEASE], [ASSET], [second], [], []],
+            side_effect=[
+                PROOF,
+                REF,
+                [older],
+                [RELEASE | {"assets": [ASSET, second]}],
+                [ASSET],
+                [second],
+                [],
+                [],
+            ],
         ) as fake:
             result = snapshot()
         self.assertNotIn("secret", str(result))
@@ -278,3 +280,246 @@ class Adapter(unittest.TestCase):
 
 
 REAL_RUN = subprocess.run
+
+
+def complete():
+    names = [
+        "app.tar.gz",
+        "RELEASE.json",
+        "perecix-home-linux-arm64.json",
+        "perecix-home-1.2.3-linux-arm64.img.gz",
+        "perecix-home-1.2.3-linux-arm64.update",
+        *(p + "-runtime.tar.gz" for p in gh.RUNTIMES),
+    ]
+    assets = [
+        ASSET | {"name": name, "id": i, "url": f"{gh.URL}/releases/assets/{i}"}
+        for i, name in enumerate(names, 1)
+    ]
+    expected = EXPECTED | {
+        "assets": dict.fromkeys(names, EXPECTED["assets"]["app.tar.gz"])
+    }
+    return assets, expected
+
+
+class Publication(unittest.TestCase):
+    def setUp(self):
+        from deploy.home_metadata import Metadata
+
+        self.assets, self.expected = complete()
+        self.pin = Metadata("b" * 40, SHA, "c" * 40, "d" * 64)
+        self.expected.update(
+            run_id="run", mode="release", version="1.2.3", source=self.pin.source
+        )
+        self.job = {
+            "repo": gh.REPO,
+            "id": "run",
+            "mode": "release",
+            "approved": True,
+            "dry": False,
+            "version": "1.2.3",
+            "branch": "main",
+            "request_id": "release",
+            "sha": self.pin.source,
+            "steps": {"build": {"where": "mac"}},
+        }
+        self.enterContext(
+            patch("deploy.home_release._verified", return_value=(self.expected, {}))
+        )
+        self.process = self.enterContext(patch.object(subprocess, "run"))
+        self.saved = None
+
+    def step(self):
+        from deploy.home_release import publish_one
+
+        def checkpoint(old, new):
+            self.assertEqual(old, self.saved)
+            self.saved = new
+            return True
+
+        return publish_one(
+            gh.request,
+            gh.snapshot,
+            self.job,
+            self.pin,
+            None,
+            None,
+            None,
+            None,
+            self.saved,
+            checkpoint=checkpoint,
+            writer=gh.WRITER,
+            upload=self.fail,
+        )[1]
+
+    def pages(self, phase, **change):
+        result = [
+            response(200, PROOF),
+            response(200, REF)
+            if phase
+            else response(404, {"message": "Not Found", "status": 404}),
+        ]
+        if phase >= 2:
+            assets = self.assets if phase >= 3 else []
+            row = RELEASE | {"assets": assets, "draft": phase < 4} | change
+            result += [response(200, [row]), response(200, assets)]
+            if assets:
+                result.append(response(200, []))
+        return result + [response(200, [])]
+
+    def writes(self):
+        return [
+            (c.args[0][6], c.args[0][7], c.kwargs["input"])
+            for c in self.process.call_args_list
+            if c.args[0][6] != "GET"
+        ]
+
+    def test_lost_responses(self):
+        for phase, method, path, body in [
+            (0, "POST", "git/refs", {"ref": REF["ref"], "sha": SHA}),
+            (
+                1,
+                "POST",
+                "releases",
+                {
+                    "tag_name": TAG,
+                    "target_commitish": SHA,
+                    "draft": True,
+                    "prerelease": False,
+                },
+            ),
+            (3, "PATCH", "releases/8", {"draft": False}),
+        ]:
+            for applied in (False, True):
+                self.saved = None
+                self.process.reset_mock()
+                after = self.pages(phase + applied)
+                self.process.side_effect = (
+                    self.pages(phase) * 2
+                    + [subprocess.TimeoutExpired("gh", 20)]
+                    + after * 2
+                )
+                self.assertEqual(
+                    self.step(),
+                    ("success" if phase == 3 else "ready")
+                    if applied
+                    else "unconfirmed",
+                )
+                if not applied or phase == 3:
+                    self.assertEqual(
+                        self.step(), "success" if applied else "unconfirmed"
+                    )
+                self.assertEqual(
+                    self.writes(),
+                    [(method, gh.ROOT + "/" + path, json.dumps(body).encode())],
+                )
+
+    def test_foreign(self):
+        for phase, after in [
+            (
+                0,
+                [
+                    response(200, PROOF),
+                    response(
+                        200, REF | {"object": {"type": "commit", "sha": "b" * 40}}
+                    ),
+                    response(200, []),
+                ],
+            ),
+            (1, self.pages(2, id=12, url=gh.URL + "/releases/12")),
+            (3, self.pages(4, id=12, url=gh.URL + "/releases/12")),
+            (3, self.pages(4, target_commitish="main")),
+        ]:
+            self.saved = None
+            self.process.reset_mock()
+            self.process.side_effect = (
+                self.pages(phase) * 2
+                + [response(200 if phase == 3 else 201, RELEASE)]
+                + after
+            )
+            with self.assertRaises(ValueError):
+                self.step()
+            self.assertEqual(len(self.writes()), 1)
+
+    def test_denied(self):
+        for change in (
+            {"approved": 1},
+            {"mode": "trial"},
+            {"id": "other"},
+            {"version": "2.0.0"},
+        ):
+            self.saved = None
+            self.process.side_effect = self.pages(0) * 2
+            with patch.dict(self.job, change), self.assertRaises(ValueError):
+                self.step()
+        self.assertFalse(self.writes())
+
+    def test_incomplete(self):
+        older = RELEASE | {"tag_name": "older"}
+        for pages in [
+            [response(200, [older], b'Link: <x>; rel="next"\r\n'), response(200, [])],
+            [
+                response(200, [older]),
+                response(
+                    200,
+                    [
+                        older
+                        | {"id": 9, "url": gh.URL + "/releases/9", "tag_name": "older2"}
+                    ],
+                ),
+            ],
+            [
+                response(200, [RELEASE | {"assets": [ASSET]}]),
+                response(200, []),
+                response(200, []),
+            ],
+            [
+                response(
+                    200,
+                    [older],
+                    b'Link: <https://example.invalid/?page=3>; rel="last"\r\n',
+                ),
+                response(200, []),
+            ],
+            [response(200, [older]), response(403, {})],
+        ]:
+            self.process.side_effect = [
+                response(200, PROOF),
+                response(200, REF),
+            ] + pages
+            with (
+                patch.object(gh, "MAX_PAGES", 2),
+                self.assertRaises((ValueError, gh.HTTPError)),
+            ):
+                self.step()
+        self.assertFalse(self.writes())
+
+    def test_single_use_and_types(self):
+        from deploy.home_release import decide
+
+        self.process.side_effect = self.pages(3)
+        state, _ = decide(self.expected, snapshot())
+        writer = gh._bind(self.job, self.pin, state)
+        for rid, draft in [(8.0, False), (True, False), (9, False), (8, 0), (8, True)]:
+            with self.assertRaises(ValueError):
+                writer.publish(gh.FULL, rid, draft=draft)
+        self.assertFalse(self.writes())
+        self.process.side_effect = [response(503, {})]
+        with self.assertRaises(gh.HTTPError):
+            writer.publish(gh.FULL, 8, draft=False)
+        with self.assertRaises(ValueError):
+            writer.publish(gh.FULL, 8, draft=False)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_draft_response_id(self):
+        for rid in (None, True, 0, -1, 8.0, "8", 8):
+            self.saved = None
+            self.process.side_effect = (
+                self.pages(1) * 2
+                + [response(201, RELEASE | {"id": rid})]
+                + self.pages(2)
+            )
+            if type(rid) is int and rid == 8:
+                self.assertEqual(self.step(), "ready")
+            else:
+                with self.assertRaises(ValueError):
+                    self.step()

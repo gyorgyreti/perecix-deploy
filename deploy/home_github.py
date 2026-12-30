@@ -4,15 +4,17 @@ import json
 import os
 import re
 import subprocess
-from itertools import count
+from types import SimpleNamespace
 
-from . import network
+from . import home_signing, network
 from .base import OWNER
 from .home import RUNTIMES
 from .home_evidence import require
 from .home_metadata import REPO
 from .home_publication import asset_size
 
+WRITER = object()  # Opt in through publish_one only.
+MAX_PAGES = 100
 FULL = f"{OWNER}/{REPO}"
 ROOT = f"repos/{FULL}"
 URL = "https://api.github.com/" + ROOT
@@ -59,6 +61,10 @@ def _gh(method, path, body):
         )
     else:
         require((method, path) in WRITES and body is not None)
+    return _send(method, path, body)
+
+
+def _send(method, path, body):
     args = [
         "gh",
         "api",
@@ -120,12 +126,25 @@ def _gh(method, path, body):
             or not isinstance(data, dict)
             or "errors" in data
             or data.get("message") != "Not Found"
-            or data.get("status", "404") != "404"
+            or not (
+                data.get("status") == "404"
+                or (type(data.get("status")) is int and data["status"] == 404)
+            )
         ):
             raise RuntimeError("Unconfirmed GitHub 404")
         raise HTTPError(status)
-    if not data and re.search(rb'(?im)^link:.*rel="next"', headers):
-        raise ValueError("Incomplete GitHub page")
+    if re.fullmatch(PAGE, path):
+        require(type(data) is list)
+        more = re.search(rb'(?im)^link:.*rel\s*=\s*"?next\b', headers)
+        last = re.findall(
+            rb'(?im)^link:.*?<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="?last\b', headers
+        )
+        if more or last:
+            require(data)
+            page = int(path.rsplit("=", 1)[1])
+            rows = _LinkedPage(data)
+            rows.minimum = max(page + int(bool(more)), *(int(n) for n in last), page)
+            return rows
     return data
 
 
@@ -160,12 +179,20 @@ def request(repo, path, method="GET", **fields):
     return _gh(method, path, body)
 
 
+class _LinkedPage(list):
+    """Lower bound on the number of nonempty pages advertised by Link."""
+
+
 def _pages(path, resource):
     seen = set()
     # Request the next page even after a short page. Never follow server URLs.
-    for page in count(1):
+    minimum = 0
+    for page in range(1, MAX_PAGES + 1):
         rows = _get(f"{path}?per_page=100&page={page}")
-        require(type(rows) is list and len(rows) <= 100)
+        require(isinstance(rows, list) and len(rows) <= 100)
+        if isinstance(rows, _LinkedPage):
+            minimum = max(minimum, rows.minimum)
+        require(rows or page > minimum)
         if not rows:
             return
         for row in rows:
@@ -175,6 +202,7 @@ def _pages(path, resource):
             require(row.get("url") == f"{URL}/{resource}/{ident}")
             seen.add(ident)
             yield row
+    raise ValueError("GitHub page limit exceeded")
 
 
 def _assets(rid, tag):
@@ -218,9 +246,11 @@ def snapshot(repo, tag):
         require(re.fullmatch(OID, obj.get("sha") or ""))
         ref = {"ref": raw["ref"], "object": {"type": "commit", "sha": obj["sha"]}}
     releases = []
+    seen_tags = set()
     for row in _pages("releases", "releases"):
         name = row.get("tag_name")
-        require(type(name) is str and name)
+        require(type(name) is str and name and name not in seen_tags)
+        seen_tags.add(name)
         if name != tag:
             continue
         require(
@@ -239,5 +269,81 @@ def snapshot(repo, tag):
             )
         }
         release["assets"] = _assets(row["id"], tag)
+        embedded = row.get("assets")
+        require(type(embedded) is list)
+        keys = ("id", "name", "state", "size", "digest")
+        require(all(type(item) is dict for item in embedded))
+        require(
+            sorted(
+                home_signing.digest({k: item.get(k) for k in keys}) for item in embedded
+            )
+            == sorted(home_signing.digest(item) for item in release["assets"])
+        )
         releases.append(release)
     return {"complete": True, "repo": FULL, "tag": ref, "releases": releases}
+
+
+def _bind(run, pin, state):
+    """Bind one verified, checkpointed intent to one fixed request."""
+    identity = state["identity"]
+    tag, sha = identity["tag"], identity["commit"]
+    require(home_signing.authorized(run) and identity["mode"] == "release")
+    require(identity["repo"] == FULL and identity["run_id"] == run["id"])
+    require(type(run["id"]) is str and run["id"])
+    require(identity["source"] == pin.source == run["sha"])
+    require(identity["version"] == run["version"] and tag == "v" + run["version"])
+    require(re.fullmatch(TAG, tag) and sha == pin.commit and re.fullmatch(OID, sha))
+    rid = state["release_id"]
+    op = state["intent"]["op"]
+    used = False
+
+    def send(method, path, fields):
+        nonlocal used
+        require(not used)
+        used = True
+        return _send(method, path, json.dumps(fields, allow_nan=False).encode("utf8"))
+
+    if op == "tag":
+        require(state["phase"] == "absent" and rid is None)
+        target = "refs/tags/" + tag
+
+        def create_ref(repo, *, ref, sha):
+            require(repo == FULL and ref == target and sha == pin.commit)
+            return send("POST", "git/refs", {"ref": target, "sha": pin.commit})
+
+        return SimpleNamespace(create_ref=create_ref)
+    if op == "draft":
+        require(state["phase"] == "tagged" and rid is None)
+
+        def create_release(repo, *, tag_name, target_commitish, draft, prerelease):
+            require(repo == FULL and tag_name == tag and target_commitish == sha)
+            require(draft is True and prerelease is False)
+            return send(
+                "POST",
+                "releases",
+                {
+                    "tag_name": tag,
+                    "target_commitish": sha,
+                    "draft": True,
+                    "prerelease": False,
+                },
+            )
+
+        return SimpleNamespace(create_release=create_release)
+    require(op == "publish" and state["phase"] == "draft")
+    require(type(rid) is int and rid > 0)
+    require(
+        len(identity["assets"]) == 8
+        and state["confirmed"] == sorted(identity["assets"])
+    )
+
+    def publish(repo, release_id, *, draft):
+        require(
+            repo == FULL
+            and type(release_id) is int
+            and release_id == rid
+            and draft is False
+        )
+        return send("PATCH", f"releases/{rid}", {"draft": False})
+
+    return SimpleNamespace(publish=publish)

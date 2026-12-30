@@ -1,4 +1,4 @@
-"""Home release decisions and single-step offline publication."""
+"""Home release decisions and single-step publication."""
 
 from contextlib import suppress
 from copy import deepcopy
@@ -152,12 +152,17 @@ def publish_one(
     writer,
     upload,
 ):
-    """Attempt at most one mock operation. Return (last checkpoint, observed status).
+    """Attempt at most one operation. Return (last checkpoint, observed status).
 
     checkpoint(old, new) must atomically persist iff old is current and acknowledge
     with True. Only this call frame can spend that acknowledgement. A ready result
     after a write describes the next step, which has not been checkpointed yet.
     """
+    from . import home_github
+
+    live = writer is home_github.WRITER
+    if live:
+        require(request is home_github.request and read is home_github.snapshot)
     args = request, run, pin, home, root, host, trusted_keys
 
     def observe():
@@ -183,12 +188,16 @@ def publish_one(
         name = state["intent"]["name"]
         receipt = current["assets"][name]
         path = _check_file(home, paths[name], receipt)
+    elif live:
+        writer = home_github._bind(run, pin, state)
+    missing = object()
+    result = missing
     # A lost response can mean either outcome. Always observe before proceeding.
     with suppress(Exception):
         if op == "tag":
             writer.create_ref(repo, ref="refs/tags/" + tag, sha=commit)
         elif op == "draft":
-            writer.create_release(
+            result = writer.create_release(
                 repo,
                 tag_name=tag,
                 target_commitish=commit,
@@ -209,4 +218,9 @@ def publish_one(
             writer.publish(repo, rid, draft=False)
     current, snapshot, _ = observe()
     observed, status = decide(current, snapshot, state)
+    if live and op == "draft" and result is not missing:
+        require(type(result) is dict)
+        receipt_id = result.get("id")
+        require(type(receipt_id) is int and receipt_id > 0)
+        require(observed["release_id"] in (None, receipt_id))
     return (observed if status == "success" else state), status
