@@ -14,6 +14,7 @@ from pathlib import Path
 from websockets.sync.server import serve
 
 from .base import HOME, HOSTS, PORT, clean, issue, secret, tls
+from .eligibility import HomeGrant
 from .engine import Engine
 from .runtime_transfer import CHANNEL, Relay
 
@@ -113,7 +114,40 @@ def handle_worker(ws, engine, relay):
         ws.send(json.dumps(reply))
 
 
-def controller(addr):
+def _home_grant(value):
+    # One atomic startup option. Never derive authority from persisted state.
+    match = re.fullmatch(
+        r"(local|trial|release),([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}),"
+        r"([0-9a-f]{40}),([1-9][0-9]{9})(,owner_approved=true)?",
+        value,
+    )
+    if match:
+        mode, version, sha, expires, approval = match.groups()
+        if (mode == "release") == bool(approval) and int(expires) <= time.time() + 3600:
+            return HomeGrant(sha, sha, version, mode, int(expires), bool(approval))
+    raise argparse.ArgumentTypeError("Invalid Home grant / Hibás Home engedély")
+
+
+def _controller_engine(path, grant):
+    from . import home_github
+
+    if grant is None:
+        return Engine(path)
+    active = grant if grant.expires > time.time() else None
+    if grant.mode == "local" or (active is None and grant.mode == "trial"):
+        return Engine(path, home_grant=active)
+    # Expired release credentials can only reconcile durable uncertain intents.
+    release = grant.mode == "release"
+    return Engine(
+        path,
+        home_grant=active,
+        source_api=home_github.GitHubSource(grant),
+        metadata_api=home_github.request if release else None,
+        publication_api=home_github if release else None,
+    )
+
+
+def controller(addr, grant=None):
     if not ipaddress.ip_address(addr).is_private or addr == "0.0.0.0":
         raise ValueError("Private LAN address required")
     url = f"http://127.0.0.1:{PORT}"
@@ -214,7 +248,7 @@ def controller(addr):
             self.respond("application/json", json.dumps(result))
 
     webserver = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    engine = Engine(HOME / "controller.sqlite")
+    engine = _controller_engine(HOME / "controller.sqlite", grant)
 
     relay = Relay(engine)
 
@@ -297,14 +331,27 @@ def singleton(mode):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("command", choices=["start", "mcp", "init"])
     parser.add_argument(
         "--mode", choices=["controller", "worker"], default="controller"
     )
     parser.add_argument("--address", default="127.0.0.1")
     parser.add_argument("--listen", action="store_true")
+    parser.add_argument(
+        "--home-grant",
+        type=_home_grant,
+        action="append",
+        metavar="MODE,VERSION,SHA,UNIX_EXPIRY[,owner_approved=true]",
+        help="Controller only, up to 1 hour / Csak Controller, legfeljebb 1 óra",
+    )
     args = parser.parse_args()
+    if args.home_grant and (
+        args.command != "start"
+        or args.mode != "controller"
+        or len(args.home_grant) != 1
+    ):
+        parser.error("One Controller grant only / Csak egy Controller engedély adható")
     if args.command == "start":
         _process_lock = singleton(args.mode)
     if args.command == "init":
@@ -318,7 +365,7 @@ def main():
 
         stdio(OPS)
     elif args.mode == "controller":
-        controller(args.address)
+        controller(args.address, args.home_grant[0] if args.home_grant else None)
     else:
         from .worker import worker
 
