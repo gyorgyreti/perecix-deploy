@@ -135,9 +135,16 @@ def observe(request, run, stage, data, pin):
     return head
 
 
+class Unconfirmed(ValueError):
+    """The ref still points at S after the single write attempt."""
+
+
 def advance(request, run, stage, data, pin):
     """One attempt only. After an uncertain write use observe, never retry blindly."""
     if observe(request, run, stage, data, pin) == pin.source:
         request(REPO, "git/refs/heads/main", "PATCH", sha=pin.commit, force=False)
-        require(_main(request) == pin.commit)
+        head = _main(request)
+        if head == pin.source:
+            raise Unconfirmed
+        require(head == pin.commit)
     return pin.commit

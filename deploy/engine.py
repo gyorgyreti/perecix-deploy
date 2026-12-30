@@ -357,7 +357,8 @@ def mark_published(product, tag):
 
 
 class Engine:
-    def __init__(self, path, *, source_api=None):
+    def __init__(self, path, *, source_api=None, metadata_api=None):
+        self.metadata_api = metadata_api
         self.source_api = source_api
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False)
@@ -1449,12 +1450,88 @@ class Engine:
             self.pending.discard(r["id"])
             self.save()
 
+    def _home_metadata(self, run_id, run):
+        """One Controller tick under the Engine lock. No default transport."""
+        from copy import deepcopy
+        from dataclasses import asdict
+
+        from . import home_metadata as git
+        from . import home_stage
+        from .home_evidence import require
+
+        publish = run["steps"].get("publish", {})
+        if run["state"] != "running" or not publish.keys() & {
+            "stage_result",
+            "metadata",
+        }:
+            return
+
+        snapshot = deepcopy(run)
+
+        def unchanged():
+            require(self.data["runs"].get(run_id) is run and snapshot == run)
+
+        def request(repo, path, method="GET", **body):
+            unchanged()
+            try:
+                return self.metadata_api(repo, path, method, **body)
+            except RuntimeError as error:
+                raise OSError("Metadata transport failed") from error
+
+        try:
+            require(run_id == run["id"] and run["blocker"] == "awaiting_publication")
+            stage, data = home_stage.accept(snapshot, publish["stage_result"], "mac")
+            args = request, snapshot, stage, data
+            if "metadata" not in publish:
+                pin = git.prepare(*args)
+                unchanged()
+                publish["metadata"] = {"pin": asdict(pin), "state": "prepared"}
+                try:
+                    self.save()
+                except sqlite3.Error:
+                    publish.pop("metadata")
+                    raise
+                return
+
+            saved = publish["metadata"]
+            pin = git.Metadata(**saved["pin"])
+            phase = saved["state"]
+            if phase == "prepared":
+                require(set(saved) == {"pin", "state"})
+                saved.update(state="pending", intent=pin.commit)
+                snapshot["steps"]["publish"]["metadata"] = deepcopy(saved)
+                self.save()
+                unchanged()
+                head = git.advance(*args, pin)
+            else:
+                require(set(saved) == {"pin", "state", "intent"})
+                require(saved["intent"] == pin.commit)
+                require(phase in ("pending", "unconfirmed", "verified"))
+                if phase == "verified":
+                    require(
+                        pin.source == run["sha"]
+                        and pin.stage_digest == stage["manifest_sha256"]
+                    )
+                    return
+                head = git.observe(*args, pin)
+            unchanged()
+            saved["state"] = "verified" if head == pin.commit else "unconfirmed"
+        except (OSError, git.Unconfirmed):
+            # Unattached preparation can restart. A submitted intent can only poll.
+            if run == snapshot and "metadata" in publish:
+                publish["metadata"]["state"] = "unconfirmed"
+        except (KeyError, TypeError, ValueError, AttributeError):
+            if run["state"] == "running":
+                home_block(run, publish, "invalid_home_metadata")
+
     def tick(self):
         with self.lock:
             before = json.dumps(self.data)
-            for r in self.data["runs"].values():
+            for run_id, r in self.data["runs"].items():
                 if r["repo"] == "perecix-home":
                     advance(r, self.workers)
+                    if self.metadata_api is not None:
+                        self._home_metadata(run_id, r)
                     if self.source_api is not None:
                         for k, s in r["steps"].items():
                             if k not in SOURCE_CHECKS:

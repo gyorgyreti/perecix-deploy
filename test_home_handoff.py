@@ -270,6 +270,155 @@ class Handoff(unittest.TestCase):
             self.assertEqual(beat(), {})
             accept.assert_not_called()
 
+    def test_metadata_tick(self):
+        from deploy import home_stage
+
+        original = self.signed_run()
+        pub = original["steps"]["publish"]
+        pub["stage_job"] = "a" * 32
+        pub["stage_result"] = home_stage.stage(
+            self.home, self.f.root, home_stage.assignment(original), "mac", self.f.keys
+        )
+
+        for scenario in (
+            "ok",
+            "lost",
+            "crash",
+            "before",
+            "unchanged",
+            "race",
+            "revoked",
+            "cancel",
+            "approval",
+            "sha",
+            "receipt",
+            "pin_save",
+            "intent_save",
+            "prepare",
+        ):
+            with self.subTest(scenario=scenario):
+                self.check_metadata_tick(original, scenario)
+
+    def check_metadata_tick(self, original, scenario):
+        import sqlite3
+        from copy import deepcopy
+
+        from test_home_metadata import metadata_api
+
+        rid = original["id"]
+        db = self.home / (scenario + ".db")
+        fake = metadata_api(self, original)
+        writes = []
+
+        def api(repo, path, method, **body):
+            if method != "GET":
+                writes.append(method)
+            if scenario == "prepare" and method == "POST" and writes == ["POST"]:
+                raise TimeoutError
+            if method == "PATCH":
+                reader = Engine(db)
+                try:
+                    stored = reader.data["runs"][rid]["steps"]["publish"]["metadata"]
+                    self.assertEqual(stored["state"], "pending")
+                    self.assertEqual(stored["intent"], stored["pin"]["commit"])
+                finally:
+                    reader.db.close()
+                if scenario == "unchanged":
+                    return {}
+                if scenario in ("before", "race"):
+                    raise TimeoutError
+            if (
+                scenario == "revoked"
+                and path == "git/ref/heads/main"
+                and active["steps"]["publish"].get("metadata")
+            ):
+                active["approved"] = False
+            response = fake(repo, path, method, **body)
+            if (
+                scenario == "race"
+                and "PATCH" in writes
+                and path == "git/ref/heads/main"
+            ):
+                response["object"]["sha"] = "f" * 40
+            if method == "PATCH" and scenario == "lost":
+                raise TimeoutError
+            if method == "PATCH" and scenario == "crash":
+                raise SystemExit
+            return response
+
+        active = None
+
+        def tick(failure=None):
+            nonlocal active
+            engine = Engine(db, metadata_api=api)
+            try:
+                active = run = engine.data["runs"].setdefault(rid, deepcopy(original))
+                if failure:
+                    with (
+                        patch.object(
+                            engine, "save", side_effect=sqlite3.OperationalError
+                        ),
+                        self.assertRaises(sqlite3.Error),
+                    ):
+                        engine.tick()
+                elif (
+                    scenario == "crash"
+                    and "PATCH" not in writes
+                    and "metadata" in run["steps"]["publish"]
+                ):
+                    with self.assertRaises(SystemExit):
+                        engine.tick()
+                else:
+                    engine.tick()
+                return run
+            finally:
+                engine.db.close()
+
+        if scenario == "pin_save":
+            tick(True)
+            self.assertNotIn("PATCH", writes)
+        first = tick()
+        if scenario == "prepare":
+            self.assertNotIn("metadata", first["steps"]["publish"])
+            first = tick()
+        self.assertEqual(first["steps"]["publish"]["metadata"]["state"], "prepared")
+        self.assertNotIn("PATCH", writes)
+        if scenario in ("cancel", "approval", "sha", "receipt"):
+            editor = Engine(db)
+            run = editor.data["runs"][rid]
+            if scenario == "cancel":
+                run["state"] = "cancelled"
+            elif scenario == "approval":
+                run["approved"] = False
+            elif scenario == "sha":
+                run["sha"] = "f" * 40
+            else:
+                run["steps"]["publish"]["stage_result"]["release"] = "YQ=="
+            editor.save()
+            editor.db.close()
+            self.assertIn(tick()["state"], ("failed", "cancelled"))
+            self.assertNotIn("PATCH", writes)
+            return
+        if scenario == "intent_save":
+            tick(True)
+            self.assertNotIn("PATCH", writes)
+        tick()
+        tick()
+        final = tick()
+        if scenario == "revoked":
+            self.assertNotIn("PATCH", writes)
+            self.assertEqual(final["state"], "failed")
+            return
+        self.assertEqual(writes.count("PATCH"), 1)
+        if scenario == "race":
+            self.assertEqual(final["state"], "failed")
+        else:
+            self.assertEqual(final["state"], "running")
+            self.assertEqual(
+                final["steps"]["publish"]["metadata"]["state"],
+                "unconfirmed" if scenario in ("before", "unchanged") else "verified",
+            )
+
     def test_stage_contract(self):
         from deploy import home_stage as stage
 

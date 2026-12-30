@@ -6,12 +6,11 @@ from unittest.mock import patch
 from deploy import home_metadata as git
 
 
-def check_metadata(case, run, stage, data):
+def metadata_api(case, run, contract=False):
     source = run["sha"]
     commit, old, new, version, release, drift = (c * 40 for c in "abcdef")
-    head = source
+    control = {"head": source, "uncertain": False}
     writes = []
-    uncertain = False
     version_entry = {
         "path": "VERSION",
         "mode": "100644",
@@ -38,13 +37,12 @@ def check_metadata(case, run, stage, data):
     objects["blobs/" + version] = blob(version, run["version"].encode() + b"\n")
 
     def request(repo, path, method="GET", **body):
-        nonlocal head
         case.assertEqual(repo, "perecix-home")
         if method == "GET":
             if path == "git/ref/heads/main":
                 return {
                     "ref": "refs/heads/main",
-                    "object": {"type": "commit", "sha": head},
+                    "object": {"type": "commit", "sha": control["head"]},
                 }
             return objects[path.removeprefix("git/")]
         if method == "PATCH":
@@ -52,8 +50,8 @@ def check_metadata(case, run, stage, data):
             case.assertEqual(body["sha"], commit)
             case.assertIs(body["force"], False)
             writes.append(body)
-            head = commit
-            if uncertain:
+            control["head"] = commit
+            if control["uncertain"]:
                 raise TimeoutError
             return {}
         case.assertEqual(method, "POST")
@@ -78,6 +76,17 @@ def check_metadata(case, run, stage, data):
         }
         return {"sha": commit}
 
+    if not contract:
+        return request
+    return request, objects, writes, blob, entries, control
+
+
+def check_metadata(case, run, stage, data):
+    source = run["sha"]
+    commit, old, new, version, release, drift = (c * 40 for c in "abcdef")
+    request, objects, writes, blob, entries, control = metadata_api(case, run, True)
+    version_entry = entries[0]
+
     args = request, run, stage, data
     with case.assertRaises(ValueError):
         git.prepare(request, run, stage, data + b"x")
@@ -97,18 +106,18 @@ def check_metadata(case, run, stage, data):
     ):
         with patch.dict(target, change), case.assertRaises(ValueError):
             git.advance(*args, pin)
-    head = drift
+    control["head"] = drift
     with case.assertRaises(ValueError):
         git.advance(*args, pin)
     case.assertFalse(writes)
-    head = source
-    uncertain = True
+    control["head"] = source
+    control["uncertain"] = True
     with case.assertRaises(TimeoutError):
         git.advance(*args, pin)
     case.assertEqual(git.observe(*args, pin), commit)
     case.assertEqual(git.advance(*args, pin), commit)
     case.assertEqual(len(writes), 1)
-    head = source
-    uncertain = False
+    control["head"] = source
+    control["uncertain"] = False
     case.assertEqual(git.advance(*args, pin), commit)
     return request, pin
