@@ -9,13 +9,16 @@ import signal
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 from websockets.sync.client import connect
 
-from .base import HOME, OWNER, PORT, PRODUCTS, clean, run, tls
+from .base import HOME, OWNER, PORT, PRODUCTS, clean, parse_version, run, tls
+from .home import execute_home, home_environment
 from .isolation import capability
 from .network import observe, transient
 from .packages import execute_packages, resume_handoff
@@ -76,18 +79,31 @@ def execute(task, host, stop, report):
         and re.fullmatch("[a-f0-9]{40}", sha)
     ):
         raise ValueError("Invalid source")
-    if host not in PRODUCTS[repo]["stages"][task["step"]]["hosts"] or not re.fullmatch(
+    stage = PRODUCTS[repo]["stages"].get(task["step"], {})
+    if host not in stage.get("hosts", []) or not re.fullmatch(
         "[a-f0-9]{32}", task["id"]
     ):
         raise ValueError("Invalid assignment")
+    if PRODUCTS[repo]["adapter"] == "home":
+        if task.get("cache_id") or "command" in task:
+            raise ValueError("Invalid Home assignment")
+        with tempfile.TemporaryDirectory() as root:
+            env = home_environment(Path(root))
+            return checkout_job(task, host, stop, report, env)
+    return checkout_job(task, host, stop, report)
+
+
+def checkout_job(task, host, stop, report, home_env=None):
+    repo, sha = task["repo"], task["sha"]
+    git = partial(run, env=home_env) if home_env else run
     if task.get("cache_id"):
         return resume_handoff(task, host, stop, report)
     path = HOME / "work" / task["id"]
     path.mkdir(parents=True, exist_ok=False)
     report("git fetch " + sha)
     try:
-        run("git", "init", "-q", cwd=path)
-        run(
+        git("git", "init", "-q", cwd=path)
+        git(
             "git",
             "-c",
             "core.autocrlf=false",
@@ -98,17 +114,21 @@ def execute(task, host, stop, report):
             cwd=path,
             timeout=240,
         )
-        run("git", "-c", "core.autocrlf=false", "checkout", "--detach", sha, cwd=path)
+        git("git", "-c", "core.autocrlf=false", "checkout", "--detach", sha, cwd=path)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         return dict(state="infra", log=clean(e), code=-1)
     if (
-        run("git", "rev-parse", "HEAD", cwd=path) != sha
-        or json.loads((path / PRODUCTS[repo]["version"]).read_bytes())["version"]
+        git("git", "rev-parse", "HEAD", cwd=path) != sha
+        or parse_version(
+            PRODUCTS[repo]["version"], (path / PRODUCTS[repo]["version"]).read_bytes()
+        )
         != task["version"]
     ):
         raise ValueError("Source mismatch")
     if stop.is_set():
         return dict(state="cancelled")
+    if home_env:
+        return execute_home(host, path, home_env, stop, report, invoke)
     bash = (
         str(Path(os.environ.get("ProgramFiles", "")) / "Git/bin/bash.exe")
         if os.name == "nt"

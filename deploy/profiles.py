@@ -4,6 +4,8 @@ import os
 import shutil
 from pathlib import Path
 
+from .home import home_tools
+
 HOSTS = ("windows", "mac")
 
 
@@ -81,10 +83,25 @@ PRODUCTS = {
     ),
     "perecix-home": dict(
         version="VERSION",
-        local=False,
+        local=True,
+        adapter="home",
         stages={
-            "windows": planned_stage("windows", "windows-tests"),
-            "mac": planned_stage("mac", "web-and-dev-tool"),
+            "windows": dict(
+                hosts=["windows"],
+                script="windows-tests",
+                needs=[],
+                files=[],
+                outputs=[],
+                required=True,
+            ),
+            "mac": dict(
+                hosts=["mac"],
+                script="web-and-dev-tool",
+                needs=[],
+                files=[],
+                outputs=[],
+                required=True,
+            ),
             "arm64": planned_stage("local", "docker-arm64-pi"),
             "build": planned_stage("local", "installer-runtime-update", "mac", "arm64"),
             "integration": planned_stage(
@@ -120,6 +137,7 @@ def build_root():
 
 
 def capabilities(host):
+    caps = ["home"] if home_tools(host) else []
     root = build_root()
     win = host == "windows"
     ext = ".exe" if win else ""
@@ -127,8 +145,8 @@ def capabilities(host):
     if not all((root / f).exists() for f in tools) or not all(
         shutil.which(x) for x in ("git", "node", "npm")
     ):
-        return []
-    caps = ["git", "build-here", "capture", "app"]
+        return caps
+    caps += ["git", "build-here", "capture", "app"]
     if chrome_path(host).is_file():
         caps.append("extension")
         if not win:

@@ -9,8 +9,8 @@ import threading
 import time
 import uuid
 
-from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from . import isolation, network
+from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from .isolation import trial_routes
 from .packages import valid_manifest
 from .profiles import DEPLOYABLE, capable, script
@@ -44,7 +44,7 @@ def plan(repo, config):
             stages[k]["required"] = spec["required"]
             continue
         host = config.get(k, spec["hosts"][0])
-        if host not in spec["hosts"] + ["github"]:
+        if host not in spec["hosts"] + (["github"] if "build" in profile else []):
             raise ValueError("Incompatible platform")
         stages[k] = step(
             k,
@@ -52,6 +52,8 @@ def plan(repo, config):
             spec["needs"],
             profile["build"] if host == "github" else script(repo, k, host),
         )
+        if "required" in spec:
+            stages[k]["required"] = spec["required"]
         if spec.get("workflow"):
             stages[k]["workflow"] = spec["workflow"]
             if host == "github":
@@ -583,6 +585,10 @@ class Engine:
                         cfg[k] = host
                         if pref in HOSTS and host != pref:
                             reasons[k] = "other_local"
+                    elif "fallback" not in PRODUCTS[repo]:
+                        # A read-only plan can describe a required, offline host.
+                        cfg[k] = spec["hosts"][0]
+                        reasons[k] = "offline"
                     elif mode == "local":
                         raise ValueError("Local trial needs an available worker: " + k)
                     else:

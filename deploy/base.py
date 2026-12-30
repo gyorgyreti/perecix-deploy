@@ -8,8 +8,9 @@ import time
 from pathlib import Path
 
 from .network import read
+from .profiles import DEPLOYABLE
 from .profiles import HOSTS as HOSTS
-from .profiles import DEPLOYABLE, PRODUCTS as PRODUCTS
+from .profiles import PRODUCTS as PRODUCTS
 
 HOME = Path(os.environ.get("DEPLOY_HOME", Path.home() / ".perecix-deploy")).resolve()
 HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -42,7 +43,7 @@ def clean(text):
     return text.replace(str(Path.home()), "~")[-4000:]
 
 
-def run(*a, cwd=None, timeout=60):
+def run(*a, cwd=None, timeout=60, env=None):
     r = subprocess.run(
         a,
         cwd=cwd,
@@ -51,7 +52,11 @@ def run(*a, cwd=None, timeout=60):
         stderr=subprocess.PIPE,
         encoding="utf8",
         errors="replace",
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"},
+        env={
+            **(os.environ if env is None else env),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GH_PROMPT_DISABLED": "1",
+        },
     )
     if r.returncode:
         raise RuntimeError(clean(r.stderr or r.stdout or "command failed"))
@@ -77,6 +82,10 @@ def version(repo, sha):
     path = VERSION_FILES[repo]
     data = api(repo, "contents/" + path + "?ref=" + sha)
     raw = base64.b64decode(data["content"])
+    return parse_version(path, raw)
+
+
+def parse_version(path, raw):
     v = raw.decode().strip() if path == "VERSION" else json.loads(raw)["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", v):
         raise ValueError("Unsupported version")
