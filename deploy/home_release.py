@@ -1,15 +1,16 @@
-"""Read-only Home release decisions. Persist the returned JSON before any write."""
+"""Home release decisions and single-step offline publication."""
 
+from contextlib import suppress
 from copy import deepcopy
 
 from . import home_metadata as git
 from .base import OWNER
 from .home_evidence import require
-from .home_publication import stage_publication
+from .home_publication import _check_file, stage_publication
 from .home_signing import digest
 
 
-def identity(request, run, pin, home, root, host, trusted_keys):
+def _verified(request, run, pin, home, root, host, trusted_keys):
     """Revalidate on every reconciliation, including recovery after a timeout."""
     stage = stage_publication(home, root, run, host, trusted_keys, existing=True)
     data = (home / stage["paths"][git.FILE]).read_bytes()
@@ -28,7 +29,11 @@ def identity(request, run, pin, home, root, host, trusted_keys):
         "version": run["version"],
         "tag": "v" + run["version"],
         "assets": deepcopy(stage["assets"]),
-    }
+    }, stage["paths"]
+
+
+def identity(request, run, pin, home, root, host, trusted_keys):
+    return _verified(request, run, pin, home, root, host, trusted_keys)[0]
 
 
 def _observe(expected, snapshot):
@@ -130,3 +135,78 @@ def decide(expected, snapshot, saved=None):
             require(phase == "published")
     state["intent"] = _next(expected, phase, confirmed)
     return state, "ready" if state["intent"] else "success"
+
+
+def publish_one(
+    request,
+    read,
+    run,
+    pin,
+    home,
+    root,
+    host,
+    trusted_keys,
+    saved,
+    *,
+    checkpoint,
+    writer,
+    upload,
+):
+    """Attempt at most one mock operation. Return (last checkpoint, observed status).
+
+    checkpoint(old, new) must atomically persist iff old is current and acknowledge
+    with True. Only this call frame can spend that acknowledgement. A ready result
+    after a write describes the next step, which has not been checkpointed yet.
+    """
+    args = request, run, pin, home, root, host, trusted_keys
+
+    def observe():
+        expected, paths = _verified(*args)
+        snapshot = read(expected["repo"], expected["tag"])
+        return expected, snapshot, paths
+
+    expected, snapshot, _ = observe()
+    state, status = decide(expected, snapshot, saved)
+    if status != "ready":
+        return state, status
+    before = digest(snapshot)
+    require(checkpoint(deepcopy(saved), deepcopy(state)) is True)
+
+    current, snapshot, paths = observe()
+    require(digest(current) == digest(expected))
+    require(digest(snapshot) == before)
+    require(decide(current, snapshot)[0] == state)
+    repo, tag, commit = current["repo"], current["tag"], current["commit"]
+    rid = state["release_id"]
+    op = state["intent"]["op"]
+    if op == "upload":
+        name = state["intent"]["name"]
+        receipt = current["assets"][name]
+        path = _check_file(home, paths[name], receipt)
+    # A lost response can mean either outcome. Always observe before proceeding.
+    with suppress(Exception):
+        if op == "tag":
+            writer.create_ref(repo, ref="refs/tags/" + tag, sha=commit)
+        elif op == "draft":
+            writer.create_release(
+                repo,
+                tag_name=tag,
+                target_commitish=commit,
+                draft=True,
+                prerelease=False,
+            )
+        elif op == "upload":
+            upload(
+                repo,
+                rid,
+                name=name,
+                path=path,
+                size=receipt["size"],
+                sha256=receipt["sha256"],
+                clobber=False,
+            )
+        else:
+            writer.publish(repo, rid, draft=False)
+    current, snapshot, _ = observe()
+    observed, status = decide(current, snapshot, state)
+    return (observed if status == "success" else state), status

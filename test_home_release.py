@@ -99,3 +99,129 @@ class Release(unittest.TestCase):
         del self.files[0]["digest"]
         with self.assertRaises(ValueError):
             decide(self.expected, self.snapshot)
+
+    def test_one_operation(self):
+        from unittest.mock import Mock
+
+        from deploy.home_release import publish_one
+
+        writer = Mock()
+        upload = Mock()
+        stored = None
+
+        def persist(old, new):
+            nonlocal stored
+            if old != stored:
+                return False
+            stored = json.loads(json.dumps(new))
+            return True
+
+        def step():
+            return publish_one(
+                None,
+                lambda *_: self.snapshot,
+                *([None] * 6),
+                stored,
+                checkpoint=persist,
+                writer=writer,
+                upload=upload,
+            )
+
+        repo = self.expected["repo"]
+        with (
+            patch(
+                "deploy.home_release._verified",
+                return_value=(self.expected, self.expected["assets"]),
+            ),
+            patch("deploy.home_release._check_file", return_value="file"),
+        ):
+            writer.create_ref.side_effect = TimeoutError
+            self.assertEqual(step()[1], "unconfirmed")
+            self.assertEqual(step()[1], "unconfirmed")
+            writer.create_ref.assert_called_once_with(
+                repo, ref=self.ref["ref"], sha=self.expected["commit"]
+            )
+            self.snapshot["tag"] = self.ref
+
+            def draft(*args, **kwargs):
+                self.snapshot["releases"].append(self.release)
+                raise TimeoutError
+
+            writer.create_release.side_effect = draft
+            self.assertEqual(step()[1], "ready")
+            writer.create_release.assert_called_once_with(
+                repo,
+                draft=True,
+                prerelease=False,
+                tag_name=self.expected["tag"],
+                target_commitish=self.expected["commit"],
+            )
+            self.assertFalse(upload.called)
+
+            def attach(repo, rid, **kwargs):
+                self.release["assets"].append(self.files[len(self.release["assets"])])
+                raise TimeoutError
+
+            upload.side_effect = attach
+            for i, item in enumerate(self.files, 1):
+                self.assertEqual(step()[1], "ready")
+                self.assertEqual(upload.call_count, i)
+                upload.assert_called_with(
+                    repo,
+                    42,
+                    name=item["name"],
+                    path="file",
+                    clobber=False,
+                    **self.expected["assets"][item["name"]],
+                )
+
+            def publish(*args, **kwargs):
+                self.release["draft"] = False
+                raise TimeoutError
+
+            writer.publish.side_effect = publish
+            self.assertEqual(step()[1], "success")
+            self.assertEqual(step()[1], "success")
+            writer.publish.assert_called_once_with(repo, 42, draft=False)
+
+    def test_checkpoint_drift(self):
+        from unittest.mock import Mock
+
+        from deploy.home_release import publish_one
+
+        self.snapshot.update(tag=self.ref, releases=[self.release])
+        self.release.update(assets=self.files)
+        writer = Mock()
+        for target, change in (
+            (self.snapshot, {"complete": False}),
+            (self.snapshot, {"repo": "other"}),
+            (self.release, {"id": 43, "url": self.release["url"][:-1] + "3"}),
+            (self.files[0], {"digest": "foreign"}),
+            (self.release, {"assets": self.files[:-1]}),
+            (self.ref["object"], {"sha": "b" * 40}),
+            (None, {}),
+        ):
+
+            def persist(*args, target=target, change=change):
+                if target is None:
+                    return False
+                target.update(change)
+                return True
+
+            with (
+                patch.dict(target if target is not None else {}),
+                patch(
+                    "deploy.home_release._verified",
+                    return_value=(self.expected, self.expected["assets"]),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                publish_one(
+                    None,
+                    lambda *_: self.snapshot,
+                    *([None] * 7),
+                    checkpoint=persist,
+                    writer=writer,
+                    upload=writer,
+                )
+        self.assertFalse(writer.mock_calls)

@@ -293,7 +293,65 @@ class Handoff(unittest.TestCase):
         self.assertEqual(decision, "ready")
         self.assertEqual(state["identity"]["assets"], result["assets"])
         self.assertEqual(check(json.loads(json.dumps(state)))[1], "unconfirmed")
-        statement.write_bytes(b"changed")
+        from unittest.mock import Mock
+
+        from deploy.home_release import publish_one
+
+        repo = state["identity"]["repo"]
+        tag = state["identity"]["tag"]
+        release = {
+            "id": 9,
+            "url": f"https://api.github.com/repos/{repo}/releases/9",
+            "draft": True,
+            "prerelease": False,
+            "tag_name": tag,
+            "target_commitish": pin.commit,
+            "assets": [],
+        }
+
+        def draft(repo, tag):
+            return dict(
+                read(repo, tag),
+                releases=[release],
+                tag={
+                    "ref": "refs/tags/" + tag,
+                    "object": {"type": "commit", "sha": pin.commit},
+                },
+            )
+
+        upload = Mock(return_value=0)
+        attempt = partial(
+            publish_one,
+            request,
+            draft,
+            run,
+            pin,
+            self.home,
+            self.f.root,
+            "mac",
+            self.f.keys,
+            None,
+            writer=None,
+            upload=upload,
+        )
+        self.assertEqual(attempt(checkpoint=lambda *_: True)[1], "unconfirmed")
+        name = min(result["assets"])
+        upload.assert_called_once_with(
+            repo,
+            9,
+            name=name,
+            path=self.home / result["paths"][name],
+            clobber=False,
+            **result["assets"][name],
+        )
+
+        def corrupt(*args):
+            statement.write_bytes(b"changed")
+            return True
+
+        with self.assertRaises(ValueError):
+            attempt(checkpoint=corrupt)
+        self.assertEqual(upload.call_count, 1)
         with self.assertRaises(ValueError):
             check(state)
 
