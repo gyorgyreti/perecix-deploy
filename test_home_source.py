@@ -21,10 +21,10 @@ class Source(unittest.TestCase):
         )()
         self.reset()
 
-    def reset(self, key="python311"):
+    def reset(self, key="python311", mode="ci"):
         self.r = new_run(
             {"repo": "perecix-home", "sha": "b" * 40, "version": "1.2.3"},
-            {"mode": "ci"},
+            {"mode": mode},
         )
         self.engine.data["runs"] = {self.r["id"]: self.r}
         self.r["start"] -= 30
@@ -299,3 +299,110 @@ class Source(unittest.TestCase):
         self.engine.heartbeat("windows", msg)
         self.assertEqual(self.r["state"], "failed")
         self.assertNotIn("proof", self.s)
+
+    def test_windows_handoff(self):
+        import json
+
+        from deploy import home_evidence as ev
+
+        self.reset("windows", "trial")
+        msg = {"os": "fixture", "capabilities": ["home", "home-arm64", "home-chrome"]}
+        task = self.engine.heartbeat("mac", msg)["task"]
+        self.tick()
+        self.assertEqual(self.s["state"], "success", self.s)
+        digest = self.s["proof"]["manifest_sha256"]
+        for stage, names in (
+            ("mac", ev.WEB_INPUTS),
+            ("arm64", ev.PI_OUTPUTS),
+            ("build", ev.BUILD_FILES),
+        ):
+            self.assertEqual(task["step"], stage)
+            files = {n: {"size": 1, "sha256": "a" * 64} for n in names}
+            body = dict(ev.identity(task), files=files)
+            if stage == "arm64":
+                body.update(
+                    PERECIX_BOOT_TAG=":deploy-" + task["id"],
+                    web_id=task["web_id"],
+                    web_manifest_sha256=task["web"]["manifest_sha256"],
+                )
+            if stage == "build":
+                body.update(ev.build_origin(task, files), windows_inventory="b" * 64)
+            result = {
+                "state": "success",
+                "code": 0,
+                "id": task["id"],
+                "evidence": ev.seal(body),
+            }
+            self.engine.heartbeat("mac", dict(msg, result=result))
+            if stage != "build":
+                task = self.engine.heartbeat("mac", msg)["task"]
+
+        self.engine.db.close()
+        self.engine = Engine(self.db)
+        r = self.engine.data["runs"][self.r["id"]]
+        win = r["steps"]["windows"]
+        gui = self.engine.heartbeat("mac", msg)["task"]
+        self.assertEqual(gui["step"], "integration")
+        receipt = gui["windows_hosted"]
+        self.assertNotIn("windows", gui)
+        self.assertNotIn("jobs", json.dumps(gui))
+        self.assertLess(len(json.dumps(receipt)), 1024)
+        self.assertLess(len(json.dumps({"task": gui})), 65536)
+        origin = ev.trial_origin(gui)
+        self.assertEqual(origin["windows_proof_sha256"], digest)
+        for field in (
+            "sha",
+            "version",
+            "run_id",
+            "producer_id",
+            "checks",
+        ):
+            changed = dict(receipt)
+            del changed["manifest_sha256"]
+            changed[field] = "bad"
+            bad = dict(gui, windows_hosted=ev.seal(changed))
+            with self.assertRaises(ValueError):
+                ev.trial_origin(bad)
+        result = {
+            "state": "success",
+            "code": 0,
+            "id": gui["id"],
+            "evidence": ev.seal(dict(ev.identity(gui), **origin)),
+        }
+        from copy import deepcopy
+
+        forged = dict(origin, windows_proof_sha256="0" * 64)
+        wrong = dict(result, evidence=ev.seal(dict(ev.identity(gui), **forged)))
+        self.assertFalse(ev.valid_result(gui, wrong))
+        for corrupt in (False, True):
+            isolated = Engine(":memory:")
+            self.addCleanup(isolated.db.close)
+            copy = deepcopy(r)
+            isolated.data["runs"][r["id"]] = copy
+            if corrupt:
+                copy["steps"]["windows"]["proof"]["jobs"][0]["head_sha"] = "0" * 40
+            isolated.heartbeat("mac", dict(msg, result=result if corrupt else wrong))
+            self.assertEqual(copy["state"], "failed")
+            self.assertNotEqual(copy["steps"]["integration"]["state"], "success")
+        with (
+            patch.dict(win["proof"], manifest_sha256="0" * 64),
+            self.assertRaises(ValueError),
+        ):
+            self.engine.task(r, r["steps"]["integration"])
+        self.engine.heartbeat("mac", dict(msg, result=result))
+        self.assertEqual(r["steps"]["integration"]["state"], "success")
+
+    def test_worker_cannot_issue_receipt(self):
+        from deploy.home_evidence import hosted_windows
+
+        self.reset("windows")
+        msg = {"os": "windows", "capabilities": ["home"]}
+        task = self.engine.heartbeat("windows", msg)["task"]
+        result = {
+            "state": "success",
+            "code": 0,
+            "id": task["id"],
+            "evidence": hosted_windows(task, "c" * 64),
+        }
+        self.engine.heartbeat("windows", dict(msg, result=result))
+        self.assertEqual(self.r["state"], "failed")

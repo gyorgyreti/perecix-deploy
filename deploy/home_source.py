@@ -30,9 +30,7 @@ def required_steps(key):
             "E2E quick smoke",
         ]
     if key == "windows":
-        return names + [
-            "Run python -m unittest tests.test_pairing tests.test_updates tests.test_release_signature"
-        ]
+        return names + ["Run python -m unittest " + " ".join(SOURCE_CHECKS["windows"])]
     return names + ["Run python -m ruff check .", "Run python tests/full.py"]
 
 
@@ -121,6 +119,23 @@ def valid(r, s):
         )
     except (KeyError, ValueError, TypeError, AttributeError):
         return False
+
+
+def windows_receipt(r, s):
+    from .home_evidence import hosted_windows
+
+    require(
+        s["where"] == "github"
+        and s["workflow"] == "source"
+        and s["step"] == "windows"
+        and s["state"] == "success"
+        and "evidence" not in s
+        and valid(r, s)
+    )
+    return hosted_windows(
+        dict(r, run_id=r["id"], id=s["id"], step="windows"),
+        s["proof"]["manifest_sha256"],
+    )
 
 
 def reconcile(engine, r, s, record, submit):

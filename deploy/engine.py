@@ -147,7 +147,11 @@ def advance_home(r, workers):
             if s["state"] == "running":
                 complete = False
                 continue
-            if s["state"] != "success" or not home_source.valid(r, s):
+            if (
+                s["state"] != "success"
+                or "evidence" in s
+                or not home_source.valid(r, s)
+            ):
                 return home_block(r, s, "invalid_home_evidence")
             continue
         if (
@@ -583,7 +587,8 @@ class Engine:
                             return {"ack": result["id"]}
                 elif state == "success" and r["repo"] == "perecix-home":
                     if (
-                        not s.get("uncertain")
+                        r["state"] == "running"
+                        and not s.get("uncertain")
                         and not result.get("guest_failed")
                         and not {"proof", "remote", "workflow"} & result.keys()
                         and valid_result(self.task(r, s), result, h)
@@ -696,7 +701,11 @@ class Engine:
                 task.update(build_id=build["id"], build=build.get("evidence"))
                 if s["step"] == "integration":
                     win = r["steps"]["windows"]
-                    task.update(windows_id=win["id"], windows=win.get("evidence"))
+                    task["windows_id"] = win["id"]
+                    if win["where"] == "github":
+                        task["windows_hosted"] = home_source.windows_receipt(r, win)
+                    else:
+                        task["windows"] = win.get("evidence")
             if s["step"] in ("build", "integration", "update", "native"):
                 arm = r["steps"]["arm64"]
                 task.update(payload_id=arm["id"], payload=arm.get("evidence"))

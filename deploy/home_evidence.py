@@ -94,6 +94,18 @@ def build_origin(task, files):
     }
 
 
+def hosted_windows(task, digest):
+    require(task["step"] == "windows" and re.fullmatch("[a-f0-9]{64}", digest))
+    return seal(
+        dict(
+            identity(task),
+            kind="github-windows-tests",
+            checks=SOURCE_CHECKS["windows"].copy(),
+            proof_sha256=digest,
+        )
+    )
+
+
 def trial_origin(task):
     build = task["build"]
     require(task["batch"] == task["build_id"])
@@ -106,10 +118,18 @@ def trial_origin(task):
     if task["step"] == "native":
         result.update(runtime=build["files"][RUNTIME], checks=[IMPORTS])
     elif task["step"] == "integration":
-        validate(dict(task, step="windows", id=task["windows_id"]), task["windows"])
+        windows = dict(task, step="windows", id=task["windows_id"])
+        if "windows_hosted" in task:
+            receipt = task["windows_hosted"]
+            require("windows" not in task and not task.get("local_only"))
+            digest = receipt["proof_sha256"]
+            require(receipt == hosted_windows(windows, digest))
+            result["windows_proof_sha256"] = digest
+        else:
+            validate(windows, task["windows"])
+            result["windows_manifest_sha256"] = task["windows"]["manifest_sha256"]
         result.update(
             windows_id=task["windows_id"],
-            windows_manifest_sha256=task["windows"]["manifest_sha256"],
             checks=[
                 "tests/e2e_smoke.py --headless",
                 "tests/e2e_devtool.py --headless --isolated",
