@@ -270,7 +270,9 @@ class HomeWorker(unittest.TestCase):
         from deploy.engine import Engine, new_run
         from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
+        from deploy.windows_smoke import RUNTIME
 
+        content = b"bundle" * 14000
         asset = "edge/frontend/dist/assets/main.js"
 
         def simulate(command, path, env, stop, report):
@@ -299,7 +301,7 @@ class HomeWorker(unittest.TestCase):
             for name in names:
                 target = path / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(b"bundle")
+                target.write_bytes(content if name == RUNTIME else b"bundle")
 
         self.invoke.side_effect = simulate
         db = self.root / "controller.db"
@@ -419,8 +421,6 @@ class HomeWorker(unittest.TestCase):
             engine.data["runs"][run_data["id"]]["steps"]["build"]["evidence"], proof
         )
         self.invoke.reset_mock()
-        from deploy.windows_smoke import RUNTIME
-
         native = engine.heartbeat("windows", msg)["task"]
         self.assertEqual(native["step"], "native")
         with self.assertRaises(FileNotFoundError):
@@ -431,7 +431,10 @@ class HomeWorker(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.job(**dict(native, id="e" * 32))
         self.invoke.assert_not_called()
-        incoming.write_bytes(b"bundle")
+        incoming.unlink()
+        for parent in incoming.parents[:4]:
+            parent.rmdir()
+        self.exercise_transfer(engine, native, incoming, content)
         smoke = self.job(**native)
         self.assertTrue(valid_result(native, smoke))
         self.invoke.assert_called_once()
@@ -523,8 +526,175 @@ class HomeWorker(unittest.TestCase):
         destination.mkdir()
         restore(self.root, build, proof, destination)
         self.assertTrue(
-            all((destination / name).read_bytes() == b"bundle" for name in BUILD_FILES)
+            all(
+                (destination / name).read_bytes()
+                == (content if name == RUNTIME else b"bundle")
+                for name in BUILD_FILES
+            )
         )
+
+    def exercise_transfer(self, engine, task, incoming, content):
+        import json
+        import ssl
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext
+
+        from websockets.exceptions import ConnectionClosed
+        from websockets.sync.client import connect
+        from websockets.sync.server import serve
+
+        from deploy import base, cli
+        from deploy import runtime_transfer as rt
+
+        pin = rt.ticket(task)
+        relay = rt.Relay(engine)
+        for change in (
+            {"manifest": "0" * 64},
+            {"target": "1" * 32},
+            {"producer": "../x"},
+            {"path": "../image"},
+            {"url": "https://example.invalid"},
+            {"size": 1},
+        ):
+            with self.assertRaises(ValueError):
+                relay.authorize(pin | change)
+        with self.assertRaises(ValueError):
+            rt.ticket(task | {"build": task["build"] | {"manifest_sha256": "0" * 64}})
+        with patch.dict(engine.data["runs"][pin["run"]], state="cancelled"):
+            with self.assertRaises(ValueError):
+                relay.authorize(pin)
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(ValueError):
+            rt.receive(Mock(), self.root, task, stop)
+        stop.clear()
+        for frames in (
+            [content[: rt.CHUNK], OSError()],
+            [b"bad"],
+            [b"x" * n for n in rt.lengths(len(content))],
+        ):
+            ws = Mock()
+            ws.recv.side_effect = frames
+            with self.assertRaises((ValueError, OSError)):
+                rt.receive(lambda: nullcontext(ws), self.root, task, stop)
+            self.assertFalse(incoming.exists())
+
+        with (
+            patch.object(base, "HOME", self.root),
+            patch.object(cli, "HOME", self.root),
+        ):
+            base.issue("controller", "127.0.0.1")
+            clients = {}
+            for host in base.HOSTS:
+                base.issue(host)
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.load_verify_locations(self.root / "controller.crt")
+                ctx.load_cert_chain(
+                    self.root / (host + ".crt"), self.root / (host + ".key")
+                )
+                clients[host] = ctx
+            relay = rt.Relay(engine)
+
+            def handle(ws):
+                try:
+                    cli.handle_worker(ws, engine, relay)
+                except ConnectionClosed:
+                    pass
+
+            with serve(
+                handle,
+                "127.0.0.1",
+                0,
+                ssl=base.tls(True),
+                max_size=65536,
+                origins=[None],
+            ) as server:
+                port = server.socket.getsockname()[1]
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                url = f"wss://127.0.0.1:{port}"
+
+                def socket(host, path=""):
+                    return connect(
+                        url + path, ssl=clients[host], proxy=None, max_size=65536
+                    )
+
+                with socket("windows") as ws:
+                    ws.send(json.dumps({"host": "mac"}))
+
+                    with self.assertRaises(ConnectionClosed):
+                        ws.recv(timeout=2)
+
+                def mac():
+                    self.assertTrue(relay.pending.wait(4))
+                    with socket("mac") as heartbeat:
+                        heartbeat.send(
+                            json.dumps(
+                                {
+                                    "host": "mac",
+                                    "capabilities": ["home"],
+                                    "os": "fixture",
+                                }
+                            )
+                        )
+                        self.assertTrue(
+                            json.loads(heartbeat.recv(timeout=3))["offer_runtime"]
+                        )
+                        with socket("mac", rt.CHANNEL) as ws:
+                            rt.produce(ws, self.root)
+
+                class Finished(BaseException):
+                    pass
+
+                spool = self.root / "spool"
+                spool.mkdir()
+                record = spool / (task["id"] + ".json")
+                record.write_text(
+                    json.dumps(
+                        {"id": task["id"], "state": "running", "receiving": True}
+                    )
+                )
+
+                completed = threading.Event()
+                persist = worker.persist
+
+                def saved(path, data):
+                    persist(path, data)
+                    if data["state"] != "running":
+                        completed.set()
+
+                def pause(seconds):
+                    completed.wait(6)
+                    raise Finished
+
+                with (
+                    ThreadPoolExecutor(1) as pool,
+                    patch.object(worker, "persist", saved),
+                    patch.object(worker, "PORT", port - 1),
+                    patch.object(worker, "tls", return_value=clients["windows"]),
+                    patch.object(worker, "sys", platform="win32"),
+                    patch.object(worker, "capabilities", return_value=["home"]),
+                    patch.object(worker, "capability", return_value="fixture"),
+                    patch.object(worker, "time") as clock,
+                    patch.object(
+                        worker, "execute", return_value={"state": "success"}
+                    ) as execute,
+                ):
+                    clock.sleep.side_effect = pause
+                    future = pool.submit(mac)
+                    with self.assertRaises(Finished):
+                        worker.worker("127.0.0.1")
+                    future.result()
+                    self.assertTrue(completed.is_set())
+                    self.assertEqual(
+                        json.loads(record.read_bytes())["state"], "success"
+                    )
+                    execute.assert_called_once()
+                    self.assertEqual(execute.call_args.args[0]["id"], task["id"])
+                self.assertEqual(incoming.read_bytes(), content)
+                unused = Mock()
+                rt.receive(unused, self.root, task, stop)
+                unused.assert_not_called()
+                self.assertEqual(incoming.read_bytes(), content)
 
     def test_cache_integrity(self):
         from deploy.home_evidence import restore, seal

@@ -8,12 +8,14 @@ import re
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from websockets.sync.server import serve
 
 from .base import HOME, HOSTS, PORT, clean, issue, secret, tls
 from .engine import Engine
+from .runtime_transfer import CHANNEL, Relay
 
 OPS = {
     "list_repositories": [],
@@ -69,6 +71,40 @@ def ui_path(path):
             path,
         )
     )
+
+
+def peer_host(ws):
+    peer = ws.socket.getpeercert(binary_form=True)
+    host = next(
+        (
+            k
+            for k in HOSTS
+            if (HOME / (k + ".crt")).exists()
+            and ssl.PEM_cert_to_DER_cert((HOME / (k + ".crt")).read_text()) == peer
+        ),
+        None,
+    )
+    return host
+
+
+def handle_worker(ws, engine, relay):
+    host = peer_host(ws)
+    if ws.request.path == CHANNEL:
+        if host == "mac":
+            relay.offer(ws)
+        elif host == "windows":
+            relay.transfer(ws)
+        return
+    if not host:
+        return
+    for data in ws:
+        msg = json.loads(data)
+        if msg["host"] != host:
+            return
+        reply = engine.heartbeat(host, msg)
+        if host == "mac" and relay.pending.is_set():
+            reply["offer_runtime"] = True
+        ws.send(json.dumps(reply))
 
 
 def controller(addr):
@@ -174,24 +210,10 @@ def controller(addr):
     webserver = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     engine = Engine(HOME / "controller.sqlite")
 
+    relay = Relay(engine)
+
     def handle(ws):
-        peer = ws.socket.getpeercert(binary_form=True)
-        host = next(
-            (
-                k
-                for k in HOSTS
-                if (HOME / (k + ".crt")).exists()
-                and ssl.PEM_cert_to_DER_cert((HOME / (k + ".crt")).read_text()) == peer
-            ),
-            None,
-        )
-        if not host:
-            return
-        for data in ws:
-            msg = json.loads(data)
-            if msg["host"] != host:
-                return
-            ws.send(json.dumps(engine.heartbeat(host, msg)))
+        handle_worker(ws, engine, relay)
 
     for interface in set([addr, "127.0.0.1"]):
         server = serve(
@@ -206,6 +228,23 @@ def controller(addr):
         client.minimum_version = ssl.TLSVersion.TLSv1_3
         client.load_verify_locations(HOME / "mac.crt")
         client.load_cert_chain(HOME / "controller.crt", HOME / "controller.key")
+
+        @contextmanager
+        def reverse():
+            with connect(
+                "wss://" + address + ":" + str(PORT + 1) + CHANNEL,
+                ssl=client,
+                server_hostname="mac",
+                proxy=None,
+                open_timeout=6,
+                max_size=65536,
+                max_queue=4,
+            ) as ws:
+                if peer_host(ws) != "mac":
+                    raise ValueError("Invalid producer")
+                yield ws
+
+        relay.reverse = reverse
         while True:
             try:
                 with connect(
@@ -214,6 +253,7 @@ def controller(addr):
                     server_hostname="mac",
                     proxy=None,
                     open_timeout=6,
+                    max_size=65536,
                 ) as ws:
                     handle(ws)
             except Exception as error:

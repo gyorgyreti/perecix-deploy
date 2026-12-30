@@ -15,10 +15,11 @@ import time
 from functools import partial
 from pathlib import Path
 
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
+from . import home_evidence, runtime_transfer
 from .base import HOME, OWNER, PORT, PRODUCTS, clean, parse_version, run, tls
-from . import home_evidence
 from .home import execute_home, home_environment, trial_runner
 from .isolation import capability
 from .network import observe, transient
@@ -192,6 +193,27 @@ def worker(address, listen=False):
     lock = threading.Lock()
     current = None
 
+    offering = threading.Lock()
+
+    def channel():
+        return connect(
+            "wss://" + address + runtime_transfer.CHANNEL,
+            ssl=ctx,
+            proxy=None,
+            open_timeout=6,
+            max_size=65536,
+            max_queue=4,
+        )
+
+    def offer():
+        try:
+            with channel() as ws:
+                runtime_transfer.produce(ws, HOME)
+        except Exception as error:
+            print("Runtime:", type(error).__name__, flush=True)
+        finally:
+            offering.release()
+
     def launch(t, p):
         data = {"id": t["id"], "state": "running", "log": ""}
 
@@ -207,6 +229,20 @@ def worker(address, listen=False):
                 persist(p, data)
 
         try:
+            if t["repo"] == "perecix-home" and t["step"] == "native":
+                if host != "windows" or listen:
+                    raise ValueError("Invalid runtime target")
+                for attempt in range(3):
+                    try:
+                        runtime_transfer.receive(channel, HOME, t, stop)
+                        break
+                    except (OSError, ConnectionClosed):
+                        if attempt == 2 or stop.wait(2):
+                            raise
+                if stop.is_set():
+                    raise ValueError("Transfer cancelled")
+                with lock:
+                    persist(p, data)
             with observe(
                 lambda delay: report(
                     "GitHub API backoff: " + str(delay), network_wait=delay
@@ -239,11 +275,15 @@ def worker(address, listen=False):
                 and result["state"] == "running"
                 and (not current or not current.is_alive())
             ):
-                result.update(
-                    state="failed",
-                    code=-1,
-                    log="Worker restarted. Verify previous subprocess before retry.",
-                )
+                if result.get("receiving"):
+                    p.unlink()
+                    result = None
+                else:
+                    result.update(
+                        state="failed",
+                        code=-1,
+                        log="Worker restarted. Verify previous subprocess before retry.",
+                    )
             ws.send(
                 json.dumps(
                     dict(
@@ -255,6 +295,13 @@ def worker(address, listen=False):
                 )
             )
             reply = json.loads(ws.recv(timeout=15))
+            if (
+                host == "mac"
+                and not listen
+                and reply.get("offer_runtime")
+                and offering.acquire(False)
+            ):
+                threading.Thread(target=offer, daemon=True).start()
             if result and reply.get("ack") == result["id"]:
                 p.replace(p.with_suffix(".done"))
             if result and reply.get("cancel") == result["id"]:
@@ -267,7 +314,10 @@ def worker(address, listen=False):
                     shutil.copyfile(p.with_suffix(".done"), p)
                 else:
                     stop.clear()
-                    persist(p, dict(id=t["id"], state="running", log="Starting"))
+                    initial = dict(id=t["id"], state="running", log="Starting")
+                    if t["repo"] == "perecix-home" and t["step"] == "native":
+                        initial["receiving"] = True
+                    persist(p, initial)
                     current = threading.Thread(target=launch, args=(t, p), daemon=True)
                     current.start()
             time.sleep(2)
@@ -290,6 +340,13 @@ def worker(address, listen=False):
             if ws.socket.getpeercert(binary_form=True) != ssl.PEM_cert_to_DER_cert(
                 (HOME / "controller.crt").read_text()
             ):
+                return
+            if ws.request.path == runtime_transfer.CHANNEL and host == "mac":
+                if offering.acquire(False):
+                    try:
+                        runtime_transfer.produce(ws, HOME)
+                    finally:
+                        offering.release()
                 return
             if not active.acquire(False):
                 return
