@@ -149,7 +149,7 @@ def _check_file(home, relative, pin):
     return path
 
 
-def stage_publication(home, root, run, host, trusted_keys):
+def stage_publication(home, root, run, host, trusted_keys, *, existing=False):
     """Call again immediately before use. Paths are relative to the private worker home."""
     inputs = publication_inputs(home, root, run, host, trusted_keys)
     raw, paths = _sources(inputs)
@@ -157,12 +157,14 @@ def stage_publication(home, root, run, host, trusted_keys):
     name, pin = pending["name"], pending["raw"]
     store = home / "home-publication"
     _protected(home, home, True)
-    store.mkdir(mode=0o700, exist_ok=True)
+    if not existing:
+        store.mkdir(mode=0o700, exist_ok=True)
     _protected(home, store, True)
     final = store / inputs["output_id"]
     for path in paths.values():
         _protected(home, home / path)
     creating = not present(final)
+    ev.require(not existing or not creating)
     folder = final.with_suffix(".pending") if creating else final
     if creating:
         folder.mkdir(mode=0o700)

@@ -281,7 +281,21 @@ class Handoff(unittest.TestCase):
         run.update(approved=True, branch="main", request_id="release")
         result = stage_publication(self.home, self.f.root, run, "mac", self.f.keys)
         statement = self.home / result["paths"]["RELEASE.json"]
-        check_metadata(self, run, result, statement.read_bytes())
+        request, pin = check_metadata(self, run, result, statement.read_bytes())
+        from deploy.home_release import reconcile
+
+        def read(repo, tag):
+            self.assertEqual(tag, "v" + run["version"])
+            return {"repo": repo, "complete": True, "tag": None, "releases": []}
+
+        check = partial(reconcile, request, read, run, pin, self.home, self.f.root, "mac", self.f.keys)
+        state, decision = check()
+        self.assertEqual(decision, "ready")
+        self.assertEqual(state["identity"]["assets"], result["assets"])
+        self.assertEqual(check(json.loads(json.dumps(state)))[1], "unconfirmed")
+        statement.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check(state)
 
     def test_publication_stage(self):
         import gzip

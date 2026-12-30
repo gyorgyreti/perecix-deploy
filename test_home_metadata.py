@@ -111,3 +111,4 @@ def check_metadata(case, run, stage, data):
     head = source
     uncertain = False
     case.assertEqual(git.advance(*args, pin), commit)
+    return request, pin
