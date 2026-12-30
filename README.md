@@ -106,3 +106,7 @@ Capture tests Chrome in a temporary profile. Windows prepares the package in the
 | Notes, Safe | android-sign | Sign the verified APK with a protected key. No hosted emulator or second compilation. |
 
 Full trials do not run Release. Authorized publication uses the protected Release job to sign and verify updater files, then the Controller publishes via the Releases API. App list and mobile workflows are independent manual operations. An unavailable platform can add its missing work only. Busy workers wait, failed tests stop. The Controller checks actual job and step evidence against the local handoff before accepting Build. Inspect web or MCP `trial_routes` and Build jobs for observed locations, reasons and timings. Skipped jobs do not represent runner use.
+
+## Read-only phone view
+
+On a trusted LAN run `python -m deploy.monitor ADDRESS/PREFIX` on the controller using its private IPv4 address and subnet prefix. Open `http://ADDRESS:14640/` on the same subnet. Stop with Ctrl+C. Restart manually after reboot. Anyone on the subnet can read the latest status per app over unencrypted HTTP every five seconds. No logs or controls are shared. Do not forward the port.

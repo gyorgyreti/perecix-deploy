@@ -71,3 +71,7 @@ A Worker nem hoz létre és nem indít virtuális gépet. A [kísérleti megold�
 | Notes, Safe | android-sign | Az igazolt APK aláírása védett kulccsal. Nincs újrafordítás vagy felhős emulátor. |
 
 Teljes próbában nincs Release. Jóváhagyott kiadáskor a védett Release feladat aláírja és ellenőrzi a frissítőfájlokat. A Controller a Releases API-val publikál. Az App lista- és mobilfolyamata külön kézi művelet. Kieséskor csak a hiányzó platform munkája kerülhet át. Foglalt gépre várunk, teszthibánál megállunk. A Controller a helyi átadás alapján ellenőrzi a GitHub-feladatok tényleges lépéseit. A webes felület és az MCP `trial_routes` mezője, valamint a Build feladatlistája mutatja a helyeket, indokokat és időket. A kihagyott feladat nem jelent géphasználatot.
+
+## Mobilnézet csak megfigyelésre
+
+Megbízható helyi hálózaton a vezérlő gépén indítsd a `python -m deploy.monitor CÍM/PREFIX` paranccsal, a gép privát IPv4-címével és az alhálózat előtaghosszával. Telefonon ugyanazon az alhálózaton nyisd meg a `http://CÍM:14640/` címet. Leállítás Ctrl+C-vel. A gép újraindítása után kézzel indítsd újra. Az alhálózaton bárki láthatja az appok legutóbbi állapotát titkosítatlan HTTP-n, öt másodperces frissítéssel. Napló és vezérlés nincs. Ne állíts be porttovábbítást.
