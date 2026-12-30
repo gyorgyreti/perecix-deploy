@@ -163,7 +163,16 @@ class Handoff(unittest.TestCase):
         self.folder = self.folder.with_name(self.sign["binding"]["output_id"])
         self.deliver()
         self.sign.update(self.check(), state="success")
+        publish = steps["publish"]
+        logical_id = publish["id"]
+        for invalid in (None, "A" * 32, "a" * 31, logical_id, self.sign["id"]):
+            publish["stage_job"] = invalid
+            with self.assertRaises(ValueError):
+                stage.assignment(done)
+        publish["stage_job"] = "a" * 32
         job = stage.assignment(done)
+        self.assertEqual(job["id"], "a" * 32)
+        self.assertEqual(job["snapshot"]["steps"]["publish"]["id"], logical_id)
         stage.validate(job, "mac")
         for change in ({"command": "x"}, {"id": "0" * 32}, {"output_id": "0" * 64}):
             with self.assertRaises(ValueError):
@@ -174,6 +183,17 @@ class Handoff(unittest.TestCase):
         response = stage.stage(self.home, self.f.root, job, "mac", self.f.keys)
         self.check_stage_worker(job, response)
         manifest, data = stage.accept(done, response, "mac")
+        self.assertEqual(
+            stage.accept(done, response | {"log": ""}, "mac"), (manifest, data)
+        )
+        for change in (
+            {"log": "x"},
+            {"log": None},
+            {"log": "", "extra": 1},
+            {"id": logical_id},
+        ):
+            with self.assertRaises(ValueError):
+                stage.accept(done, response | change, "mac")
         self.assertEqual(data, (self.folder / "RELEASE.json").read_bytes())
         self.assertEqual(len(manifest["assets"]), 8)
         for change in ({"release": "A" * 65536}, {"release": "YQ=="}, {"id": "0" * 32}):
@@ -196,7 +216,10 @@ class Handoff(unittest.TestCase):
         def local(*args, **kwargs):
             if "fetch" in args:
                 self.assertEqual(args[-1], job["sha"])
-                args = (*args[:-2], str(self.f.root), job["sha"])
+                bundle = kwargs["cwd"].parent / "fixture.bundle"
+                git("git", "bundle", "create", str(bundle), "HEAD", cwd=self.f.root)
+                args = (*args[:-2], str(bundle), "HEAD")
+                kwargs["env"]["GIT_ALLOW_PROTOCOL"] = "file"
             return git(*args, **kwargs)
 
         def child(command, *, cwd, env, stdin, stdout, stderr):
@@ -306,7 +329,9 @@ class Handoff(unittest.TestCase):
         self.deliver()
         run = self.run_data
         run.update(approved=True, branch="main", request_id="release")
-        self.assertTrue(home_signing.accept(run, dict(self.check(), code=0, state="success")))
+        self.assertTrue(
+            home_signing.accept(run, dict(self.check(), code=0, state="success"))
+        )
         self.sign.update(state="success")
         stage = self.home / "desktop"
         stage.mkdir()
@@ -317,22 +342,35 @@ class Handoff(unittest.TestCase):
             shutil.copyfile(cache / path, stage / f"{platform}-runtime.tar.gz")
 
         def receipts():
-            return json.loads(subprocess.check_output([
-                sys.executable, "-m", "server.controller_companion", str(stage),
-                run["version"], str(self.f.root / fixture.FILES[1]),
-            ]))
+            return json.loads(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-m",
+                        "server.controller_companion",
+                        str(stage),
+                        run["version"],
+                        str(self.f.root / fixture.FILES[1]),
+                    ]
+                )
+            )
 
         files = receipts()
         proof = home_signing.companion(run, files)
         self.assertEqual(proof["output_id"], self.folder.name)
-        self.assertEqual(proof["manifest_sha256"], self.sign["request"]["manifest_sha256"])
+        self.assertEqual(
+            proof["manifest_sha256"], self.sign["request"]["manifest_sha256"]
+        )
         for obj, key in (
             (run, "sha"),
             (self.sign["binding"], "output_id"),
             (run["steps"]["build"]["evidence"], "manifest_sha256"),
             (files["RELEASE.json"], "sha256"),
         ):
-            with patch.dict(obj, {key: "0" * len(obj[key])}), self.assertRaises(ValueError):
+            with (
+                patch.dict(obj, {key: "0" * len(obj[key])}),
+                self.assertRaises(ValueError),
+            ):
                 home_signing.companion(run, files)
         # A gzip timestamp change preserves signed contents but breaks provenance.
         with (stage / "app.tar.gz").open("r+b") as stream:
@@ -341,9 +379,10 @@ class Handoff(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             receipts()
         changed = dict(files)
-        changed["app.tar.gz"] = dict(files["app.tar.gz"], sha256=hashlib.sha256(
-            (stage / "app.tar.gz").read_bytes()
-        ).hexdigest())
+        changed["app.tar.gz"] = dict(
+            files["app.tar.gz"],
+            sha256=hashlib.sha256((stage / "app.tar.gz").read_bytes()).hexdigest(),
+        )
         with self.assertRaises(ValueError):
             home_signing.companion(run, changed)
 
@@ -420,7 +459,17 @@ class Handoff(unittest.TestCase):
             self.assertEqual(tag, "v" + run["version"])
             return {"repo": repo, "complete": True, "tag": None, "releases": []}
 
-        check = partial(reconcile, request, read, run, pin, self.home, self.f.root, "mac", self.f.keys)
+        check = partial(
+            reconcile,
+            request,
+            read,
+            run,
+            pin,
+            self.home,
+            self.f.root,
+            "mac",
+            self.f.keys,
+        )
         state, decision = check()
         self.assertEqual(decision, "ready")
         self.assertEqual(state["identity"]["assets"], result["assets"])

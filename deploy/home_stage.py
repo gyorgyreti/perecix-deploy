@@ -58,6 +58,9 @@ def assignment(run):
         require(stage["state"] == ("waiting" if name == "publish" else "success"))
         require(not stage.get("uncertain"))
     require(len({s["id"] for s in steps.values()}) == len(steps))
+    stage_job = steps["publish"].get("stage_job")
+    require(isinstance(stage_job, str) and re.fullmatch("[a-f0-9]{32}", stage_job))
+    require(all(stage_job != step["id"] for step in steps.values()))
     check = deepcopy(run)
     check.pop("blocker", None)
     advance_home(check, {})
@@ -66,13 +69,14 @@ def assignment(run):
     snapshot["steps"] = {
         name: {k: stage[k] for k in STEP if k in stage} for name, stage in steps.items()
     }
+    snapshot["steps"]["publish"]["stage_job"] = stage_job
     task = {
         "repo": run["repo"],
         "sha": run["sha"],
         "version": run["version"],
         "run_id": run["id"],
         "step": "stage_publication",
-        "id": steps["publish"]["id"],
+        "id": stage_job,
         "output_id": steps["sign"]["binding"]["output_id"],
         "snapshot": snapshot,
     }
@@ -113,6 +117,9 @@ def accept(run, result, host):
     require(host == "mac")
     bounded({"result": result})
     task = assignment(run)
+    if "log" in result:
+        require(result["log"] == "")
+        result = {key: value for key, value in result.items() if key != "log"}
     require(set(result) == {"id", "state", "code", "manifest", "release"})
     require(result["id"] == task["id"] and result["state"] == "success")
     require(type(result["code"]) is int and result["code"] == 0)
