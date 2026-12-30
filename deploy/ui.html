@@ -307,6 +307,7 @@ window.addEventListener('popstate',readPath)
 const ongoing=x=>['running','approval'].includes(x.state)
 function locationName(s){
  if(isHome()){
+  if(s.step==='publish'&&!s.execution_host)return T('Mac + Vezérlő (GitHub API)','Mac + Controller (GitHub API)')
   const host=s.execution_host||s.where
   return names[host]||({controller:T('Vezérlő','Controller'),local:'Mac'})[host]||'—'
  }
