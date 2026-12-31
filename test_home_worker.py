@@ -323,6 +323,27 @@ class HomeWorker(unittest.TestCase):
             self.assertEqual(self.job()["state"], "success")
         self.assertFalse(Path(self.invoke.call_args.args[2]["HOME"]).exists())
 
+    def test_failed_lines_end_the_log(self):
+        code = (
+            "print('[1s] FAILED the lamp'); print('failed quietly')\n"
+            "for i in range(500): print('OK step', i)\nraise SystemExit(%d)"
+        )
+        for exit_code in (1, 0):
+            rows = []
+            result = self.actual_invoke(
+                [sys.executable, "-I", "-c", code % exit_code],
+                self.root,
+                dict(os.environ),
+                threading.Event(),
+                rows.append,
+            )
+            if exit_code:
+                self.assertEqual(result, {"state": "failed", "code": 1})
+                self.assertEqual(rows[-1], "Failed lines:\n[1s] FAILED the lamp")
+            else:
+                self.assertIsNone(result)
+                self.assertEqual(rows[-1], "OK step 499")
+
     def test_failure(self):
         self.invoke.return_value = {"state": "failed", "code": 9}
         self.assertEqual(self.job(), self.invoke.return_value)

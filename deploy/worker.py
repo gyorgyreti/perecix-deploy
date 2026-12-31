@@ -43,6 +43,7 @@ def invoke(command, path, env, stop, report):
         env=env,
         start_new_session=os.name != "nt",
     ) as proc:
+        failures = []
 
         def drain():
             private = False
@@ -51,7 +52,10 @@ def invoke(command, path, env, stop, report):
                 if "-----BEGIN" in line:
                     private = True
                 if not private:
-                    report(clean(line))
+                    line = clean(line)
+                    report(line)
+                    if re.search(r"\bFAIL(ED)?\b", line) and len(failures) < 8:
+                        failures.append(line[:200])
                 if "-----END" in line:
                     private = False
 
@@ -70,6 +74,9 @@ def invoke(command, path, env, stop, report):
                 return dict(state="cancelled")
         reader.join(4)
         if proc.returncode:
+            # The log keeps only its end, so a long run would lose them.
+            if failures:
+                report("\n".join(["Failed lines:", *failures]))
             return dict(state="failed", code=proc.returncode)
 
 
