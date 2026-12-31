@@ -49,15 +49,22 @@ FULL = (("-m", "ruff", "check", "."), ("tests/full.py",))
 QUICK = ("tests/e2e_smoke.py", "--quick", "--headless", "--models", "API")
 
 
-def home_tools(host):
+def home_tools(host, *, errors=None):
+    def fail(tool, reason):
+        if errors is not None:
+            errors.append(f"{tool}: {reason}")
+
     if host not in ("windows", "mac") or not shutil.which("git"):
-        return None
+        return fail("git", "hiányzik / missing")
     win = host == "windows"
     python = shutil.which("py" if win else "python3.13")
     npm = None if win else shutil.which("npm")
     node = None if win else shutil.which("node")
-    if not python or (not win and not (npm and node)):
-        return None
+    tool = "py" if win else "python3.13"
+    if not python:
+        return fail(tool, "hiányzik / missing")
+    if not win and not (npm and node):
+        return fail("npm" if node else "node", "hiányzik / missing")
     launcher = [python, "-3.11"] if win else [python]
     try:
 
@@ -71,14 +78,23 @@ def home_tools(host):
                     env=home_environment(Path(root)),
                 ).strip()
 
-        if not version([*launcher, "-I", "--version"]).startswith(
-            "Python 3.11." if win else "Python 3.13."
-        ):
-            return None
-        if not win and not version([node, "--version"]).startswith("v22."):
-            return None
-    except (OSError, subprocess.SubprocessError):
-        return None
+        checks = [
+            (
+                tool,
+                [*launcher, "-I", "--version"],
+                "Python 3.11." if win else "Python 3.13.",
+            )
+        ]
+        if not win:
+            checks.append(("node", [node, "--version"], "v22."))
+        for tool, args, expected in checks:
+            actual = version(args)
+            if not actual.startswith(expected):
+                if not re.fullmatch(r"(?:Python |v)?[0-9.]{1,32}", actual):
+                    actual = "ismeretlen / unknown"
+                return fail(tool, f"{actual} (elvárt / expected {expected}x)")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return fail(tool, type(exc).__name__)
     return launcher, npm
 
 

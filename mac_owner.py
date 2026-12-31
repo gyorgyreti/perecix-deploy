@@ -25,7 +25,7 @@ subprocess.run(['/usr/bin/mount','-t','virtiofs','-o','ro,nodev,nosuid,noexec',
                 'com.apple.virtio-fs.automount',str(p)],check=True)
 try:
     d = p/'trial'
-    if list(p)!=[d] or (d/'control').read_text()!=sys.argv[1]:
+    if list(p.iterdir())!=[d] or (d/'control').read_text()!=sys.argv[1]:
         sys.exit(1)
     try:
         (d/'write').touch(exist_ok=False)
@@ -90,10 +90,12 @@ trap - EXIT
 """
 
 
-def settings():
+def settings(fallback=None):
     config = cli.HOME / "services.json"
     if config.exists():
         data = json.loads(config.read_text(encoding="utf8"))
+    elif fallback is not None:
+        data = {"worker": fallback[0], "listen": fallback[1]}
     else:
         pid = int((cli.HOME / "worker.pid").read_text())
         args = subprocess.check_output(
@@ -109,14 +111,22 @@ def settings():
         raise Blocked("worker-address")
     if "build" in data:
         os.environ["PERECIX_BUILD"] = data["build"]
-        os.environ["PATH"] = str(Path(data["build"]) / "bin") + ":" + os.environ["PATH"]
-    if data.get("path"):
-        os.environ["PATH"] = data["path"] + ":" + os.environ["PATH"]
+    paths = [
+        "/opt/homebrew/opt/node@22/bin",
+        "/opt/homebrew/opt/python@3.13/bin",
+        data.get("path"),
+        str(Path(data["build"]) / "bin") if data.get("build") else None,
+        os.environ.get("PATH"),
+        "/opt/homebrew/bin",
+        "/usr/bin:/bin",
+    ]
+    os.environ["PATH"] = ":".join(filter(None, paths))
     for name in ("worker.crt", "worker.key", "controller.crt"):
         if not (cli.HOME / name).is_file():
             raise Blocked("worker-pairing")
-    if not home.home_tools("mac"):
-        raise Blocked("git-python3.13-node22-npm")
+    errors = []
+    if not home.home_tools("mac", errors=errors):
+        raise Blocked(errors[0])
     return [data["worker"], bool(data.get("listen"))]
 
 
@@ -127,9 +137,7 @@ def main():
         if not mac.installed():
             raise Blocked("provider")
         proof = guest.canonical((mac.ROOT / "tart-proof.json").read_bytes())
-        address, listen = proof["worker"]
-        if (cli.HOME / "services.json").exists():
-            address, listen = settings()
+        address, listen = settings(proof["worker"])
         if "home-disposable-arm64" not in worker.worker_capabilities("mac"):
             raise Blocked("worker-capabilities")
         print(
@@ -169,7 +177,7 @@ def main():
         probe = Probe(Path(folder), template)
         mac._run_clone(storage, tart, expected, probe=probe)
         if (
-            list(probe.path) != [probe.path / "control"]
+            list(probe.path.iterdir()) != [probe.path / "control"]
             or (probe.path / "control").read_text() != probe.token
         ):
             raise Blocked("share-changed")
@@ -193,9 +201,11 @@ def main():
     pin = guest.digest(proof)
     print("VM, agent, hálózat, megosztás, takarítás rendben / Checks passed")
     print("ZIP", digest, "\nIgazolás / Proof", pin, flush=True)
+    subprocess.run(["/usr/bin/sudo", "-v"], check=True)
     subprocess.run(
         [
             "/usr/bin/sudo",
+            "-n",
             "/usr/bin/env",
             "-i",
             "PATH=/usr/bin:/bin",
