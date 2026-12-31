@@ -63,7 +63,7 @@ class Entry(unittest.TestCase):
             patch.object(sys, "platform", "darwin"),
             patch.object(mac.platform, "machine", return_value="arm64"),
             patch.object(os, "geteuid", return_value=501, create=True),
-            patch.dict(os.environ, {"TART_HOME": str(Path.cwd())}),
+            patch.object(os, "environ", {**os.environ, "TART_HOME": str(Path.cwd())}),
             patch.object(mac.shutil, "which", return_value="/bin/tart"),
             patch.object(mac, "check_template") as template,
             patch.object(
@@ -162,6 +162,8 @@ class Storage(unittest.TestCase):
 
             def unix_stat(path):
                 info = original(path)
+                if not path.is_relative_to(self.home):
+                    return info
                 result = Mock(
                     **{
                         name: getattr(info, name)
@@ -299,6 +301,8 @@ with open(sys.argv[1], "r+") as stream:
 
             def linked(path):
                 info = original(path)
+                if not path.is_relative_to(self.home):
+                    return info
                 if path == disk:
                     info.st_nlink = 2
                 return info
@@ -309,7 +313,7 @@ with open(sys.argv[1], "r+") as stream:
         self.assertEqual(mac.main(["--storage-only"]), 1)
         self.space.assert_not_called()
 
-    def fake_boot(self, fault=""):
+    def fake_boot(self, fault="", update=None):
         import queue
         import time
         from unittest.mock import MagicMock
@@ -340,9 +344,22 @@ with open(sys.argv[1], "r+") as stream:
         child = Mock(pid=77)
         child.poll.return_value = None
 
+        calls = []
+
         def start(cmd, **opts):
+            if cmd[1] == "exec":
+                calls.append(cmd)
+                self.assertEqual(opts["env"], self.env)
+                self.assertNotIn("pass_fds", opts)
+                reader, writer = os.pipe()
+                with os.fdopen(writer, "wb") as out:
+                    out.write(update["output"])
+                process = Mock(stdout=os.fdopen(reader, "rb"), returncode=0)
+                process.poll.return_value = 0
+                return process
+            share = [f"--dir=trial:{update['root']}:ro"] if update else []
             self.assertEqual(
-                cmd, [binary, "run", cmd[2], "--no-graphics", "--net-fd=19"]
+                cmd, [binary, "run", cmd[2], "--no-graphics", "--net-fd=19", *share]
             )
             self.assertNotEqual(cmd[2], mac.TEMPLATE)
             self.assertEqual(opts["pass_fds"], (19,))
@@ -439,8 +456,32 @@ with open(sys.argv[1], "r+") as stream:
             self.enterContext(
                 patch.object(mac.time, "monotonic", side_effect=[0, 0, 0, 120])
             )
-        result = mac.main(["--vm-probe"])
-        child.terminate.assert_called_once()
+        if update:
+
+            def ready(readers, *_):
+                if fault == "deadline":
+                    self.enterContext(
+                        patch.object(mac.time, "monotonic", return_value=float("inf"))
+                    )
+                elif fault == "lost":
+                    child.poll.return_value = 1
+                elif fault == "sink":
+                    self.enterContext(
+                        patch.object(
+                            mac.threading.Thread, "is_alive", return_value=False
+                        )
+                    )
+                return readers, [], []
+
+            self.enterContext(patch.object(mac.select, "select", side_effect=ready))
+            result = mac.run_update(**update["inputs"])
+            self.assertEqual(
+                calls, [[binary, "exec", self.clone_vm.name, *update["args"]]]
+            )
+        else:
+            result = mac.main(["--vm-probe"])
+        if fault != "lost":
+            child.terminate.assert_called_once()
         peer.send.assert_not_called()
         self.assertEqual(
             (self.vm / "disk.img").read_bytes(), b'{"os":"linux","arch":"arm64"}'
@@ -483,3 +524,117 @@ with open(sys.argv[1], "r+") as stream:
     def test_replaced(self):
         self.assertEqual(self.fake_boot("replace"), 1)
         self.assertEqual((self.clone_vm / "disk.img").read_bytes(), b"foreign")
+
+
+class Provider(unittest.TestCase):
+    def test_closed(self):
+        inputs = dict.fromkeys(
+            [
+                "parent",
+                "argv",
+                "cwd",
+                "home",
+                "task",
+                "run",
+                "docker",
+                "env",
+                "expected_seal",
+            ]
+        )
+        with patch.object(mac.stage, "stage_bundle") as stage:
+            self.assertEqual(mac.run_update(**inputs), mac.transfer.guest.STOP)
+            with patch.object(mac, "_host_proof", return_value=True):
+                self.assertEqual(mac.run_update(**inputs), mac.transfer.guest.STOP)
+            stage.assert_not_called()
+
+    def test_update(self):
+        import test_home_transfer as fixtures
+
+        fixtures.Transfer.setUpClass()
+        trial = fixtures.stage.TrialStage()
+        self.addCleanup(trial.doCleanups)
+        trial.setUp()
+        trial.bundle_fixture()
+        inputs = {
+            "parent": trial.home,
+            "argv": trial.argv,
+            "cwd": trial.repo,
+            "home": trial.home,
+            "task": trial.task,
+            "run": trial.task["run_id"],
+            "docker": trial.fake.cli,
+            "env": trial.fake.env,
+        }
+        passed = {"retry": False, "status": "passed"}
+        for output, fault in (
+            (mac.transfer.guest.encode(passed), ""),
+            (b"x" * 65, ""),
+            (b"unknown", ""),
+            *(
+                (mac.transfer.guest.encode(passed), reason)
+                for reason in ("stuck", "deadline", "lost", "sink")
+            ),
+        ):
+            with (
+                self.subTest(output=output, fault=fault),
+                unittest.mock.patch.object(
+                    mac.stage, "stage_bundle", wraps=mac.stage.stage_bundle
+                ) as bundle,
+            ):
+                staged = trial.bundle()
+                root, receipt, seal, _ = staged
+                inputs["expected_seal"] = seal
+                bundle.reset_mock()
+                bundle.return_value = staged
+                fixture = Storage()
+                try:
+                    fixture.setUp()
+                    template = mac.transfer.guest.encode(
+                        {k: mac.stamp((fixture.vm / k).lstat()) for k in mac.FILES}
+                    )
+                    proof = mac._HostProof(
+                        fixture.home,
+                        "a" * 64,
+                        "test",
+                        template,
+                        fixtures.Transfer.bootstrap,
+                        fixtures.Transfer.package,
+                    )
+                    args = mac.transfer.update_args(
+                        bootstrap=proof.bootstrap,
+                        package=proof.package,
+                        receipt=receipt,
+                        expected_seal=seal,
+                        run=inputs["run"],
+                        task=trial.task,
+                        boot="00000000-1111-4222-8333-000000000000",
+                    )
+                    with patch.object(mac, "_host_proof", return_value=proof):
+                        result = fixture.fake_boot(
+                            fault,
+                            {
+                                "root": root,
+                                "inputs": inputs,
+                                "args": args,
+                                "output": output,
+                            },
+                        )
+                    bundle.assert_called_once_with(
+                        trial.home,
+                        trial.argv,
+                        trial.repo,
+                        home=trial.home,
+                        task=trial.task,
+                        docker=trial.fake.cli,
+                        env=trial.fake.env,
+                    )
+                    self.assertEqual(
+                        result,
+                        passed
+                        if not fault and output == mac.transfer.guest.encode(passed)
+                        else mac.transfer.guest.STOP,
+                    )
+                    self.assertEqual(root.exists(), fault == "stuck")
+                    self.assertEqual(fixture.clone_vm.exists(), fault == "stuck")
+                finally:
+                    fixture.doCleanups()

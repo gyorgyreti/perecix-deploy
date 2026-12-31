@@ -1,6 +1,7 @@
 """Owner macOS checks / Tulajdonosi macOS-próba."""
 
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -9,6 +10,7 @@ import platform
 import plistlib
 import re
 import secrets
+import select
 import shutil
 import socket
 import stat
@@ -17,8 +19,11 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
+from . import home_transfer as transfer
+from . import home_trial_stage as stage
 from .tart_probe import TEMPLATE, Blocked, record
 
 # Even a CLI that unexpectedly initializes storage must fail before creating it.
@@ -206,6 +211,8 @@ def private_storage(home, session=None):
 
     try:
         with locked_template(home) as sources:
+            if session and session.update:
+                session.update.proof.check_template(sources)
             check_space(home)
             layout = [root, vm.parent, vm]
             if session:
@@ -244,12 +251,13 @@ def private_storage(home, session=None):
                 files={p.name: v[0] for p, v in copies.items()},
             )
             validate()
+            session.validate = validate
             mutable = True
         yield dict(ENV, TART_HOME=str(root))
         validate()
     finally:
         with pins:
-            if session and not session.stopped:
+            if session and not (session.stopped and session.exec_stopped):
                 raise Blocked("stop-unconfirmed")
             # Never recurse or remove a name we did not create and identify.
             validate()
@@ -266,7 +274,7 @@ def private_storage(home, session=None):
                 session.cleaned = True
 
 
-def verified_tart(path):
+def verified_tart(path, pin=None):
     binary = Path(path).resolve(strict=True)
     info = binary.stat()
     if (
@@ -277,15 +285,17 @@ def verified_tart(path):
         raise Blocked("binary-permissions")
     with open_checked(binary, stamp(info)) as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if digest != os.environ.get("PERECIX_TART_SHA256"):
+    if digest != (os.environ.get("PERECIX_TART_SHA256") if pin is None else pin):
         raise Blocked("binary-pin")
     return str(binary), stamp(info)
 
 
-def preflight(*, boot=False):
+def preflight(*, boot=False, proof=None):
     if sys.platform != "darwin" or platform.machine() != "arm64" or os.geteuid() == 0:
         raise Blocked("requires-unprivileged-apple-silicon")
     home = Path(os.environ.get("TART_HOME", Path.home() / ".tart"))
+    if proof is not None:
+        home = proof.storage
     if not home.is_absolute():
         raise Blocked("absolute-storage-required")
     tart = shutil.which("tart", path="/opt/homebrew/bin:/usr/local/bin")
@@ -296,10 +306,14 @@ def preflight(*, boot=False):
     if launcher.parent.name == "bin" and launcher.parent.parent.parent.name == "tart":
         tart = str(launcher.parents[1] / "libexec/tart.app/Contents/MacOS/tart")
     if boot:
-        tart, expected = verified_tart(tart)
+        tart, expected = (
+            verified_tart(tart) if proof is None else verified_tart(tart, proof.binary)
+        )
     version = read_command(tart, "--version").decode().strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .()+_-]{0,79}", version):
         raise Blocked("version")
+    if proof is not None and version != proof.version:
+        raise Blocked("version-pin")
     print("Tart", version)
     help_text = read_command(tart, "run", "--help").decode()
     for flag in ("--net-fd", "--no-graphics"):
@@ -383,7 +397,9 @@ class Session:
         self.log = log
         self.name = "p-" + secrets.token_hex(8)
         self.stopped = True
+        self.exec_stopped = True
         self.cleaned = False
+        self.update = None
 
 
 class Sink:
@@ -461,7 +477,170 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
 """
 
 
+# No approved host attestation ships with this provider.
+HOST_PIN = None
+
+
+@dataclass(frozen=True)
+class _HostProof:
+    storage: Path
+    binary: str
+    version: str
+    template: bytes
+    bootstrap: bytes
+    package: bytes
+
+    def check_template(self, sources):
+        snapshot = {k: stamp(os.fstat(v.fileno())) for k, v in sources.items()}
+        if transfer.guest.encode(snapshot) != self.template:
+            raise Blocked("template-pin")
+
+
+def _host_proof():
+    if HOST_PIN is None or sys.platform != "darwin":
+        raise Blocked("host-proof")
+    path = Path("/Library/Perecix/tart-proof.json")
+    for parent in path.parents:
+        info = parent.lstat()
+        if info.st_uid or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
+            raise Blocked("proof-directory")
+    info = path.lstat()
+    if (
+        info.st_uid
+        or info.st_mode & 0o222
+        or info.st_nlink != 1
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size > 180000
+    ):
+        raise Blocked("proof-file")
+    with open_checked(path, stamp(info)) as stream:
+        raw = stream.read(180001)
+    if hashlib.sha256(raw).hexdigest() != HOST_PIN:
+        raise Blocked("host-pin")
+    data = transfer.guest.canonical(raw)
+    if data["verified"] != [
+        "NetworkFD",
+        "virtiofs-ro",
+        "agent",
+        "synthetic-boot",
+    ] or not re.fullmatch("[0-9a-f]{64}", data["binary"]):
+        raise Blocked("host-proof")
+    bootstrap, package = (
+        base64.b64decode(data[k], validate=True) for k in ("bootstrap", "package")
+    )
+    transfer.guest.verified(package)
+    if transfer.guest.digest(bootstrap) != transfer.BOOTSTRAP:
+        raise Blocked("bootstrap-pin")
+    return _HostProof(
+        Path(data["storage"]),
+        data["binary"],
+        data["version"],
+        transfer.guest.encode(data["template"]),
+        bootstrap,
+        package,
+    )
+
+
+@dataclass(frozen=True)
+class _Update:
+    proof: _HostProof
+    root: Path
+    owned: dict
+    receipt: bytes
+    expected_seal: str
+    task: dict
+    run: str
+    snapshot: dict
+
+    def verify(self):
+        stage.verify_owned(self.owned)
+        if any(stamp(p.lstat()) != key for p, key in self.snapshot.items()):
+            raise Blocked("stage-changed")
+
+    def arguments(self, boot):
+        return transfer.update_args(
+            bootstrap=self.proof.bootstrap,
+            package=self.proof.package,
+            receipt=self.receipt,
+            expected_seal=self.expected_seal,
+            task=self.task,
+            run=self.run,
+            boot=boot,
+        )
+
+
+def run_update(*, parent, argv, cwd, home, task, run, docker, env, expected_seal):
+    """Internal entry for an authenticated assignment and independently supplied seal."""
+    try:
+        proof = _host_proof()
+        if (
+            type(proof) is not _HostProof
+            or run != task["run_id"]
+            or task["step"] != "update"
+        ):
+            raise Blocked("assignment")
+        storage, tart, expected = preflight(boot=True, proof=proof)
+        root, receipt, seal, owned = stage.stage_bundle(
+            parent, argv, cwd, home=home, task=task, docker=docker, env=env
+        )
+        try:
+            if seal != expected_seal or any(
+                c in str(root.relative_to(root.anchor)) for c in ":,\r\n"
+            ):
+                raise Blocked("stage")
+            update = _Update(
+                proof,
+                root,
+                owned,
+                receipt,
+                expected_seal,
+                task,
+                run,
+                {p: stamp(p.lstat()) for p in owned},
+            )
+        except BaseException:
+            stage.cleanup(owned)
+            raise
+        return _run_clone(storage, tart, expected, update)
+    except Exception:  # noqa: BLE001 - never retry an uncertain update
+        return dict(transfer.guest.STOP)
+
+
+def _execute_update(tart, session, args, options, watch):
+    session.exec_stopped = False
+    process = subprocess.Popen(
+        [tart, "exec", session.name, *args],
+        stdout=subprocess.PIPE,
+        bufsize=0,
+        **options,
+    )
+    try:
+        data = bytearray()
+        with process.stdout as stream:
+            while True:
+                if not select.select([stream], [], [], min(0.25, watch()))[0]:
+                    continue
+                chunk = os.read(stream.fileno(), 64 - len(data))
+                if not chunk:
+                    break
+                # Every canonical response is shorter than the hard read cap.
+                if len(data) + len(chunk) == 64:
+                    raise Blocked("output-limit")
+                data.extend(chunk)
+            while process.poll() is None:
+                time.sleep(min(0.1, watch()))
+            watch()
+            if process.returncode:
+                raise Blocked("update-exec")
+            return transfer.read_result(bytes(data))
+    finally:
+        stop_child(process)
+        session.exec_stopped = True
+
+
 def boot(session, env, tart, expected):
+    if session.update and session.update.proof != _host_proof():
+        raise Blocked("host-proof")
     deadline = time.monotonic() + 120
     sink = Sink()
     peer, endpoint = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -475,9 +654,12 @@ def boot(session, env, tart, expected):
     def remaining():
         left = deadline - time.monotonic()
         if left <= 0:
-            raise Blocked("boot-timeout")
+            raise Blocked("vm-timeout")
         if sink.failed or not thread.is_alive():
             raise Blocked("discard-failed")
+        if session.update:
+            session.validate()
+            session.update.verify()
         if stamp(os.stat(tart)) != expected:
             raise Blocked("binary-changed")
         return left
@@ -514,9 +696,12 @@ def boot(session, env, tart, expected):
         try:
             fd = endpoint.fileno()
             remaining()
+            share = []
+            if session.update:
+                share = [f"--dir=trial:{session.update.root}:ro"]
             session.stopped = False
             child = subprocess.Popen(
-                [tart, "run", session.name, "--no-graphics", f"--net-fd={fd}"],
+                [tart, "run", session.name, "--no-graphics", f"--net-fd={fd}", *share],
                 pass_fds=(fd,),
                 stdout=subprocess.DEVNULL,
                 **options,
@@ -633,6 +818,19 @@ def boot(session, env, tart, expected):
                 if network() != adapter or agent(*read_id) != token:
                     raise Blocked("guest-changed")
                 remaining()
+                if session.update:
+                    args = session.update.arguments(token.decode())
+                    remaining()
+                    deadline = time.monotonic() + 3900
+
+                    def watch():
+                        left = remaining()
+                        if child.poll() is not None:
+                            raise Blocked("early-exit")
+                        return left
+
+                    watch()
+                    return _execute_update(tart, session, args, options, watch)
             finally:
                 stop_child(child)
                 session.stopped = True
@@ -643,19 +841,31 @@ def boot(session, env, tart, expected):
                 raise Blocked("discard-failed")
 
 
-def vm_probe(home, tart, expected):
+def _run_clone(home, tart, expected, update=None):
     journal = home / ".vm-probe.lock"
-    fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError:
+        if update:
+            stage.cleanup(update.owned)
+        raise
     key = identity(os.fstat(fd))
     session = Session(os.fdopen(fd, "w", encoding="ascii"))
     try:
+        session.update = update
         with session.log, private_storage(home, session) as env:
-            boot(session, env, tart, expected)
+            return boot(session, env, tart, expected)
     finally:
         if session.cleaned:
             if identity(journal.lstat()) != key:
                 raise Blocked("journal-changed")
+            if update:
+                stage.cleanup(update.owned)
             journal.unlink()
+
+
+def vm_probe(home, tart, expected):
+    _run_clone(home, tart, expected)
     print(
         "One Ethernet adapter, no default route, ARP discarded / Egy Ethernet-adapter, nincs alapútvonal, ARP eldobva"
     )
