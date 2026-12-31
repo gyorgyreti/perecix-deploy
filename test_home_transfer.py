@@ -88,7 +88,7 @@ class Transfer(unittest.TestCase):
             guard.assert_not_called()
         invoke = guest.invoke
 
-        def isolated(root, assignment, data):
+        def isolated(root, assignment, data, send):
             self.assertEqual(
                 {p.name: p.read_bytes().decode() for p in (root / "deploy").iterdir()},
                 self.files,
@@ -99,7 +99,7 @@ class Transfer(unittest.TestCase):
                         del sys.modules[key]
                 # Exercise the actual isolated import with an invalid receipt,
                 # forcing a stop before any system checks or trial operations.
-                stopped = invoke(root, assignment, b"{}")
+                stopped = invoke(root, assignment, b"{}", send)
                 self.assertIn("home_receive.validate", stopped.pop("detail"))
                 self.assertEqual(stopped, guest.STOP)
                 entry = sys.modules["deploy.home_guest"]
@@ -112,7 +112,7 @@ class Transfer(unittest.TestCase):
                 )
             from deploy.home_guest import run_update
 
-            return run_update(receipt=data, **assignment)
+            return run_update(receipt=data, send=send, **assignment)
 
         with (
             patch.object(guest, "preflight", return_value=fixture.home),
@@ -135,11 +135,11 @@ class Transfer(unittest.TestCase):
 
         blocks = [self.package, b"{}", random.Random(1).randbytes(40000)]
         args = [part for i, b in enumerate(blocks) for part in transfer.chunks(i, b)]
-        self.assertEqual(len(args), 4)
+        self.assertEqual(len(args), 5)
         self.assertEqual(guest.unpack(args.copy()), blocks)
         bomb = "2" + base64.b64encode(zlib.compress(b"x" * 40001)).decode()
         with self.assertRaises(ValueError):
-            guest.unpack([*args[:2], bomb])
+            guest.unpack([*args[:3], bomb])
 
     def test_no_overwrite(self):
         import tempfile

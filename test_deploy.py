@@ -100,6 +100,7 @@ class Tests(unittest.TestCase):
 
     def test_home_discovery(self):
         import base64
+
         from deploy.base import discover
 
         repo, sha = "perecix-home", "b" * 40
@@ -134,6 +135,7 @@ class Tests(unittest.TestCase):
 
     def test_home_plan(self):
         from graphlib import TopologicalSorter
+
         from deploy.base import api
 
         repo, sha = "perecix-home", "b" * 40

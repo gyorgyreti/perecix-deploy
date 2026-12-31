@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import build_mac_owner as builder
 import mac_owner as owner
 
 SH = shutil.which("sh")
@@ -197,7 +198,7 @@ class Update(unittest.TestCase):
         (root / "tart-proof.json").write_bytes(owner.guest.encode(proof))
         (root / "approved.sha256").write_text(OLD)
         for ok in (True, False):
-            caps = ["home"] + ["home-disposable-arm64"] * ok
+            caps = ["home", "home-stage-v1"] + ["home-disposable-arm64"] * ok
             with (
                 patch.object(owner.mac, "ROOT", root),
                 patch.object(owner.mac, "installed", return_value=ok),
@@ -235,6 +236,42 @@ class Update(unittest.TestCase):
         with self.assertRaisesRegex(owner.Blocked, "launch-agent"):
             owner.Agent()
         self.assertEqual(self.events, [])
+
+    def test_ready_needs_the_signature_library(self):
+        root = self.home / "worker"
+        root.mkdir()
+        proof = {"worker": ["10.0.0.2", True]}
+        (root / "tart-proof.json").write_bytes(owner.guest.encode(proof))
+        caps = ["home", "home-disposable-arm64"]
+        with (
+            patch.object(owner.mac, "ROOT", root),
+            patch.object(owner.mac, "installed", return_value=True),
+            patch.object(owner, "settings", side_effect=lambda x: x),
+            patch.object(owner.worker, "worker_capabilities", return_value=caps),
+            self.assertRaisesRegex(owner.Blocked, "signature-library"),
+        ):
+            owner.serve(False)
+
+
+class Wheels(unittest.TestCase):
+    def test_only_pinned_libraries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.whl"
+
+            def files(*names):
+                with zipfile.ZipFile(path, "w") as z:
+                    for name in names:
+                        z.writestr(name, name)
+                pin = builder.guest.digest(path.read_bytes())
+                return dict(builder.wheel_files(path, pin))
+
+            good = ("cffi/api.py", "cffi-2.1.1.dist-info/licenses/LICENSE")
+            self.assertEqual(list(files(*good)), list(good))
+            for name in ("deploy/home.py", "cffi/../deploy/home.py", "/cffi/a", "x.so"):
+                with self.subTest(name), self.assertRaises(ValueError):
+                    files(name)
+            with self.assertRaises(ValueError):
+                list(builder.wheel_files(path, "0" * 64))
 
 
 if __name__ == "__main__":

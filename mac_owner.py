@@ -17,7 +17,6 @@ from deploy.home_rehearsal import Rehearsal
 from deploy.home_transfer import BOOTSTRAP, guest
 from deploy.tart_probe import Blocked
 
-
 # Only system utilities run as root. No user Python, repo or guest code.
 # An update names the installed release by its approved pin and keeps it whole.
 INSTALL = r"""
@@ -221,7 +220,10 @@ def serve(start):
     if not ok and not start:
         raise Blocked("provider")
     address, listen = settings(proof["worker"])
-    if "home-disposable-arm64" in worker.worker_capabilities("mac"):
+    caps = worker.worker_capabilities("mac")
+    if not start and "home-stage-v1" not in caps:
+        raise Blocked("signature-library")
+    if "home-disposable-arm64" in caps:
         pin = (mac.ROOT / "approved.sha256").read_text()
         print("Kész / Ready: home-disposable-arm64", pin, flush=True)
     elif start:
@@ -273,6 +275,11 @@ def main():
     with mac.locked_template(storage) as sources:
         template = mac.snapshot(sources)
     with tempfile.TemporaryDirectory(dir=storage) as folder:
+        # Before the long trial, and before anything changes on this Mac.
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(Path(folder) / "release")
+        if not worker.verifies_signatures(Path(folder) / "release"):
+            raise Blocked("signature-library")
         probe = Rehearsal(Path(folder), template, bootstrap, package)
         print("Szintetikus Home-próba a VM-ben / Synthetic Home trial", flush=True)
         probe.verify(mac._run_clone(storage, tart, expected, probe=probe))

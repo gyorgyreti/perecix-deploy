@@ -454,6 +454,7 @@ def check(args):
                 time.sleep(0.01)
             self.assertEqual(sent, [b"+ cut 1: OK\n"])
             stdout.write(b"cut 2\x1b\n" + b"y" * 300)
+            stdout.flush()
             return subprocess.CompletedProcess([], 0)
 
         process.side_effect = update

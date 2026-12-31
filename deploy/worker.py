@@ -365,9 +365,7 @@ def heartbeat(envelope, result):
     return message
 
 
-def stage_capable(host, caps):
-    if host != "mac" or "home" not in caps or sys.platform != "darwin":
-        return False
+def verifies_signatures(root):
     try:
         # The isolated child uses the worker interpreter, not the build launcher.
         subprocess.run(
@@ -376,7 +374,9 @@ def stage_capable(host, caps):
                 "-I",
                 "-B",
                 "-c",
+                "import sys; sys.path.insert(0,sys.argv[1]); "
                 "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey",
+                str(root),
             ],
             check=True,
             timeout=5,
@@ -385,6 +385,13 @@ def stage_capable(host, caps):
     except (OSError, subprocess.SubprocessError):
         return False
     return True
+
+
+def stage_capable(host, caps):
+    if host != "mac" or "home" not in caps or sys.platform != "darwin":
+        return False
+    # The protected Worker carries the library next to its deploy folder.
+    return verifies_signatures(Path(__file__).resolve().parents[1])
 
 
 def worker_capabilities(host):
