@@ -253,6 +253,8 @@ def private_storage(home, session=None):
         with locked_template(home) as sources:
             if session and session.update:
                 session.update.proof.check_template(sources)
+            if session and getattr(session, "probe", None):
+                session.probe.check_template(sources)
             check_space(home)
             layout = [root, vm.parent, vm]
             if session:
@@ -544,23 +546,28 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
 """
 
 
-# No approved host attestation ships with this provider.
-HOST_PIN = None
+ROOT = Path("/Library/Perecix/worker")
+BINARY = "e507f4c21a5711ec1164c9117f05bdc9558d7bb1e7cda08d0f99ca803baee402"
+
+
+def interpreter_digest():
+    with open(sys.executable, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def installed():
     """Only the isolated, system-installed Worker may advertise this provider."""
-    if HOST_PIN is None or sys.platform != "darwin":
+    if sys.platform != "darwin":
         return False
     try:
-        root = Path("/Library/Perecix/worker")
+        root = ROOT
         if (
             os.getuid() == 0
             or os.getuid() != os.geteuid()
             or platform.machine() != "arm64"
             or not sys.flags.isolated
             or not sys.flags.dont_write_bytecode
-            or Path(sys.executable) != root / "bin/python3"
+            or not sys.flags.no_site
             or Path(__file__) != root / "deploy/tart_mac.py"
         ):
             return False
@@ -612,9 +619,18 @@ class _HostProof:
 
 
 def _host_proof():
-    if HOST_PIN is None or sys.platform != "darwin":
+    if sys.platform != "darwin":
         raise Blocked("host-proof")
-    path = Path("/Library/Perecix/tart-proof.json")
+    path = ROOT / "tart-proof.json"
+    pin = ROOT / "approved.sha256"
+    info = pin.lstat()
+    if (
+        info.st_uid
+        or info.st_mode & 0o222
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size != 64
+    ):
+        raise Blocked("owner-pin")
     for parent in path.parents:
         info = parent.lstat()
         if info.st_uid or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
@@ -630,15 +646,20 @@ def _host_proof():
         raise Blocked("proof-file")
     with open_checked(path, stamp(info)) as stream:
         raw = stream.read(180001)
-    if hashlib.sha256(raw).hexdigest() != HOST_PIN:
+    if hashlib.sha256(raw).hexdigest() != pin.read_text("ascii"):
         raise Blocked("host-pin")
     data = transfer.guest.canonical(raw)
-    if data["verified"] != [
-        "NetworkFD",
-        "virtiofs-ro",
-        "agent",
-        "synthetic-boot",
-    ] or not re.fullmatch("[0-9a-f]{64}", data["binary"]):
+    if (
+        data["verified"]
+        != [
+            "NetworkFD",
+            "virtiofs-ro",
+            "agent",
+            "synthetic-boot",
+        ]
+        or data["binary"] != BINARY
+        or data["python"] != interpreter_digest()
+    ):
         raise Blocked("host-proof")
     bootstrap, package = (
         base64.b64decode(data[k], validate=True) for k in ("bootstrap", "package")
@@ -825,6 +846,8 @@ def boot(session, env, tart, expected):
             share = []
             if session.update:
                 share = [f"--dir=trial:{session.update.root}:ro"]
+            elif session.probe:
+                share = [f"--dir=trial:{session.probe.path}:ro"]
             session.stopped = False
             child = subprocess.Popen(
                 [tart, "run", session.name, "--no-graphics", f"--net-fd={fd}", *share],
@@ -928,6 +951,8 @@ def boot(session, env, tart, expected):
                         raise Blocked("adapter-control")
                     return name, nic["address"], str(nic["ifindex"]), bridge
 
+                if session.probe:
+                    session.probe.verify(agent, root)
                 adapter = network()
                 before = sink.requests
                 report = agent(
@@ -978,7 +1003,7 @@ def boot(session, env, tart, expected):
                 raise Blocked("discard-failed")
 
 
-def _run_clone(home, tart, expected, update=None):
+def _run_clone(home, tart, expected, update=None, *, probe=None):
     journal = home / ".vm-probe.lock"
     try:
         fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -990,6 +1015,7 @@ def _run_clone(home, tart, expected, update=None):
     session = Session(os.fdopen(fd, "w", encoding="ascii"))
     try:
         session.update = update
+        session.probe = probe
         with session.log, private_storage(home, session) as env:
             result = boot(session, env, tart, expected)
         if not (session.cleaned and session.stopped and session.exec_stopped):
