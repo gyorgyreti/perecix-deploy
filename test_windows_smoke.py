@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 
 from deploy.windows_smoke import IMPORTS, PYTHON, REQ, fingerprint, members, smoke
 
+EPOCH = "wheels/winrt_windows_devices_bluetooth-4!10.0.28000.3231-py3-none-any.whl"
+
 
 def bundle(entries):
     data = io.BytesIO()
@@ -49,8 +51,61 @@ class WindowsSmoke(unittest.TestCase):
         with self.assertRaises(ValueError):
             members(bundle([("python/other", b"x")]), True)
 
+    def test_epoch(self):
+        base = [(REQ, b"x"), (PYTHON, b"x")]
+        entries = members(bundle(base + [(EPOCH, b"x")]))
+        pin = fingerprint(entries)
+        changed = EPOCH.replace("4!", "5!")
+        self.assertNotEqual(pin, fingerprint(members(bundle(base + [(changed, b"x")]))))
+        for bad in (
+            EPOCH.replace("4!", "4!2!"),
+            EPOCH.replace("4!", "!"),
+            EPOCH.replace("4!", "x!"),
+            EPOCH.replace("!10", "!foo"),
+            EPOCH.replace("!10", "!10."),
+            EPOCH.replace("py3", "py!3"),
+            EPOCH.replace("winrt", "win!rt"),
+            EPOCH.replace("winrt", "NUL.winrt"),
+            EPOCH.replace("winrt", "../winrt"),
+            "wheels/x!y.whl",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    members(bundle(base + [(bad, b"x")]))
+                with self.assertRaises(ValueError):
+                    fingerprint(entries | {bad: entries[EPOCH]})
+        with self.assertRaises(ValueError):
+            members(
+                bundle([("python/python.exe", b"x"), ("python/" + EPOCH, b"x")]), True
+            )
+
+    def test_bad_requirements(self):
+        for req in (
+            b"-r other.txt",
+            b"--index-url https://example.invalid",
+            b"x @ https://example.invalid",
+            b"x[extra]==1",
+            b"--option==1",
+            b'x==1; sys_platform == "darwin" and platform_machine == "arm64"',
+            b'x==1; sys_platform != "darwin" or platform_machine != "x86_64" or os_name == "nt"',
+        ):
+            data = bundle([(REQ, req), (PYTHON, b"x"), (EPOCH, b"x")])
+            with (
+                self.subTest(req=req),
+                patch.object(Path, "read_bytes", return_value=req),
+            ):
+                package = Mock()
+                package.stat.return_value.st_size = len(data)
+                package.read_bytes.return_value = data
+                with self.assertRaises(ValueError):
+                    smoke(package, fingerprint(members(data)), Path("."))
+
     def test_offline(self):
-        req = b"cryptography==1.0"
+        req = (
+            b'cryptography==48.0.1; sys_platform == "darwin" and platform_machine == "x86_64"\n'
+            b'cryptography==50.0.2; sys_platform != "darwin" or platform_machine != "x86_64"\n'
+            b'bleak==3.1.0; sys_platform == "darwin" or sys_platform == "win32"\n'
+        )
         entries = [
             (REQ, req),
             (PYTHON, bundle([("python/python.exe", b"fixture")])),
@@ -64,6 +119,9 @@ class WindowsSmoke(unittest.TestCase):
         with self.assertRaises(ValueError):
             fingerprint(members(bundle(entries + [("extra", b"x")])))
 
+        entries.append((EPOCH, b"fixture"))
+        data = bundle(entries)
+        pin = fingerprint(members(data))
         updater = Mock(WINDOWS=True)
         updater.venv_python = lambda path: path / "venv/Scripts/python.exe"
 

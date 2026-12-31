@@ -12,7 +12,7 @@ def stdio(ops):
     token = (HOME / "mcp.token").read_text().strip()
 
     def tool(name, fields):
-        return dict(
+        result = dict(
             name=name,
             description=name.replace("_", " ")
             + (
@@ -57,11 +57,28 @@ def stdio(ops):
                 required=[
                     f
                     for f in fields
-                    if f not in ("timeout", "configuration", "manifest_sha256")
+                    if f
+                    not in ("timeout", "configuration", "manifest_sha256", "request_id")
                 ],
                 additionalProperties=False,
             ),
         )
+
+        if name == "start_deploy":
+            schema = result["inputSchema"]
+            schema["properties"]["request_id"].update(
+                pattern="^[a-zA-Z0-9_-]{1,64}$",
+                description="For trial or local mode only. Reuse for retries, change to repeat a finished trial.",
+            )
+            schema["if"] = {"required": ["request_id"]}
+            schema["then"] = {
+                "properties": {
+                    "configuration": {
+                        "properties": {"mode": {"enum": ["local", "trial"]}}
+                    }
+                }
+            }
+        return result
 
     for line in sys.stdin:
         request = {}

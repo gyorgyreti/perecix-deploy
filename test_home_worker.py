@@ -553,7 +553,7 @@ def verify_outputs(folder, *args, **kwargs):
                 for item in (
                     "requirements-controller.txt",
                     "dist/windows-x64/python.tar.gz",
-                    "dist/windows-x64/wheels/example.whl",
+                    "dist/windows-x64/wheels/winrt_windows_devices_bluetooth-4!10.0.28000.3231-py3-none-any.whl",
                 ):
                     file = path / item
                     file.parent.mkdir(parents=True, exist_ok=True)

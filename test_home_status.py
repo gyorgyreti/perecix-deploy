@@ -59,10 +59,10 @@ class HomeStatus(unittest.TestCase):
         response.seek(0)
         return response
 
-    def rpc(self, name, args=None):
+    def rpc(self, name=None, args=None):
         request = {
             "id": 1,
-            "method": "tools/call",
+            "method": "tools/call" if name else "tools/list",
             "params": {"name": name, "arguments": args or {}},
         }
         with (
@@ -75,7 +75,34 @@ class HomeStatus(unittest.TestCase):
             (root / "mcp.token").read_text.return_value = "mock"
             opener.return_value.open.side_effect = self.post
             cli.main()
-        return json.loads(out.getvalue())["result"]["structuredContent"]
+        result = json.loads(out.getvalue())["result"]
+        return result["structuredContent"] if name else result["tools"]
+
+    def test_trial_request_id(self):
+        schemas = {tool["name"]: tool["inputSchema"] for tool in self.rpc()}
+        schema = schemas.pop("start_deploy")
+        self.assertNotIn("request_id", schema["required"])
+        self.assertEqual(schema["properties"]["request_id"]["type"], "string")
+        self.assertEqual(schema["if"], {"required": ["request_id"]})
+        config = schema["then"]["properties"]["configuration"]
+        self.assertEqual(config["properties"]["mode"]["enum"], ["local", "trial"])
+        self.assertFalse(any("request_id" in s["properties"] for s in schemas.values()))
+        self.connect("trial")
+        args = self.args | {"configuration": {"mode": "trial"}}
+        for invalid in ("", "a" * 65, "a/b", 1):
+            self.assertIn(
+                "error", self.rpc("start_deploy", args | {"request_id": invalid})
+            )
+        first = self.rpc("start_deploy", args)["result"]["run_id"]
+        self.engine.data["runs"][first]["state"] = "failed"
+        args["request_id"] = "trial_2-a"
+        second = self.rpc("start_deploy", args)["result"]["run_id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, self.rpc("start_deploy", args)["result"]["run_id"])
+        self.connect("release")
+        args["configuration"] = {"mode": "release", "version": "1.2.3"}
+        self.assertIn("error", self.rpc("start_deploy", args))
+        self.assertFalse(self.engine.data["runs"])
 
     def test_default_and_expiry(self):
         self.assertTrue(self.rpc("list_repositories")["result"][-1]["read_only"])

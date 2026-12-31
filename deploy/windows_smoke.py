@@ -16,6 +16,11 @@ RUNTIME = "data/controller/windows-x64/runtime.tar.gz"
 IMPORTS = "import websockets, cryptography, tinytuya, av, bleak"
 REQ = "requirements-controller.txt"
 PYTHON = "python.tar.gz"
+MARKERS = {
+    'sys_platform == "darwin" or sys_platform == "win32"',
+    'sys_platform == "darwin" and platform_machine == "x86_64"',
+    'sys_platform != "darwin" or platform_machine != "x86_64"',
+}
 
 
 def check(ok):
@@ -23,10 +28,29 @@ def check(ok):
         raise ValueError("Invalid Windows runtime")
 
 
+def reserved(part):
+    return re.fullmatch(
+        r"CON|PRN|AUX|NUL|(?:COM|LPT)[0-9]",
+        part.split(".")[0].rstrip(),
+        re.IGNORECASE,
+    )
+
+
+def wheel(name):
+    # Only a numeric version epoch may introduce an exclamation mark.
+    pattern = (
+        r"wheels/[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*-[0-9]+![0-9]+(?:\.[0-9]+)*"
+        r"(?:-[0-9][a-zA-Z0-9_]*)?(?:-[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*){3}\.whl"
+        if "!" in name
+        else r"wheels/[a-zA-Z0-9_.+-]+\.whl"
+    )
+    return re.fullmatch(pattern, name) and not reserved(name.split("/")[1])
+
+
 def fingerprint(entries):
     wheels = set(entries) - {REQ, PYTHON}
     check(REQ in entries and PYTHON in entries and wheels)
-    check(all(re.fullmatch(r"wheels/[\w.+-]+\.whl", name) for name in wheels))
+    check(all(wheel(name) for name in wheels))
     check(all(item["size"] > 0 for item in entries.values()))
     return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
 
@@ -42,22 +66,18 @@ def members(data, inner=False):
             check(0 <= item.size and total <= 2**30 and len(seen) < 50000)
             check(name.casefold() not in seen and not item.issparse())
             seen.add(name.casefold())
-            for part in name.split("/"):
-                check(
-                    re.fullmatch(r"[a-zA-Z0-9_+@(). -]+", part)
-                    and not part.endswith((" ", "."))
-                )
-                check(
-                    not re.fullmatch(
-                        r"CON|PRN|AUX|NUL|(?:COM|LPT)[0-9]",
-                        part.split(".")[0].rstrip(),
-                        re.IGNORECASE,
-                    )
-                )
             if inner:
+                for part in name.split("/"):
+                    check(
+                        re.fullmatch(r"[a-zA-Z0-9_+@(). -]+", part)
+                        and not part.endswith((" ", "."))
+                        and not reserved(part)
+                    )
                 check(name.startswith("python/") or name == "python" and item.isdir())
                 if item.isdir():
                     continue
+            else:
+                check(name in (REQ, PYTHON) or wheel(name))
             check(item.type in (tarfile.REGTYPE, tarfile.AREGTYPE))
             with archive.extractfile(item) as stream:
                 files[name] = {
@@ -97,12 +117,9 @@ def smoke(package, pin, root):
     check(hashlib.sha256(req).hexdigest() == entries[REQ]["sha256"])
     for line in req.decode().splitlines():
         if line.strip() and not line.startswith("#"):
-            check(
-                re.fullmatch(
-                    r'[\w.-]+==[\w.]+(?:; sys_platform == "darwin" or sys_platform == "win32")?',
-                    line,
-                )
-            )
+            pin_line, separator, marker = line.partition("; ")
+            check(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*==[a-zA-Z0-9_.]+", pin_line))
+            check(not separator or marker in MARKERS)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         inner = members(archive.extractfile(PYTHON).read(), True)
         # Importing updater also imports release_signature, which needs cryptography.

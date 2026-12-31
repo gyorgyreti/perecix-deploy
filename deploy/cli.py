@@ -24,7 +24,7 @@ OPS = {
     "list_workers": [],
     "get_release_plan": ["repo", "commit_sha", "configuration"],
     "verify_candidate": ["repo", "branch", "commit_sha", "configuration"],
-    "start_deploy": ["repo", "commit_sha", "configuration"],
+    "start_deploy": ["repo", "commit_sha", "configuration", "request_id"],
     "get_deploy_status": ["run_id"],
     "wait_for_deploy": ["run_id", "timeout"],
     "get_failed_steps": ["run_id"],
