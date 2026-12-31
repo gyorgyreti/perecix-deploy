@@ -788,7 +788,7 @@ def _execute_update(tart, session, args, options, watch):
 def boot(session, env, tart, expected):
     if session.update and session.update.proof != _host_proof():
         raise Blocked("host-proof")
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 300
     sink = Sink()
     peer, endpoint = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     options = {
@@ -812,6 +812,7 @@ def boot(session, env, tart, expected):
         return left
 
     def agent(*args, retry=False):
+        next_status = 0
         while True:
             if child.poll() is not None:
                 raise Blocked("early-exit")
@@ -825,16 +826,26 @@ def boot(session, env, tart, expected):
                     **options,
                 )
             except subprocess.TimeoutExpired:
+                failure = "timeout"
                 if not retry:
-                    raise
+                    raise Blocked(f"agent-{phase}-timeout") from None
             else:
                 remaining()
                 if child.poll() is not None:
                     raise Blocked("early-exit")
                 if result.returncode == 0:
                     return result.stdout.strip()
+                failure = f"exit={result.returncode}"
                 if not retry:
-                    raise Blocked("agent")
+                    raise Blocked(f"agent-{phase}-{failure}")
+            left = remaining()
+            elapsed = int(300 - left)
+            if elapsed >= next_status:
+                print(
+                    f"Agent várakozás / Waiting for agent {elapsed}/300s ({failure})",
+                    flush=True,
+                )
+                next_status = elapsed + 15
             time.sleep(min(0.5, remaining()))
 
     with peer, endpoint:
@@ -859,8 +870,12 @@ def boot(session, env, tart, expected):
                 # Retain the duplicate through stop_child and drain join.
                 # A reset during active monitoring must still fail closed.
                 record(session.log, pid=child.pid)
+                phase = "uname"
+                print("VM indítása / Starting VM (300s)", flush=True)
                 if agent("/usr/bin/uname", "-m", retry=True) != b"aarch64":
                     raise Blocked("guest-arch")
+                phase = "boot-id"
+                print("Agent elérhető / Agent ready", flush=True)
                 read_id = ("/usr/bin/cat", "/proc/sys/kernel/random/boot_id")
                 token = agent(*read_id)
                 if not re.fullmatch(
@@ -869,11 +884,12 @@ def boot(session, env, tart, expected):
                     raise Blocked("boot-id")
                 record(session.log, boot=token.decode())
                 root = ("/usr/bin/sudo", "-n", "--")
+                phase = "root"
                 if agent(*root, "/usr/bin/id", "-u") != b"0":
                     raise Blocked("guest-root")
                 ip = (*root, "/usr/sbin/ip", "-j")
 
-                def network():
+                def network(previous=None):
                     links = json.loads(agent(*ip, "-d", "link", "show"))
                     if (
                         not isinstance(links, list)
@@ -947,13 +963,19 @@ def boot(session, env, tart, expected):
                             raise Blocked("routes")
                         counts.append(len(routes))
                     record(session.log, ethernet=1, routes=counts)
+                    if previous and nic.get("address") != previous[1]:
+                        raise Blocked("guest-changed-mac")
                     if not sink.source or nic.get("address") != sink.source.hex(":"):
                         raise Blocked("adapter-control")
                     return name, nic["address"], str(nic["ifindex"]), bridge
 
                 if session.probe:
+                    phase = "share"
                     session.probe.verify(agent, root)
+                phase = "network"
+                print("Hálózat és ARP / Network and ARP", flush=True)
                 adapter = network()
+                phase = "arp"
                 before = sink.requests
                 report = agent(
                     *root,
@@ -967,8 +989,15 @@ def boot(session, env, tart, expected):
                 )
                 if report != b"quiet" or sink.requests != before + 1:
                     raise Blocked("arp-control")
-                if network() != adapter or agent(*read_id) != token:
-                    raise Blocked("guest-changed")
+                phase = "network-recheck"
+                current = network(adapter)
+                # Both snapshots validate the optional idle docker0 independently.
+                for i, field in enumerate(("name", "mac", "ifindex")):
+                    if current[i] != adapter[i]:
+                        raise Blocked(f"guest-changed-{field}")
+                phase = "boot-id-recheck"
+                if agent(*read_id) != token:
+                    raise Blocked("guest-changed-boot-id")
                 remaining()
                 if session.update:
                     args = session.update.arguments(token.decode())

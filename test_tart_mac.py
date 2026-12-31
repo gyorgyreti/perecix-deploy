@@ -456,7 +456,10 @@ with open(sys.argv[1], "r+") as stream:
         child.wait.side_effect = wait
         self.enterContext(patch.object(subprocess, "Popen", side_effect=start))
 
+        snapshots = 0
+
         def execute(cmd, **opts):
+            nonlocal snapshots
             if cmd[0] == "/usr/sbin/lsof":
                 self.assertEqual(cmd[-1], str(self.clone_vm / "control.sock"))
                 return subprocess.CompletedProcess(cmd, 1, b"", b"")
@@ -470,7 +473,19 @@ with open(sys.argv[1], "r+") as stream:
                 self.assertEqual(
                     cmd[3:9], ["/usr/bin/sudo", "-n", "--", "/usr/sbin/ip", "-j", "-d"]
                 )
-                if fault in ("docker", "uplink", "fake", "gateway"):
+                snapshots += 1
+                if snapshots == 2:
+                    if fault == "name":
+                        out = out.replace(b"enp0s1", b"enp0s2")
+                    if fault == "mac":
+                        out = out.replace(b":01", b":02")
+                    if fault == "ifindex":
+                        out = out.replace(b'"ifindex":2', b'"ifindex":3')
+                if (
+                    fault in ("docker", "uplink", "fake", "gateway")
+                    or (fault == "appears" and snapshots == 2)
+                    or (fault == "disappears" and snapshots == 1)
+                ):
                     out = (
                         out[:-1]
                         + b',{"ifname":"docker0","link_type":"ether","operstate":"DOWN","linkinfo":{"info_kind":"bridge"}}]'
@@ -498,7 +513,7 @@ with open(sys.argv[1], "r+") as stream:
                         "enp0s1",
                         "02:00:00:00:00:01",
                         "2",
-                        "docker0" if fault == "docker" else "-",
+                        "docker0" if fault in ("docker", "disappears") else "-",
                     ],
                 )
                 compile(cmd[-5], "<guest>", "exec")
@@ -523,12 +538,14 @@ with open(sys.argv[1], "r+") as stream:
                 out = b"1" if fault == "root" else b"0"
             else:
                 out = b"00000000-1111-4222-8333-000000000000"
+                if fault == "reboot" and snapshots == 2:
+                    out = out[:-1] + b"1"
             return subprocess.CompletedProcess(cmd, 0, out)
 
         self.enterContext(patch.object(subprocess, "run", side_effect=execute))
         if fault == "timeout":
             self.enterContext(
-                patch.object(mac.time, "monotonic", side_effect=[0, 0, 0, 120])
+                patch.object(mac.time, "monotonic", side_effect=[0, 0, 0, 300])
             )
         if update:
 
@@ -571,6 +588,12 @@ with open(sys.argv[1], "r+") as stream:
     def test_empty_docker_bridge(self):
         self.assertEqual(self.fake_boot("docker"), 0)
 
+    def test_bridge_appears(self):
+        self.assertEqual(self.fake_boot("appears"), 0)
+
+    def test_bridge_disappears(self):
+        self.assertEqual(self.fake_boot("disappears"), 0)
+
     def test_boot_rejected(self):
         for fault in (
             "root",
@@ -578,6 +601,10 @@ with open(sys.argv[1], "r+") as stream:
             "route",
             "missing",
             "bad-stop",
+            "name",
+            "mac",
+            "ifindex",
+            "reboot",
             "gateway",
             "uplink",
             "fake",
