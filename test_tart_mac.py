@@ -59,7 +59,9 @@ class Entry(unittest.TestCase):
 
     def test_guest_control(self):
         def run_guest():
-            exec(mac.ARP_CONTROL, {})  # noqa: S102 - fixed guest source with mocked sockets
+            with patch("builtins.print") as out:
+                exec(mac.ARP_CONTROL, {})  # noqa: S102 - fixed guest source with mocked sockets
+            return out.call_args.args[0]
 
         address = "02:00:00:00:00:01"
         with (
@@ -79,12 +81,11 @@ class Entry(unittest.TestCase):
                 bytes.fromhex(address.replace(":", "")),
             )
             sock.send.return_value = 42
-            with self.assertRaises(SystemExit):
-                run_guest()
+            self.assertEqual(run_guest(), "changed")
             sock.send.assert_not_called()
             leaf.iterdir.return_value = []
             sock.recv.side_effect = TimeoutError
-            run_guest()
+            self.assertEqual(run_guest(), "quiet")
             sock.bind.assert_called_with(("eth0", 0x0806))
             sock.send.assert_called_once_with(
                 bytes.fromhex(
@@ -92,8 +93,7 @@ class Entry(unittest.TestCase):
                 )
             )
             sock.recv.side_effect = None
-            with self.assertRaises(SystemExit):
-                run_guest()
+            self.assertEqual(run_guest(), "reply")
 
     def test_platform_stop(self):
         with (
@@ -776,10 +776,32 @@ class Provider(unittest.TestCase):
             ]
         )
         with patch.object(mac.stage, "stage_bundle") as stage:
-            self.assertEqual(mac.run_update(**inputs), mac.transfer.guest.STOP)
+            stopped = mac.run_update(**inputs)
+            self.assertTrue(stopped.pop("reason"))
+            self.assertEqual(stopped, mac.transfer.guest.STOP)
             with patch.object(mac, "_host_proof", return_value=True):
-                self.assertEqual(mac.run_update(**inputs), mac.transfer.guest.STOP)
+                self.assertEqual(mac.run_update(**inputs)["reason"], "assignment")
             stage.assert_not_called()
+
+    def test_reason(self):
+        self.assertEqual(mac.stop_reason(mac.Blocked("vm-timeout")), "vm-timeout")
+        self.assertEqual(mac.stop_reason(mac.Blocked("/Users/x y")), "Blocked-unknown")
+        try:
+            mac.stage.require(False)
+        except ValueError as exc:
+            self.assertRegex(
+                mac.stop_reason(exc), r"^ValueError-home_evidence\.require\.\d+$"
+            )
+
+    def test_space_named_before_staging(self):
+        files = {name: {"size": 1 << 30} for name in (mac.IMAGE, *mac.PI_OUTPUTS)}
+        task = {"build": {"files": files}}
+        with patch.object(mac.shutil, "disk_usage") as disk:
+            disk.return_value.free = 51 << 30
+            mac.check_stage_space(Path(), task)
+            disk.return_value.free -= 1
+            with self.assertRaisesRegex(mac.Blocked, "^free-space-50GB-of-52GB$"):
+                mac.check_stage_space(Path(), task)
 
     def test_update(self):
         import test_home_transfer as fixtures
@@ -868,6 +890,9 @@ class Provider(unittest.TestCase):
                         env=trial.fake.env,
                         stop=inputs["stop"],
                     )
+                    if fault:
+                        self.assertTrue(result.pop("reason"))
+                    result.pop("reason", None)
                     self.assertEqual(
                         result,
                         passed

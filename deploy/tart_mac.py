@@ -20,12 +20,14 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import home_transfer as transfer
 from . import home_trial_stage as stage
+from .home import IMAGE, PI_OUTPUTS
 from .tart_probe import TEMPLATE, Blocked, record
 
 # Even a CLI that unexpectedly initializes storage must fail before creating it.
@@ -736,6 +738,28 @@ class _Update:
         )
 
 
+def stop_reason(exc):
+    """Name the failed check for the log. Never repeat a message or a path."""
+    if isinstance(exc, Blocked) and re.fullmatch("[A-Za-z0-9=_.-]{1,60}", str(exc)):
+        return str(exc)
+    place = "unknown"
+    for frame in traceback.extract_tb(exc.__traceback__):
+        if Path(frame.filename).parent == Path(__file__).parent:
+            place = f"{Path(frame.filename).stem}.{frame.name}.{frame.lineno}"
+    code = f"-{exc.errno}" if isinstance(exc, OSError) and exc.errno else ""
+    return f"{type(exc).__name__}{code}-{place}"
+
+
+def check_stage_space(parent, task):
+    # The same bound as the staging and the export, but with the numbers named.
+    files = task["build"]["files"]
+    size = sum(files[name]["size"] for name in (IMAGE, *PI_OUTPUTS))
+    need = stage.RESERVE + stage.LIMIT + size
+    free = shutil.disk_usage(parent).free
+    if free < need:
+        raise Blocked(f"free-space-{free >> 30}GB-of-{(need >> 30) + 1}GB")
+
+
 def run_update(
     *, parent, argv, cwd, home, task, run, docker, env, expected_seal, stop=None
 ):
@@ -749,6 +773,7 @@ def run_update(
         ):
             raise Blocked("assignment")
         storage, tart, expected = preflight(boot=True, proof=proof)
+        check_stage_space(parent, task)
         if stop is not None and stop.is_set():
             raise Blocked("cancelled")
         root, receipt, seal, owned = stage.stage_bundle(
@@ -777,8 +802,8 @@ def run_update(
             stage.cleanup(owned)
             raise
         return _run_clone(storage, tart, expected, update)
-    except Exception:  # noqa: BLE001 - never retry an uncertain update
-        return dict(transfer.guest.STOP)
+    except Exception as exc:  # noqa: BLE001 - never retry an uncertain update
+        return dict(transfer.guest.STOP, reason=stop_reason(exc))
 
 
 def _execute_update(tart, session, args, options, watch):

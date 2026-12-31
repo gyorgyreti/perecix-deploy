@@ -98,13 +98,18 @@ class Provider(unittest.TestCase):
                 {"status": "failed", "retry": False},
                 {"status": "passed", "retry": 0},
                 tart_mac.transfer.guest.STOP,
+                dict(tart_mac.transfer.guest.STOP, reason="vm-timeout"),
             ):
                 stop = threading.Event()
                 call = Assignment(trial.home, task, repo, {}, stop)
                 with patch.object(
                     tart_mac, "run_update", return_value=reply
                 ) as provider:
-                    self.assertEqual(call(trial.argv, "docker")["state"], "failed")
+                    failed = call(trial.argv, "docker")
+                    self.assertEqual(failed["state"], "failed")
+                    self.assertRegex(
+                        failed["log"], "^Home update STOP: (reply|guest|vm-timeout)$"
+                    )
                     with self.assertRaises(ValueError):
                         call(trial.argv, "docker")
                     provider.assert_called_once()

@@ -1,6 +1,7 @@
 """Single-use in-process adapter for the authenticated Worker. No file handoff."""
 
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -94,9 +95,12 @@ class Assignment:
             and result == {"status": "passed", "retry": False}
         ):
             return None
+        reason = result.get("reason", "guest") if type(result) is dict else "reply"
+        if not re.fullmatch("[A-Za-z0-9=_.-]{1,120}", str(reason)):
+            reason = "unnamed"
         return {
             "state": "failed",
             "code": 1,
-            "log": "Home update STOP",
+            "log": f"Home update STOP: {reason}",
             "uncertain": True,
         }
