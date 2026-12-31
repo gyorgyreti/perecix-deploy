@@ -1,5 +1,7 @@
 # Perecix contributor and release guidance
 
+Read the owner's [shared rules](https://github.com/gyorgyreti/perecix-internal/blob/main/kozos/szabalyok.md) (`../perecix-internal/kozos/szabalyok.md`) first for maintainer work, then the release guide below.
+
 The shared maintainer workflow is `../perecix-internal/kozos/ai-kiadasi-folyamat.md`. Read it before maintainer development or release work, together with the product-specific instructions. Use the Perecix Deploy MCP for authorized releases. If the private guide is unavailable, follow the public contribution documentation for ordinary development and do not initiate a Perecix release.
 
 ## Finding the shared guide on a fresh checkout
