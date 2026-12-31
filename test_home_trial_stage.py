@@ -31,7 +31,7 @@ class TrialStage(unittest.TestCase):
         }
         self.task = t
         repo = self.repo = self.home / "work" / t["id"]
-        repo.mkdir(parents=True)
+        repo.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         fixture = {name: b"" for name in stage.SOURCES}
         fixture["tools/boot_env.py"] = b"""import argparse
@@ -51,15 +51,38 @@ def check(args):
         for name, data in fixture.items():
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             (repo / name).write_bytes(data)
+        self.commit_sources()
+        self.authorize()
+        (repo / "tools/boot_env.py").write_text("raise AssertionError")
+        (repo / "local").touch()
+
         self.enterContext(
-            patch.object(
-                stage,
-                "SOURCES",
-                {k: stage.metadata(v)["sha256"] for k, v in fixture.items()},
+            patch.object(stage.shutil, "disk_usage")
+        ).return_value.free = 64 << 30
+        if os.name == "nt":
+            # Windows lstat reports creation time, fstat may report change time.
+            stamp = stage.stamp
+            self.enterContext(
+                patch.object(stage, "stamp", lambda info: stamp(info)[:-1])
             )
-        )
+            self.enterContext(patch.object(stage, "private"))
+            self.enterContext(
+                patch.object(stage, "open_input", lambda p: os.open(p, os.O_RDONLY))
+            )
+            self.enterContext(patch.object(stage.stat, "S_IMODE", return_value=0o600))
+            for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
+                self.enterContext(patch.object(os, flag, 0, create=True))
+
+    def commit_sources(self):
+        repo = self.repo
         stage.git(
-            repo, "--work-tree", str(repo), "-c", "core.autocrlf=false", "add", "."
+            repo,
+            "--work-tree",
+            str(repo),
+            "-c",
+            "core.autocrlf=false",
+            "add",
+            *stage.SOURCES,
         )
         stage.git(
             repo,
@@ -73,9 +96,10 @@ def check(args):
             "-qm",
             "Fixture",
         )
+
+    def authorize(self):
+        repo, t = self.repo, self.task
         t["sha"] = stage.head(repo)
-        (repo / "tools/boot_env.py").write_text("raise AssertionError")
-        (repo / "local").touch()
 
         def proof(step, names, **extra):
             return seal(
@@ -102,12 +126,12 @@ def check(args):
             "build", BUILD_FILES, windows_inventory="1" * 64, **build_origin(t, files)
         )
         inputs = self.home / "home-cache" / t["run_id"] / t["build_id"] / "data/boot"
-        inputs.mkdir(parents=True)
+        inputs.mkdir(parents=True, exist_ok=True)
         for n in (IMAGE, *PI_OUTPUTS):
             (inputs / Path(n).name).write_bytes(n.encode())
         self.image = inputs / Path(IMAGE).name
         self.trial = repo / "data/boot/trial.json"
-        self.trial.parent.mkdir(parents=True)
+        self.trial.parent.mkdir(parents=True, exist_ok=True)
         self.trial.write_bytes(
             json.dumps({Path(n).name: files[n] for n in (IMAGE, *PI_OUTPUTS)}).encode()
         )
@@ -127,17 +151,6 @@ def check(args):
             "--manifest",
             "data/boot/trial.json",
         ]
-        self.enterContext(
-            patch.object(stage.shutil, "disk_usage")
-        ).return_value.free = 64 << 30
-        if os.name == "nt":
-            self.enterContext(patch.object(stage, "private"))
-            self.enterContext(
-                patch.object(stage, "open_input", lambda p: os.open(p, os.O_RDONLY))
-            )
-            self.enterContext(patch.object(stage.stat, "S_IMODE", return_value=0o600))
-            for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
-                self.enterContext(patch.object(os, flag, 0, create=True))
 
     def stage(self):
         return stage.stage_trial(
@@ -199,15 +212,14 @@ def check(args):
             row + b"../a",
             row + b"b",
             row + b".git/config",
+            row + b".env",
             b"120000 blob " + oid + b"\ta",
             b"160000 commit " + oid + b"\ta",
         ):
             tree = first + b"\0" + row + b"b\0"
             with (
                 self.subTest(first=first),
-                patch.object(
-                    stage, "SOURCES", {"a": "", "b": stage.metadata(b"")["sha256"]}
-                ),
+                patch.object(stage, "SOURCES", ("a", "b")),
                 patch.object(
                     stage,
                     "git",
@@ -217,9 +229,39 @@ def check(args):
             ):
                 stage.sources(self.repo, sha)
 
-    def test_unreviewed_source(self):
+    def test_next_commit(self):
+        _, old = self.stage()
+        name = "tools/boot_env.py"
+        changed = (self.repo / name).read_bytes()
+        self.commit_sources()
+        with self.assertRaises(ValueError):
+            self.stage()
+        self.authorize()
+        root, new = self.stage()
+        self.assertEqual((root / name).read_bytes(), changed)
+        self.assertEqual(new["files"][name], stage.metadata(changed))
+        self.assertNotEqual(old["files"][name], new["files"][name])
+        self.assertFalse((root / "local").exists())
+
+    def test_corrupt_blob(self):
+        sha = self.task["sha"]
+        tree = b"100644 blob " + b"0" * 40 + b"\ta\0"
         with (
-            patch.dict(stage.SOURCES, {"boot/sample/rules.py": "0" * 64}),
+            patch.object(stage, "SOURCES", ("a",)),
+            patch.object(
+                stage,
+                "git",
+                side_effect=[sha.encode(), b"commit\n", tree, b"1", b"blob\n", b"x"],
+            ),
             self.assertRaises(ValueError),
         ):
+            stage.sources(self.repo, sha)
+
+    def test_unknown_stops_cleanup(self):
+        def inject(target, *args):
+            (target.parents[2] / "unknown").touch()
+            raise ValueError
+
+        with patch.object(stage, "write", inject), self.assertRaises(ValueError):
             self.stage()
+        self.assertEqual(len(list(self.home.glob(".trial-*/unknown"))), 1)

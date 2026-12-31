@@ -13,28 +13,28 @@ from .home_evidence import checked, identity, require, seal
 from .home_vm import request_layout
 
 # Review imports and shell references again whenever a dependency changes.
-SOURCES = {
-    "boot/sample/rules.py": "58a264a09f544ed16299ae7fc8eafa967355e192bccce46535f06fb5487c21b4",
-    "boot/sample/trial_controllers.sh": "cc5e8a493944bc4cb668d50d3c80415575fcc2390e3442d2e5547fdc9bf03690",
-    "boot/sample/update.sh": "9068dcf71fc942597bdccc9b10de3c6793eb2265e0d2d9cdada1b3d32f0daec2",
-    "boot/sample/update_clean.sh": "b03fb510ae621ba9ef8f20f16ca7513fa57a845b3d8f9e06ba7c4ad3151631b6",
-    "boot/sample/update_cuts.sh": "f6151964de3738ea306829fa4bca18485f5c5c931576b669bf780e54e12dde3a",
-    "boot/sample/update_scope.sh": "11de17a7aa5245bc098b1481cff2a2b26a7802447e302bdd5b9fe452c2e2a01e",
-    "boot/sample/updates.py": "33379478f4c5e5cd28c291dc706dd9dd1f082852e8c212336f9a5c8697a82247",
-    "boot/update/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "boot/update/package.py": "559c03f767a698f3f244f137ff340166f655f8c456f77363c2f1be88e97a42bb",
-    "controller/__init__.py": "780bdafd968852e2e3b85211a971fa2d44b2a5919af00b5ef70982768341a366",
-    "controller/release_signature.py": "83c4209c45301bcbc994a0d1240fad3af5a733c59126ed1e8a24e690219073bd",
-    "controller/updater.py": "fc0228a02c92d3f6ce7dd16395ae52699be273380cc9ce61ca01c93dcbc280c9",
-    "server/__init__.py": "10450c94174d4a41fa1c8677b1248766d429fb57bc55350f35e5332fd9065f42",
-    "server/controller_companion.py": "b2452a0b77d524a76107721041a342afe40a325dd2e8ec501cc687cbffb478ec",
-    "server/updates.py": "be6db95c4dd5a4a926c0f53ed6fc83302e0d251abe33d2bde35814c8e80eac65",
-    "tools/__init__.py": "83d1df1acd7c12729f74dd421101fdf21c064c61282ab20af878e02a6f4456f8",
-    "tools/boot_env.py": "c0453fe710333ead4e32b4e707ae6016a3a7ce9f5dfa73271569c9acc64eefc8",
-    "tools/release_signing.py": "edb19ccac022f9512f4bb7ba0904b1cbd334ff2ba684347bcd6ee9701289a981",
-    "tools/update_trial.py": "deda3df0f07f68657d8f5b658103c7b76f6e152deaa3c69efdac642f7aed20fe",
-    "tools/workshop.py": "6222be8b4265e74689ecd6d75ff02ff95eebf823d3adf68b8a2d30cc4c534ac3",
-}
+SOURCES = (
+    "boot/sample/rules.py",
+    "boot/sample/trial_controllers.sh",
+    "boot/sample/update.sh",
+    "boot/sample/update_clean.sh",
+    "boot/sample/update_cuts.sh",
+    "boot/sample/update_scope.sh",
+    "boot/sample/updates.py",
+    "boot/update/__init__.py",
+    "boot/update/package.py",
+    "controller/__init__.py",
+    "controller/release_signature.py",
+    "controller/updater.py",
+    "server/__init__.py",
+    "server/controller_companion.py",
+    "server/updates.py",
+    "tools/__init__.py",
+    "tools/boot_env.py",
+    "tools/release_signing.py",
+    "tools/update_trial.py",
+    "tools/workshop.py",
+)
 
 
 def git(repo, *args):
@@ -78,9 +78,12 @@ def sources(repo, sha):
             and (mode, kind) == ("100644", "blob")
         )
         require(len(oid) == 40 and all(c in "0123456789abcdef" for c in oid))
-        require(0 <= int(git(repo, "cat-file", "-s", oid)) <= 1 << 20)
+        size = int(git(repo, "cat-file", "-s", oid))
+        require(0 <= size <= 1 << 20 and git(repo, "cat-file", "-t", oid) == b"blob\n")
         data = git(repo, "cat-file", "blob", oid)
-        require(metadata(data)["sha256"] == SOURCES[name])
+        require(len(data) == size)
+        header = f"blob {size}\0".encode("ascii")
+        require(hashlib.sha1(header + data, usedforsecurity=False).hexdigest() == oid)
         result[name] = data
     return result
 
@@ -90,10 +93,35 @@ def stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def write(target, stream, expected):
-    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+def remember(path, owned):
+    info = path.lstat()
+    owned[path] = (info.st_dev, info.st_ino, info.st_mode)
+
+
+def verify_owned(owned):
+    for path, key in owned.items():
+        info = path.lstat()
+        require((info.st_dev, info.st_ino, info.st_mode) == key)
+        directory = stat.S_ISDIR(info.st_mode)
+        checked(path, directory)
+        if directory:
+            require(all(child in owned for child in path.iterdir()))
+
+
+def write(target, stream, expected, owned):
+    missing = []
+    for parent in target.parents:
+        if parent in owned:
+            break
+        missing.append(parent)
+    else:
+        raise ValueError("Outside staging directory")
+    for parent in reversed(missing):
+        parent.mkdir(mode=0o700)
+        remember(parent, owned)
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
     with os.fdopen(os.open(target, flags, 0o600), "w+b") as out:
+        remember(target, owned)
         left = expected["size"]
         digest = hashlib.sha256()
         while left:
@@ -132,12 +160,12 @@ def open_input(path):
         os.close(directory)
 
 
-def copy_input(path, target, expected):
+def copy_input(path, target, expected, owned):
     before = stamp(path.lstat())
     require(before[2] == expected["size"])
     with os.fdopen(open_input(path), "rb") as stream:
         require(stamp(os.fstat(stream.fileno())) == before)
-        write(target, stream, expected)
+        write(target, stream, expected, owned)
         require(stamp(os.fstat(stream.fileno())) == before == stamp(path.lstat()))
     return before
 
@@ -170,19 +198,22 @@ def stage_trial(parent, argv, cwd, *, home, task):
         + sum(map(len, data.values()))
     )
     root = Path(tempfile.mkdtemp(prefix=".trial-", dir=parent))
+    private(root, True)
+    owned = {}
+    remember(root, owned)
     try:
-        private(root, True)
         inventory = {}
         for name, blob in data.items():
             inventory[name] = metadata(blob)
-            write(root / name, io.BytesIO(blob), inventory[name])
+            write(root / name, io.BytesIO(blob), inventory[name], owned)
         stamps = {}
         for path, item in pending.items():
             name = "data/boot/" + path.name
-            stamps[path] = copy_input(path, root / name, item)
+            stamps[path] = copy_input(path, root / name, item, owned)
             inventory[name] = dict(item)
         require(head(repo) == task["sha"])
         require(all(stamp(p.lstat()) == s for p, s in stamps.items()))
+        verify_owned(owned)
         return root, seal(
             dict(
                 identity(task),
@@ -193,5 +224,11 @@ def stage_trial(parent, argv, cwd, *, home, task):
             )
         )
     except BaseException:
-        shutil.rmtree(root)
+        private(root, True)
+        verify_owned(owned)
+        for path, (_, _, mode) in reversed(owned.items()):
+            if stat.S_ISDIR(mode):
+                path.rmdir()
+            else:
+                path.unlink()
         raise
