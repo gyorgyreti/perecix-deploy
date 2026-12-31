@@ -88,6 +88,7 @@ class Assignment:
             env=self.env,
             expected_seal=bind,
             stop=self.stop,
+            report=lambda text: self.report(clean(text)),
         )
         if self.stop.is_set():
             return {"state": "cancelled"}
@@ -101,10 +102,9 @@ class Assignment:
             except (KeyError, TypeError, ValueError):
                 reason = "reply"
             else:
-                detail = clean(result.get("detail", ""))
                 if result["status"] == "passed":
-                    self.report(detail)
                     return None
+                detail = clean(result.get("detail", ""))
                 log = f"{detail}\nHome update STOP: guest-{result['status']}"
                 return dict(failed, log=log)
         if not re.fullmatch("[A-Za-z0-9=_.-]{1,120}", reason):

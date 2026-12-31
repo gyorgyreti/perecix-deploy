@@ -30,9 +30,10 @@ MANIFEST = {
     "home_vm.py": "d70a6561c0f9eef7bbb9cddfe9ccca094beaf33b1e5782b974a9afac37142830",
     "windows_smoke.py": "825e12266a97a8d14e9b2f570013ed61ff244460277907d3ce0c62db0a1e3b73",
 }
-LIMITS = (96000, 32000, 40000)
+LIMITS = (110000, 32000, 40000)
 CHUNK = 32767
 REPLY = 4096
+PROGRESS = 65536
 STOP = {"status": "stopped", "retry": False}
 
 
@@ -145,7 +146,7 @@ def install(parent, files):
     return root
 
 
-def invoke(root, request, receipt):
+def invoke(root, request, receipt, send=None):
     lib = Path(sysconfig.get_path("stdlib"))
     check(
         lib.is_absolute()
@@ -154,7 +155,7 @@ def invoke(root, request, receipt):
     sys.path[:] = [str(root), str(lib), str(lib / "lib-dynload")]
     from deploy.home_guest import run_update
 
-    return run_update(receipt=receipt, **request)
+    return run_update(receipt=receipt, send=send, **request)
 
 
 def result(value):
@@ -169,7 +170,13 @@ def result(value):
     return encode(value)
 
 
-def receive(args):
+def line(raw):
+    """One line of the running trial. The answer itself never holds a line end."""
+    check(re.fullmatch(rb"\+ [ -~]{1,200}", raw))
+    return raw[2:].decode("ascii")
+
+
+def receive(args, send=None):
     try:
         package, raw, receipt = unpack(args)
         request = assignment(raw)
@@ -178,7 +185,7 @@ def receive(args):
         check(record["manifest_sha256"] == request["expected_seal"])
         files = verified(package)
         parent = preflight(request["boot"])
-        return result(invoke(install(parent, files), request, receipt))
+        return result(invoke(install(parent, files), request, receipt, send))
     except Exception as exc:  # noqa: BLE001 - only the place of the failed check
         places, step = [], exc.__traceback__
         while step:
@@ -198,5 +205,5 @@ if __name__ == "__main__":
     with open(os.devnull, "r+b") as null:
         for channel in range(3):
             os.dup2(null.fileno(), channel)
-    os.write(output, receive(sys.argv[1:]))
+    os.write(output, receive(sys.argv[1:], lambda raw: os.write(output, raw)))
     os.close(output)

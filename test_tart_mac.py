@@ -1,8 +1,10 @@
+import contextlib
 import os
 import plistlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -411,8 +413,15 @@ with open(sys.argv[1], "r+") as stream:
                 self.assertEqual(opts["env"], self.env)
                 self.assertNotIn("pass_fds", opts)
                 reader, writer = os.pipe()
-                with os.fdopen(writer, "wb") as out:
-                    out.write(update["output"])
+
+                def feed():
+                    with (
+                        contextlib.suppress(OSError),
+                        os.fdopen(writer, "wb") as out,
+                    ):
+                        out.write(update["output"])
+
+                threading.Thread(target=feed, daemon=True).start()
                 process = Mock(stdout=os.fdopen(reader, "rb"), returncode=0)
                 process.poll.return_value = 0
                 return process
@@ -822,9 +831,15 @@ class Provider(unittest.TestCase):
             "env": trial.fake.env,
         }
         passed = {"retry": False, "status": "passed"}
+        answer = mac.transfer.guest.encode(passed)
         for output, fault in (
-            (mac.transfer.guest.encode(passed), ""),
-            (b"x" * 65, ""),
+            (answer, ""),
+            (b"+ cut 1: OK\n+ cut 2: OK\n" + answer, ""),
+            (b"cut 1: OK\n" + answer, ""),
+            (b"+ " + b"x" * 201 + b"\n" + answer, ""),
+            (b"+ \x1b\n" + answer, ""),
+            (b"+ x\n" * 18000 + answer, ""),
+            (b"x" * mac.transfer.guest.REPLY, ""),
             (b"unknown", ""),
             *(
                 (mac.transfer.guest.encode(passed), reason)
@@ -841,6 +856,8 @@ class Provider(unittest.TestCase):
                 root, receipt, seal, _ = staged
                 inputs["expected_seal"] = seal
                 inputs["stop"] = mac.threading.Event()
+                inputs["report"] = report = Mock()
+                good = output.endswith(b"OK\n" + answer) and output[:1] == b"+"
                 bundle.reset_mock()
                 bundle.return_value = staged
                 fixture = Storage()
@@ -892,11 +909,16 @@ class Provider(unittest.TestCase):
                     )
                     if fault:
                         self.assertTrue(result.pop("reason"))
+                    if good:
+                        self.assertEqual(
+                            [call.args for call in report.call_args_list],
+                            [("cut 1: OK",), ("cut 2: OK",)],
+                        )
                     result.pop("reason", None)
                     self.assertEqual(
                         result,
                         passed
-                        if not fault and output == mac.transfer.guest.encode(passed)
+                        if not fault and (good or output == answer)
                         else mac.transfer.guest.STOP,
                     )
                     self.assertEqual(root.exists(), fault == "stuck")

@@ -4,7 +4,9 @@ import hashlib
 import os
 import re
 import subprocess
+import threading
 import traceback
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -17,6 +19,7 @@ IDS = ("run_id", "id", "web_id", "payload_id", "build_id")
 FIELDS = {*IDS, "repo", "step", "version", "sha", "batch", "web", "payload", "build"}
 PATH = "/usr/bin:/bin"
 DETAIL = 1500
+PROGRESS = 60000
 
 
 CONTAINER_MARKERS = (
@@ -48,6 +51,43 @@ def tail(path):
             return stream.read(DETAIL).decode("ascii", "replace")
     except OSError:
         return ""
+
+
+def follow(path, send, done):
+    """Pass on each line of the trial as it is written, up to a fixed total."""
+    left, rest, ended = PROGRESS, b"", False
+    with path.open("rb") as stream:
+        while not ended:
+            ended = done.wait(1)
+            while part := stream.read(1 << 16):
+                *lines, rest = (rest + part).split(b"\n")
+                for line in (*lines, rest) if ended else lines:
+                    text = re.sub(rb"[^ -~]", b"?", line.strip())[:200]
+                    left -= len(text) + 3
+                    if text and left > 0:
+                        send(b"+ " + text + b"\n")
+                rest = b"" if ended else rest[-4096:]
+
+
+@contextmanager
+def progress(path, send):
+    if send is None:
+        yield
+        return
+
+    def run():
+        # A lost line must not decide the trial.
+        with suppress(OSError):
+            follow(path, send, done)
+
+    done = threading.Event()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
 
 
 def _preflight(boot):
@@ -88,7 +128,7 @@ def _claim(boot, task_id):
     guest.check_marker(boot, task_id)
 
 
-def run_update(*, run, task, boot, receipt, expected_seal):
+def run_update(*, run, task, boot, receipt, expected_seal, send=None):
     """Trusted guest agent only. Every outcome is terminal and requires clone discard."""
 
     detail, log = "", None
@@ -132,7 +172,7 @@ def run_update(*, run, task, boot, receipt, expected_seal):
                 )
         guest.space()
         log = guest.STAGE / "update.log"
-        with log.open("xb") as output:
+        with log.open("xb") as output, progress(log, send):
             result = subprocess.run(
                 [
                     "python3",

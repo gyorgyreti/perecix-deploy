@@ -722,6 +722,7 @@ class _Update:
     run: str
     snapshot: dict
     stop: object = None
+    report: object = lambda text: None
 
     def verify(self):
         if self.stop is not None and self.stop.is_set():
@@ -765,7 +766,18 @@ def check_stage_space(parent, task):
 
 
 def run_update(
-    *, parent, argv, cwd, home, task, run, docker, env, expected_seal, stop=None
+    *,
+    parent,
+    argv,
+    cwd,
+    home,
+    task,
+    run,
+    docker,
+    env,
+    expected_seal,
+    stop=None,
+    report=lambda text: None,
 ):
     """Internal entry for an authenticated assignment and independently supplied seal."""
     try:
@@ -800,6 +812,7 @@ def run_update(
                 run,
                 {p: stamp(p.lstat()) for p in owned},
                 stop,
+                report,
             )
             update.verify()
         except BaseException:
@@ -810,7 +823,7 @@ def run_update(
         return dict(transfer.guest.STOP, reason=stop_reason(exc))
 
 
-def _execute_update(tart, session, args, options, watch):
+def _execute_update(tart, session, args, options, watch, report):
     session.exec_stopped = False
     process = subprocess.Popen(
         [tart, "exec", session.name, *args],
@@ -820,18 +833,22 @@ def _execute_update(tart, session, args, options, watch):
     )
     try:
         data = bytearray()
-        limit = transfer.guest.REPLY
+        guest = transfer.guest
+        left = guest.PROGRESS + guest.REPLY
         with process.stdout as stream:
             while True:
                 if not select.select([stream], [], [], min(0.25, watch()))[0]:
                     continue
-                chunk = os.read(stream.fileno(), limit - len(data))
+                chunk = os.read(stream.fileno(), guest.REPLY)
                 if not chunk:
                     break
+                left -= len(chunk)
+                *lines, data = (data + chunk).split(b"\n")
                 # Every canonical response is shorter than the hard read cap.
-                if len(data) + len(chunk) == limit:
+                if left <= 0 or len(data) >= guest.REPLY:
                     raise Blocked("output-limit")
-                data.extend(chunk)
+                for line in lines:
+                    report(guest.line(bytes(line)))
             while process.poll() is None:
                 time.sleep(min(0.1, watch()))
             watch()
@@ -1087,7 +1104,9 @@ def boot(session, env, tart, expected):
                         return left
 
                     watch()
-                    return _execute_update(tart, session, args, options, watch)
+                    return _execute_update(
+                        tart, session, args, options, watch, assigned.report
+                    )
             finally:
                 try:
                     session.validate()

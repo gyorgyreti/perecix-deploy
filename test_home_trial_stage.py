@@ -4,10 +4,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_home_export as fixtures
 from deploy import home_receive as receive
@@ -327,8 +329,6 @@ def check(args):
         return root, target, receipt, importer, run
 
     def guest_fixture(self):
-        from unittest.mock import Mock
-
         from deploy import home_guest as entry
 
         _, target, receipt, importer, _ = self.receiver()
@@ -438,6 +438,42 @@ def check(args):
         self.assertEqual(len(result["detail"]), 1500)
         self.assertTrue(result["detail"].endswith("\nGood??\nMissing phase\n"))
         self.assertEqual(process.call_count, 2)
+
+    def test_guest_progress(self):
+        run, request, _, _, _, process = self.guest_fixture()
+        sent = []
+
+        def update(command, *, stdout, **kwargs):
+            if command[0] != "python3":
+                return subprocess.CompletedProcess([], 1, b"none\n")
+            stdout.write(b"cut 1: OK\n\n")
+            stdout.flush()
+            for _ in range(500):  # It has to arrive while the trial still runs
+                if sent:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(sent, [b"+ cut 1: OK\n"])
+            stdout.write(b"cut 2\x1b\n" + b"y" * 300)
+            return subprocess.CompletedProcess([], 0)
+
+        process.side_effect = update
+        self.assertEqual(run(**request, send=sent.append)["status"], "passed")
+        self.assertEqual(sent[1:], [b"+ cut 2?\n", b"+ " + b"y" * 200 + b"\n"])
+
+    def test_guest_progress_is_bounded(self):
+        from deploy import home_guest as entry
+
+        path = self.home / "log"
+        path.write_bytes(b"z" * 5000 + b"\n" + b"line\n" * 50000)
+        sent, done = [], threading.Event()
+        done.set()
+        entry.follow(path, sent.append, done)
+        self.assertGreater(len(sent), 5000)
+        self.assertLess(sum(map(len, sent)), entry.PROGRESS + 1)
+        broken = Mock(side_effect=BrokenPipeError)
+        with entry.progress(path, broken):
+            pass
+        broken.assert_called_once()
 
     def test_guest_timeout(self):
         run, request, _, _, _, process = self.guest_fixture()

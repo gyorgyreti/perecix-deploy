@@ -219,12 +219,15 @@ class Rehearsal:
         said = agent(*root, "/bin/sh", "-c", FACTS)
         print(printable(said.decode("ascii", "replace")), flush=True)
 
+    def report(self, text):
+        print(text, flush=True)
+
     def arguments(self, boot):
         return transfer.update_args(**self.blobs, **self.request, boot=boot)
 
     def verify(self, result):
-        print(printable(result.get("detail", "")), flush=True)
         if result["status"] != "passed":
+            print(printable(result.get("detail", "")), flush=True)
             raise Blocked("rehearsal-" + result["status"])
         if self.state() != self.before:
             raise Blocked("share-changed")

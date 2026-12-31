@@ -63,6 +63,7 @@ class Provider(unittest.TestCase):
 
         def boot(session, *args):
             session.update.arguments("00000000-1111-4222-8333-000000000000")
+            session.update.report("It stays.")
             return {"status": "passed", "retry": False, "detail": "It stays."}
 
         original = stage.export_workshop

@@ -57,16 +57,19 @@ class Rehearsal(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.probe.verify(passed)
+            self.probe.report("container OK")
             with self.assertRaisesRegex(Blocked, "rehearsal-stopped"):
                 self.probe.verify(dict(passed, status="stopped"))
             (self.root / "extra").touch()
             with self.assertRaisesRegex(Blocked, "share-changed"):
                 self.probe.verify(passed)
-        self.assertIn("modules OK?", out.getvalue())
+        self.assertEqual(out.getvalue(), "container OK\nmodules OK?\n")
 
     def test_checks_name_their_failure(self):
         env = dict(os.environ, HOME_WORKSHOP_ID="x", PATH="")
-        code = rehearsal.CHECKS.replace(b"'/usr/sbin/modprobe'", b"sys.executable, '-c', '1'")
+        code = rehearsal.CHECKS.replace(
+            b"'/usr/sbin/modprobe'", b"sys.executable, '-c', '1'"
+        )
         code = code.replace(b"'docker'", b"sys.executable, '-c', 'raise SystemExit(3)'")
         result = subprocess.run(
             [sys.executable, "-c", code], env=env, capture_output=True, check=False

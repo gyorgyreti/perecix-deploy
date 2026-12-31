@@ -55,9 +55,11 @@ def main():
         patch.object(shutil, "disk_usage", return_value=usage(0, 0, 64 << 30)),
         patch.object(home_receive, "mounted", return_value=nullcontext(root)),
     ):
-        result = home_guest.run_update(boot=boot, **probe.request)
-    print("guest:", result["status"], result["detail"], sep="\n")
+        lines = []
+        result = home_guest.run_update(boot=boot, send=lines.append, **probe.request)
+    print("guest:", result, *lines, sep="\n")
     probe.verify(result)
+    guest.check([guest.line(raw[:-1])[:12] for raw in lines][-1] == "container OK")
     clean()
 
 
