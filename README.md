@@ -109,7 +109,7 @@ Capture tests Chrome in a temporary profile. Windows prepares the package in the
 
 ### Progress inside a step
 
-A running step shows the finished share of its sub-steps: tests and checks on a worker, job steps on GitHub. Test runners print `PROGRESS <part> <done> [<total>]` on a line of its own, the controller reads these from the live log. A runner that cannot tell its total is measured by the last successful run of the same step, so its first run shows only a count. Nothing is estimated from time. Steps without such lines only show that they are running.
+A running step shows the finished share of its sub-steps: tests and checks on a worker, job steps on GitHub. Test runners print `PROGRESS <part> <done> [<total>]` on a line of its own, the controller reads these from the live log. A runner that cannot tell its total is measured by the last successful run of the same step, so its first run shows only a count, and later totals are marked as an estimate ("kb."). Nothing is estimated from time. Steps without such lines only show that they are running.
 
 A futó lépés a kész al-lépések arányát mutatja: a gépeken a tesztekét és ellenőrzésekét, a GitHubon a feladat lépéseiét. A tesztfuttató `PROGRESS <rész> <kész> [<összes>]` sort ír ki. Ha az összeset nem tudja, az azonos lépés utolsó sikeres futása a mérce, ezért az első futás csak darabszámot mutat. Időből semmit nem becslünk.
 

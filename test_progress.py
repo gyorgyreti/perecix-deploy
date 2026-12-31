@@ -29,12 +29,12 @@ class ProgressTests(unittest.TestCase):
         ]
         step = {"step": "mac"}
         shown = self.read(step, "PROGRESS tests 10", runs=old)
-        self.assertEqual(shown, {"done": 10, "total": 41, "percent": 24})
+        self.assertEqual(shown, {"done": 10, "total": 41, "percent": 24, "estimated": True})
         # Overlapping tails never move it back, and growth never reaches 100 %.
         shown = self.read(step, "PROGRESS tests 9", "PROGRESS build 1", runs=[])
         self.assertEqual(shown["done"], 11)
         shown = self.read(step, "PROGRESS tests 50")
-        self.assertEqual(shown, {"done": 51, "total": 51, "percent": 99})
+        self.assertEqual(shown, {"done": 51, "total": 51, "percent": 99, "estimated": True})
         progress.clear(step)
         self.assertEqual(step, {"step": "mac"})
 
@@ -44,6 +44,11 @@ class ProgressTests(unittest.TestCase):
         shown = self.read(step, "PROGRESS build 1", "PROGRESS tests 18", runs=old)
         self.assertEqual(shown, {"done": 19})
         shown = self.read(step, "PROGRESS tests 18 60")
+        self.assertEqual(
+            shown, {"done": 19, "total": 61, "percent": 31, "estimated": True}
+        )
+        # Every total told by the run itself: exact.
+        shown = self.read(step, "PROGRESS build 1 1")
         self.assertEqual(shown, {"done": 19, "total": 61, "percent": 31})
 
     def test_only_exact_marks(self):

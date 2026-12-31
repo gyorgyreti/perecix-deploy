@@ -24,9 +24,11 @@ def known(runs, repo, name):
     return {k: max(v) for k, v in max(done, key=lambda item: item[0])[1].items()}
 
 
-def figure(done, total):
+def figure(done, total, estimated=False):
     # A running step never claims to be complete.
-    return {"done": done, "total": total, "percent": min(99, 100 * done // total)}
+    shown = {"done": done, "total": total, "percent": min(99, 100 * done // total)}
+    # The total is that of the last success, not told by this run.
+    return {**shown, "estimated": True} if estimated else shown
 
 
 def view(parts, base):
@@ -35,7 +37,8 @@ def view(parts, base):
     if base and all(k in base or v[1] for k, v in parts.items()):
         done = sum(parts.get(k, (0, 0))[0] for k in names)
         total = sum(max(base.get(k, 0), *parts.get(k, (0, 0))) for k in names)
-        return figure(done, total) if total else None
+        guess = any(not parts.get(k, (0, 0))[1] for k in names)
+        return figure(done, total, guess) if total else None
     # Not known yet what is still to come, as in a first run: no percentage.
     done = sum(v[0] for v in parts.values())
     return {"done": done} if done else None

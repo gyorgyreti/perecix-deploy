@@ -151,11 +151,11 @@ setInterval(()=>{
   if(el.textContent!==value)el.textContent=value
  }
 },100)
-// Finished sub-steps of all. The first run of a test cannot know the total yet.
+// Finished sub-steps of all. The first run of a test cannot know the total yet, later ones take the last success as an estimate.
 function progressText(s){
  const p=s?.state==='running'&&!disconnected(s)&&s.progress
  if(!p)return ''
- return p.percent==null?p.done+' '+T('kész','done'):p.percent+'% ('+p.done+' / '+p.total+')'
+ return p.percent==null?p.done+' '+T('kész','done'):p.percent+'% ('+p.done+' / '+(p.estimated?T('kb. ','about '):'')+p.total+')'
 }
 const modeName=r=>r.mode==='ci'?'CI':r.local_only?T('Helyi próba','Local trial'):r.dry?T('Teljes próba','Full trial'):T('Éles kiadás','Production release')
 function table(headers,rows,times=[]){
