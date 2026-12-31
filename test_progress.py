@@ -38,6 +38,14 @@ class ProgressTests(unittest.TestCase):
         progress.clear(step)
         self.assertEqual(step, {"step": "mac"})
 
+    def test_new_part_has_no_percentage(self):
+        step = {"step": "mac"}
+        old = [run({"build": [1, 0]}, 1)]
+        shown = self.read(step, "PROGRESS build 1", "PROGRESS tests 18", runs=old)
+        self.assertEqual(shown, {"done": 19})
+        shown = self.read(step, "PROGRESS tests 18 60")
+        self.assertEqual(shown, {"done": 19, "total": 61, "percent": 31})
+
     def test_only_exact_marks(self):
         step = {"step": "mac"}
         for line in ("x PROGRESS a 1", "PROGRESS a b", "PROGRESS A 1", "PROGRESS a -1"):

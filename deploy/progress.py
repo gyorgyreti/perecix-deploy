@@ -31,11 +31,12 @@ def figure(done, total):
 
 def view(parts, base):
     names = {**base, **parts}
-    if base:
+    # A part the last success did not have, with no total of its own, could be any size.
+    if base and all(k in base or v[1] for k, v in parts.items()):
         done = sum(parts.get(k, (0, 0))[0] for k in names)
         total = sum(max(base.get(k, 0), *parts.get(k, (0, 0))) for k in names)
         return figure(done, total) if total else None
-    # The first run does not know what is still to come: no percentage yet.
+    # Not known yet what is still to come, as in a first run: no percentage.
     done = sum(v[0] for v in parts.values())
     return {"done": done} if done else None
 
