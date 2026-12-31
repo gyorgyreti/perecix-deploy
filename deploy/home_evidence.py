@@ -8,6 +8,7 @@ import stat
 import tempfile
 from pathlib import Path
 
+from .file_digest import digest
 from .home import (
     BUILD_FILES,
     BUILD_PARTS,
@@ -21,7 +22,6 @@ from .home import (
     WINDOWS_CHECKS,
     workshop_identity,
 )
-from .file_digest import digest
 from .windows_smoke import IMPORTS, RUNTIME, fingerprint
 
 KINDS = {

@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from .file_digest import digest
 from .home import IMAGE, PI_OUTPUTS
 from .home_evidence import (
     checked,
@@ -12,7 +13,6 @@ from .home_evidence import (
     require,
     trial_origin,
 )
-from .file_digest import digest
 
 RUNNER = "/usr/local/libexec/perecix-disposable-arm64"
 

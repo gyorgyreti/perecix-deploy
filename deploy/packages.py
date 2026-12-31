@@ -7,8 +7,8 @@ import os
 import re
 import shutil
 
-from .base import HOME, OWNER, api, run
 from . import isolation
+from .base import HOME, OWNER, api, run
 from .file_digest import digest
 from .isolation import FLAGS, Unavailable, exercise, verify_receipt
 from .profiles import PRODUCTS, build_root, chrome_path, script
