@@ -53,7 +53,7 @@ def update_args(*, bootstrap, package, receipt, run, task, boot, expected_seal):
 
 
 def read_result(raw):
-    guest.check(type(raw) is bytes and len(raw) <= 64)
+    guest.check(type(raw) is bytes and len(raw) < guest.REPLY)
     value = guest.canonical(raw)
     guest.result(value)
     return value

@@ -8,12 +8,14 @@ from pathlib import Path
 from . import home_evidence as evidence
 from . import home_trial_stage as stage
 from . import home_vm, tart_mac
+from .base import clean
 from .home import IMAGE, PI_OUTPUTS
 
 
 class Assignment:
-    def __init__(self, home, task, path, env, stop):
+    def __init__(self, home, task, path, env, stop, report=lambda text: None):
         self.home, self.path, self.env, self.stop = home, path, env, stop
+        self.report = report
         fields = (
             "repo",
             "step",
@@ -89,18 +91,22 @@ class Assignment:
         )
         if self.stop.is_set():
             return {"state": "cancelled"}
-        if (
-            type(result) is dict
-            and result.get("retry") is False
-            and result == {"status": "passed", "retry": False}
-        ):
-            return None
-        reason = result.get("reason", "guest") if type(result) is dict else "reply"
-        if not re.fullmatch("[A-Za-z0-9=_.-]{1,120}", str(reason)):
+        failed = {"state": "failed", "code": 1}
+        reason = str(result.get("reason", "")) if type(result) is dict else "reply"
+        if not reason:
+            # The guest answered and its clone is confirmed gone, so the outcome is
+            # certain: a manual retry takes a new task and a new clone.
+            try:
+                tart_mac.transfer.guest.result(result)
+            except (KeyError, TypeError, ValueError):
+                reason = "reply"
+            else:
+                detail = clean(result.get("detail", ""))
+                if result["status"] == "passed":
+                    self.report(detail)
+                    return None
+                log = f"{detail}\nHome update STOP: guest-{result['status']}"
+                return dict(failed, log=log)
+        if not re.fullmatch("[A-Za-z0-9=_.-]{1,120}", reason):
             reason = "unnamed"
-        return {
-            "state": "failed",
-            "code": 1,
-            "log": f"Home update STOP: {reason}",
-            "uncertain": True,
-        }
+        return dict(failed, log=f"Home update STOP: {reason}", uncertain=True)

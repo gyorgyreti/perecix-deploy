@@ -4,7 +4,6 @@ import base64
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import tempfile
@@ -14,54 +13,9 @@ from pathlib import Path
 
 from deploy import cli, home, worker
 from deploy import tart_mac as mac
+from deploy.home_rehearsal import Rehearsal
 from deploy.home_transfer import BOOTSTRAP, guest
 from deploy.tart_probe import Blocked
-
-# Use the production mount and require EROFS for a guest root write.
-SHARE = """
-import errno, os, subprocess, sys
-from pathlib import Path
-p = Path('/mnt/perecix-trial')
-p.mkdir(mode=0o700)
-subprocess.run(['/usr/bin/mount','-t','virtiofs','-o','ro,nodev,nosuid,noexec',
-                'com.apple.virtio-fs.automount',str(p)],check=True)
-try:
-    d = p/'trial'
-    if list(p.iterdir())!=[d] or (d/'control').read_text()!=sys.argv[1]:
-        sys.exit(1)
-    try:
-        (d/'write').touch(exist_ok=False)
-    except OSError as exc:
-        if exc.errno!=errno.EROFS: raise
-    else:
-        sys.exit(1)
-finally:
-    subprocess.run(['/usr/bin/umount',str(p)],check=True)
-    p.rmdir()
-print(sys.argv[1])
-"""
-
-
-class Probe:
-    def __init__(self, path, template):
-        self.path, self.template = path, template
-        self.token = secrets.token_hex(16)
-        (path / "control").write_text(self.token, encoding="ascii")
-
-    def check_template(self, sources):
-        if snapshot(sources) != self.template:
-            raise Blocked("template-changed")
-
-    def verify(self, agent, root):
-        if (
-            agent(*root, "/usr/bin/python3", "-I", "-B", "-S", "-c", SHARE, self.token)
-            != self.token.encode()
-        ):
-            raise Blocked("share")
-
-
-def snapshot(sources):
-    return {k: mac.stamp(os.fstat(v.fileno())) for k, v in sources.items()}
 
 
 # Only system utilities run as root. No user Python, repo or guest code.
@@ -317,15 +271,11 @@ def main():
         address = settings()
     version = mac.read_command(tart, "--version").decode().strip()
     with mac.locked_template(storage) as sources:
-        template = snapshot(sources)
+        template = mac.snapshot(sources)
     with tempfile.TemporaryDirectory(dir=storage) as folder:
-        probe = Probe(Path(folder), template)
-        mac._run_clone(storage, tart, expected, probe=probe)
-        if (
-            list(probe.path.iterdir()) != [probe.path / "control"]
-            or (probe.path / "control").read_text() != probe.token
-        ):
-            raise Blocked("share-changed")
+        probe = Rehearsal(Path(folder), template, bootstrap, package)
+        print("Szintetikus Home-próba a VM-ben / Synthetic Home trial", flush=True)
+        probe.verify(mac._run_clone(storage, tart, expected, probe=probe))
     with mac.locked_template(storage) as sources:
         probe.check_template(sources)
         pin_template = mac.template_pin(sources, template)

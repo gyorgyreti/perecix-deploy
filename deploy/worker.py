@@ -293,7 +293,7 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
         if task["step"] == "update":
             from .home_provider import Assignment
 
-            update = Assignment(HOME, task, path, home_env, stop)
+            update = Assignment(HOME, task, path, home_env, stop, report)
         result = execute_home(
             task["step"], host, path, home_env, stop, report, invoke, update=update
         )

@@ -63,7 +63,7 @@ class Provider(unittest.TestCase):
 
         def boot(session, *args):
             session.update.arguments("00000000-1111-4222-8333-000000000000")
-            return {"status": "passed", "retry": False}
+            return {"status": "passed", "retry": False, "detail": "It stays."}
 
         original = stage.export_workshop
         with (
@@ -85,7 +85,9 @@ class Provider(unittest.TestCase):
             ),
             patch.object(tart_mac, "boot", side_effect=boot) as vm,
         ):
-            result = worker.execute(task, "mac", threading.Event(), Mock())
+            report = Mock()
+            result = worker.execute(task, "mac", threading.Event(), report)
+            report.assert_any_call("It stays.")
             self.assertTrue(home_evidence.valid_result(task, result), result)
             vm.assert_called_once()
             discard.assert_called_once()
@@ -98,7 +100,7 @@ class Provider(unittest.TestCase):
             self.assertEqual(call(trial.argv, "docker"), {"state": "cancelled"})
             for reply in (
                 None,
-                {"status": "failed", "retry": False},
+                {"status": "failed", "retry": False, "detail": "Missing phase"},
                 {"status": "passed", "retry": 0},
                 tart_mac.transfer.guest.STOP,
                 dict(tart_mac.transfer.guest.STOP, reason="vm-timeout"),
@@ -111,8 +113,11 @@ class Provider(unittest.TestCase):
                     failed = call(trial.argv, "docker")
                     self.assertEqual(failed["state"], "failed")
                     self.assertRegex(
-                        failed["log"], "^Home update STOP: (reply|guest|vm-timeout)$"
+                        failed["log"], "STOP: (reply|guest-failed|guest-stopped|vm-timeout)$"
                     )
+                    # Only an answer of a discarded guest is a certain outcome.
+                    answered = "STOP: guest-" in failed["log"]
+                    self.assertEqual(failed.get("uncertain", False), not answered)
                     with self.assertRaises(ValueError):
                         call(trial.argv, "docker")
                     provider.assert_called_once()

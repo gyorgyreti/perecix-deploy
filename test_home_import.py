@@ -1,9 +1,11 @@
 import json
 import os
+import stat
+import struct
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import test_home_export as fixtures
@@ -39,6 +41,7 @@ with (base/"log").open("a") as out: print(cmd,file=out)
 state=base/"loaded"
 image=json.loads((base/"image").read_text())
 iid=image["Id"]
+if (base/"containerd").exists() or (base/"foreign").exists(): iid=image["Id"]="sha256:"+"9"*64
 tag=image["RepoTags"][0]
 if cmd=="container ls --all --quiet": pass
 elif cmd=="image ls --all --quiet --no-trunc":
@@ -46,6 +49,8 @@ elif cmd=="image ls --all --quiet --no-trunc":
 elif cmd=="image load":
     assert sys.stdin.buffer.read()==(base/"fixture").read_bytes()
     state.touch()
+elif cmd=="info --format {{json .DriverStatus}}":
+    print('[["driver-type","io.containerd.snapshotter.v1"]]' if (base/"containerd").exists() else '[["Backing Filesystem","extfs"]]')
 elif cmd=="image inspect "+iid:
     image["RepoTags"]=[]
     if (base/"wrong").exists(): image["Id"]="wrong"
@@ -59,7 +64,9 @@ elif cmd=="image inspect "+tag:
     print(json.dumps([image]))
 else: sys.exit(3)
 """)
-        (self.root / "image").write_text(json.dumps(fixture.image))
+        layers = json.loads(fixture.files[fixture.row["Config"]])["rootfs"]["diff_ids"]
+        self.image = dict(fixture.image, RootFS={"Type": "layers", "Layers": layers})
+        (self.root / "image").write_text(json.dumps(self.image))
         self.enterContext(
             patch.object(guest, "CLI", (sys.executable, str(fake), *guest.CLI[1:]))
         )
@@ -97,6 +104,21 @@ else: sys.exit(3)
                 },
             )
         self.assertTrue(self.path.exists())
+
+    def test_containerd_store(self):
+        # Docker 29 names the same image by its manifest.
+        (self.root / "containerd").touch()
+        self.assertEqual(self.invoke()["HOME_WORKSHOP_ID"], "sha256:" + "9" * 64)
+
+    def test_other_id_or_layers(self):
+        self.reject_tag("foreign")
+        (self.root / "foreign").unlink()
+        (self.root / "loaded").unlink()
+        (self.root / "containerd").touch()
+        self.image["RootFS"]["Layers"] = ["sha256:" + "8" * 64]
+        (self.root / "image").write_text(json.dumps(self.image))
+        self.assertRaises(ValueError, self.invoke)
+        self.assertFalse((self.root / "tagged").exists())
 
     def test_bad_seal(self):
         self.record["size"] += 1
@@ -158,3 +180,40 @@ else: sys.exit(3)
         self.record = guest.seal(self.record)
         self.assertRaises(ValueError, self.invoke)
         self.assertFalse(self.log.read_text())
+
+
+class Daemon(unittest.TestCase):
+    def check(self, peer, uid=0, files=None, main=b"42\n"):
+        files = files or {1: "/usr/lib/systemd/systemd", 42: "/usr/bin/dockerd"}
+        sock = MagicMock()
+        sock.__enter__.return_value.getsockopt.return_value = struct.pack(
+            "iII", peer, uid, 0
+        )
+        info = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=0)
+        with (
+            patch.object(guest, "SOCKET", Mock(lstat=lambda: info)),
+            patch.object(guest.socket, "socket", return_value=sock),
+            patch.object(guest.socket, "AF_UNIX", 1, create=True),
+            patch.object(guest.socket, "SO_PEERCRED", 17, create=True),
+            patch.object(guest, "executable", files.get),
+            patch.object(guest.subprocess, "run") as start,
+            patch.object(guest.subprocess, "check_output", return_value=main),
+        ):
+            guest.local_daemon()
+            return start.call_count
+
+    def test_direct(self):
+        self.assertEqual(self.check(42), 0)
+
+    def test_socket_activation(self):
+        self.assertEqual(self.check(1), 1)
+
+    def test_refused(self):
+        for options in (
+            {"peer": 42, "uid": 1000},
+            {"peer": 1, "main": b"0\n"},
+            {"peer": 1, "files": {1: "/sbin/other", 42: "/usr/bin/dockerd"}},
+            {"peer": 1, "files": {1: "/usr/lib/systemd/systemd", 42: "/tmp/dockerd"}},
+        ):
+            with self.subTest(options), self.assertRaises(ValueError):
+                self.check(**options)

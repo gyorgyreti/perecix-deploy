@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import subprocess
+import traceback
 from pathlib import Path
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from .home_trial_stage import SOURCES, private
 IDS = ("run_id", "id", "web_id", "payload_id", "build_id")
 FIELDS = {*IDS, "repo", "step", "version", "sha", "batch", "web", "payload", "build"}
 PATH = "/usr/bin:/bin"
+DETAIL = 1500
 
 
 CONTAINER_MARKERS = (
@@ -22,6 +24,30 @@ CONTAINER_MARKERS = (
     Path("/run/.containerenv"),
     Path("/run/systemd/container"),
 )
+
+
+def trace(exc):
+    """Name the failed check by function and line. Never repeat its message."""
+    code = getattr(exc, "errno", None) or getattr(exc, "returncode", None)
+    places = [
+        f"{Path(f.filename).stem}.{f.name}.{f.lineno}"
+        for f in traceback.extract_tb(exc.__traceback__)
+        if Path(f.filename).parent == Path(__file__).parent
+    ]
+    text = " > ".join([type(exc).__name__ + (f"-{code}" if code else ""), *places])
+    errors = getattr(exc, "stderr", None)
+    if type(errors) is bytes:  # Only the guest's own system tools
+        text += "\n" + errors[-400:].decode("ascii", "replace")
+    return text
+
+
+def tail(path):
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, 2) - DETAIL))
+            return stream.read(DETAIL).decode("ascii", "replace")
+    except OSError:
+        return ""
 
 
 def _preflight(boot):
@@ -65,6 +91,7 @@ def _claim(boot, task_id):
 def run_update(*, run, task, boot, receipt, expected_seal):
     """Trusted guest agent only. Every outcome is terminal and requires clone discard."""
 
+    detail, log = "", None
     try:
         require(type(task) is dict and task.keys() == FIELDS)
         require(type(run) is str and run == task["run_id"])
@@ -81,11 +108,13 @@ def run_update(*, run, task, boot, receipt, expected_seal):
         checkout, imported = receive.receive_bundle(
             receipt, expected_seal=expected_seal, task=task, boot=boot
         )
-        expected = {
-            "HOME_WORKSHOP_ID": task["build"]["workshop"]["id"],
-            "PERECIX_BOOT_TAG": task["build"]["PERECIX_BOOT_TAG"],
-        }
-        require(type(imported) is dict and imported == expected)
+        # The guest's image store may use an ID of its own (home_import.loaded_id).
+        require(
+            type(imported) is dict
+            and imported.keys() == {"HOME_WORKSHOP_ID", "PERECIX_BOOT_TAG"}
+            and re.fullmatch("sha256:[0-9a-f]{64}", imported["HOME_WORKSHOP_ID"])
+            and imported["PERECIX_BOOT_TAG"] == task["build"]["PERECIX_BOOT_TAG"]
+        )
         guest.guest(boot, task["id"])
         require(
             checkout == guest.STAGE / "checkout"
@@ -102,31 +131,41 @@ def run_update(*, run, task, boot, receipt, expected_seal):
                     == item["sha256"]
                 )
         guest.space()
-        result = subprocess.run(
-            [
-                "python3",
-                "-m",
-                "tools.boot_env",
-                "update",
-                "--trial-id",
-                task["id"],
-                "--manifest",
-                "data/boot/trial.json",
-            ],
-            cwd=checkout,
-            env={"PATH": PATH, "PYTHONNOUSERSITE": "1", **expected},
-            check=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
-            timeout=3600,
-        )
+        log = guest.STAGE / "update.log"
+        with log.open("xb") as output:
+            result = subprocess.run(
+                [
+                    "python3",
+                    "-m",
+                    "tools.boot_env",
+                    "update",
+                    "--trial-id",
+                    task["id"],
+                    "--manifest",
+                    "data/boot/trial.json",
+                ],
+                cwd=checkout,
+                env={
+                    "PATH": PATH,
+                    "PYTHONNOUSERSITE": "1",
+                    "PYTHONUNBUFFERED": "1",
+                    **imported,
+                },
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                start_new_session=True,
+                timeout=3600,
+            )
         require(type(result.returncode) is int)
         status = "passed" if result.returncode == 0 else "failed"
-    except subprocess.TimeoutExpired:
-        status = "timeout"
-    except Exception:  # noqa: BLE001 - never forward guest diagnostics
-        status = "stopped"
-    return {"status": status, "retry": False}
+    except subprocess.TimeoutExpired as exc:
+        status, detail = "timeout", trace(exc)
+    except Exception as exc:  # noqa: BLE001 - only the place of the failed check
+        status, detail = "stopped", trace(exc)
+    if log is not None:
+        detail = tail(log) + ("\n" + detail if detail else "")
+    detail = re.sub(r"[^\n -~]", "?", detail)[-DETAIL:]
+    return {"status": status, "retry": False, "detail": detail}

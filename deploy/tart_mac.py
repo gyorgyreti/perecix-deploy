@@ -620,6 +620,10 @@ def installed():
         return False
 
 
+def snapshot(sources):
+    return {k: stamp(os.fstat(v.fileno())) for k, v in sources.items()}
+
+
 def template_pin(sources, snapshot):
     # Tart may touch config ctime during a status query. Reuse the locked fd.
     config = sources["config.json"]
@@ -641,10 +645,10 @@ class _HostProof:
     package: bytes
 
     def check_template(self, sources):
-        snapshot = {k: stamp(os.fstat(v.fileno())) for k, v in sources.items()}
-        if transfer.guest.encode(snapshot) == self.template:
+        current = snapshot(sources)
+        if transfer.guest.encode(current) == self.template:
             return  # Legacy proofs require exact stamps, including ctime.
-        if transfer.guest.encode(template_pin(sources, snapshot)) != self.template:
+        if transfer.guest.encode(template_pin(sources, current)) != self.template:
             raise Blocked("template-pin")
 
 
@@ -816,15 +820,16 @@ def _execute_update(tart, session, args, options, watch):
     )
     try:
         data = bytearray()
+        limit = transfer.guest.REPLY
         with process.stdout as stream:
             while True:
                 if not select.select([stream], [], [], min(0.25, watch()))[0]:
                     continue
-                chunk = os.read(stream.fileno(), 64 - len(data))
+                chunk = os.read(stream.fileno(), limit - len(data))
                 if not chunk:
                     break
                 # Every canonical response is shorter than the hard read cap.
-                if len(data) + len(chunk) == 64:
+                if len(data) + len(chunk) == limit:
                     raise Blocked("output-limit")
                 data.extend(chunk)
             while process.poll() is None:
@@ -1022,9 +1027,6 @@ def boot(session, env, tart, expected):
                         raise Blocked("adapter-control")
                     return name, nic["address"], str(nic["ifindex"]), bridge
 
-                if session.probe:
-                    phase = "share"
-                    session.probe.verify(agent, root)
                 print("Hálózat és ARP / Network and ARP", flush=True)
 
                 def isolated():
@@ -1069,10 +1071,14 @@ def boot(session, env, tart, expected):
                 if agent(*read_id) != token:
                     raise Blocked("guest-changed-boot-id")
                 remaining()
-                if session.update:
-                    args = session.update.arguments(token.decode())
+                if session.probe:
+                    phase = "facts"
+                    session.probe.facts(agent, root)
+                assigned = session.update or session.probe
+                if assigned:
+                    args = assigned.arguments(token.decode())
                     remaining()
-                    deadline = time.monotonic() + 3900
+                    deadline = time.monotonic() + (3900 if session.update else 600)
 
                     def watch():
                         left = remaining()

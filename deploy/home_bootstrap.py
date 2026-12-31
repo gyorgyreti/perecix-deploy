@@ -32,6 +32,7 @@ MANIFEST = {
 }
 LIMITS = (96000, 32000, 40000)
 CHUNK = 32767
+REPLY = 4096
 STOP = {"status": "stopped", "retry": False}
 
 
@@ -159,9 +160,11 @@ def invoke(root, request, receipt):
 def result(value):
     check(
         type(value) is dict
-        and set(value) == {"status", "retry"}
+        and set(value) in ({"status", "retry"}, {"status", "retry", "detail"})
         and value["retry"] is False
     )
+    detail = value.get("detail", "")
+    check(type(detail) is str and re.fullmatch(r"[\n -~]{0,1500}", detail))
     check(value["status"] in ("passed", "failed", "timeout", "stopped"))
     return encode(value)
 
@@ -176,8 +179,13 @@ def receive(args):
         files = verified(package)
         parent = preflight(request["boot"])
         return result(invoke(install(parent, files), request, receipt))
-    except Exception:  # noqa: BLE001 - suppress guest diagnostics
-        return encode(STOP)
+    except Exception as exc:  # noqa: BLE001 - only the place of the failed check
+        places, step = [], exc.__traceback__
+        while step:
+            places.append(f"{step.tb_frame.f_code.co_name}.{step.tb_lineno}")
+            step = step.tb_next
+        name = "bootstrap " + " > ".join([type(exc).__name__, *places[-8:]])
+        return encode(dict(STOP, detail=re.sub(r"[^ -~]", "?", name)[:400]))
 
 
 if __name__ == "__main__":

@@ -64,6 +64,34 @@ def guest(boot, task):
     private(STAGE.lstat(), stat.S_IFDIR | 0o700)
 
 
+def executable(pid):
+    return os.readlink(f"/proc/{pid}/exe")
+
+
+def activated_daemon():
+    """Ubuntu's docker.socket lets systemd listen, so systemd is the socket's peer."""
+    env = {"PATH": "/usr/bin:/bin"}
+    unit = "docker.service"
+    subprocess.run(
+        ["/usr/bin/systemctl", "start", unit],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=120,
+        check=True,
+    )
+    pid = subprocess.check_output(
+        ["/usr/bin/systemctl", "show", "--property=MainPID", "--value", unit],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=20,
+    )
+    require(re.fullmatch(rb"[1-9][0-9]*\n", pid))
+    return int(pid)
+
+
 def local_daemon():
     info = SOCKET.lstat()
     require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and not info.st_mode & 2)
@@ -72,7 +100,11 @@ def local_daemon():
         sock.connect(str(SOCKET))
         peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         pid, uid, _ = struct.unpack("iII", peer)
-        require(uid == 0 and os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dockerd")
+    require(uid == 0)
+    if pid == 1:
+        require(executable(pid) in ("/usr/lib/systemd/systemd", "/lib/systemd/systemd"))
+        pid = activated_daemon()
+    require(executable(pid) == "/usr/bin/dockerd")
 
 
 def docker(*args, stream=None):
@@ -82,8 +114,8 @@ def docker(*args, stream=None):
         env={"PATH": "/usr/bin:/bin", "DOCKER_CONFIG": "/dev/null"},
         stdin=stream if stream is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE if stream is None else subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=600 if stream is not None else 10,
+        stderr=subprocess.PIPE,
+        timeout=600 if stream is not None else 60,
         check=True,
     )
     if stream is None:
@@ -91,7 +123,7 @@ def docker(*args, stream=None):
         return result.stdout.strip()
 
 
-def inspect(ref, iid, tags):
+def inspect(ref, iid, tags, layers):
     rows = parse(docker("image", "inspect", ref))
     require(isinstance(rows, list) and len(rows) == 1)
     image = rows[0]
@@ -101,7 +133,22 @@ def inspect(ref, iid, tags):
         and image["Os"] == "linux"
         and image.get("Variant", "v8") in ("", "v8")
         and image["RepoTags"] in tags
+        and image["RootFS"]["Layers"] == layers
     )
+
+
+def loaded_id(images, iid):
+    """The containerd store of Docker 29 names an image by its manifest instead.
+
+    The archive with the pinned config was the only input of an empty daemon, and
+    the caller compares the layers too.
+    """
+    found = images.decode("ascii")
+    require(re.fullmatch("sha256:[a-f0-9]{64}", found))
+    if found != iid:
+        status = parse(docker("info", "--format", "{{json .DriverStatus}}"))
+        require(["driver-type", "io.containerd.snapshotter.v1"] in status)
+    return found
 
 
 def space():
@@ -152,7 +199,7 @@ def import_workshop(receipt, *, expected_seal, run, task, boot):
             hashed.update(part)
             remaining -= len(part)
         require(hashed.hexdigest() == digest)
-        verify_archive(stream, pin)
+        layers = verify_archive(stream, pin)
         space()
         require(not docker("container", "ls", "--all", "--quiet"))
         inventory = ("image", "ls", "--all", "--quiet", "--no-trunc")
@@ -161,10 +208,10 @@ def import_workshop(receipt, *, expected_seal, run, task, boot):
         require((before.st_ctime_ns, size) == (after.st_ctime_ns, after.st_size))
         stream.seek(0)
         docker("image", "load", stream=stream)
-    require(docker(*inventory) == iid.encode())
-    inspect(iid, iid, (None, []))
+    local = loaded_id(docker(*inventory), iid)
+    inspect(local, local, (None, []), layers)
     require(not docker(*inventory, tag))
-    docker("image", "tag", iid, tag)
-    inspect(tag, iid, ([tag],))
+    docker("image", "tag", local, tag)
+    inspect(tag, local, ([tag],), layers)
     space()
-    return {"HOME_WORKSHOP_ID": iid, "PERECIX_BOOT_TAG": tag.removeprefix(WORKSHOP)}
+    return {"HOME_WORKSHOP_ID": local, "PERECIX_BOOT_TAG": tag.removeprefix(WORKSHOP)}

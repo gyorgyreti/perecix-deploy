@@ -31,6 +31,16 @@ class Transfer(unittest.TestCase):
             {k: v.encode() for k, v in cls.files.items()}
         )
 
+    def stopped(self, raw):
+        value = transfer.read_result(raw)
+        self.assertRegex(value.pop("detail"), "^bootstrap [A-Za-z]+ > receive")
+        self.assertEqual(value, guest.STOP)
+
+    def test_longest_reply_fits(self):
+        for text in ("\\" * 1500, "\n" * 1500):
+            value = {"status": "timeout", "retry": False, "detail": text}
+            self.assertEqual(transfer.read_result(guest.result(value)), value)
+
     def test_entry(self):
         fixture = stage.TrialStage()
         self.addCleanup(fixture.doCleanups)
@@ -74,7 +84,7 @@ class Transfer(unittest.TestCase):
                     for i, block in enumerate(blocks)
                     for chunk in transfer.chunks(i, block)
                 ]
-                self.assertEqual(guest.receive(invalid), guest.encode(guest.STOP))
+                self.stopped(guest.receive(invalid))
             guard.assert_not_called()
         invoke = guest.invoke
 
@@ -89,7 +99,9 @@ class Transfer(unittest.TestCase):
                         del sys.modules[key]
                 # Exercise the actual isolated import with an invalid receipt,
                 # forcing a stop before any system checks or trial operations.
-                self.assertEqual(invoke(root, assignment, b"{}"), guest.STOP)
+                stopped = invoke(root, assignment, b"{}")
+                self.assertIn("home_receive.validate", stopped.pop("detail"))
+                self.assertEqual(stopped, guest.STOP)
                 entry = sys.modules["deploy.home_guest"]
                 self.assertEqual(Path(entry.__file__), root / "deploy/home_guest.py")
                 entry.receive.validate(
@@ -110,7 +122,8 @@ class Transfer(unittest.TestCase):
         ):
             value = guest.receive(list(args[8:]))
         self.assertEqual(
-            transfer.read_result(value), {"status": "passed", "retry": False}
+            transfer.read_result(value),
+            {"status": "passed", "retry": False, "detail": ""},
         )
         self.assertTrue(marker.exists())
         self.assertEqual(process.call_count, 2)
@@ -155,7 +168,10 @@ class Transfer(unittest.TestCase):
             b'{"status":"passed","status":"passed","retry":false}',
             b'{"retry":0,"status":"passed"}',
             b'{"retry":false,"status":"other"}',
-            b"x" * 65,
+            b'{"detail":"\\u001b","retry":false,"status":"failed"}',
+            b'{"other":"","retry":false,"status":"failed"}',
+            guest.encode({"status": "failed", "retry": False, "detail": "x" * 1501}),
+            b"x" * guest.REPLY,
         ):
             with self.assertRaises(ValueError):
                 transfer.read_result(raw)
@@ -163,5 +179,5 @@ class Transfer(unittest.TestCase):
             list(transfer.chunks(2, b"x" * 40001))
         with patch.object(guest, "preflight") as preflight:
             for args in ([], ["0" * 32769, "1", "2"], ["0x", "1x", "2x"]):
-                self.assertEqual(guest.receive(args), guest.encode(guest.STOP))
+                self.stopped(guest.receive(args))
             preflight.assert_not_called()

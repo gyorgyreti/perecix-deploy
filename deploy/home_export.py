@@ -188,6 +188,7 @@ def verify_archive(stream, pin):
             and [descriptor(d) for d in manifest["layers"]] == layers
         )
     check(used == files.keys())
+    return root["diff_ids"]
 
 
 def export_workshop(parent, *, docker, env, pin, owned=None, stop=None):
