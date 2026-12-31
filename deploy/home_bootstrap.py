@@ -13,15 +13,15 @@ import zlib
 from pathlib import Path
 from uuid import UUID
 
-REVISION = "85dc0d7409aaf48ff7777158f27bd2ec065b9783"
-PACKAGE = "4a61924674f9c1e157fff9cee4ba11ce7847c3d180ca66f443fd6be1b05d81e3"
+REVISION = "42ddbe7b94db0211c63bcda5eb354a4bbad7cf6b"
+PACKAGE = "8c429d9028a2da7a888f2db58978cf85fac04d276d5f8c14fc0d0e0705bf9bf1"
 MANIFEST = {
     "__init__.py": "f0be4bfce9a67c9f84baa67661bb8c05da9a860df8dcbe1ad619beb921395318",
     "file_digest.py": "13b12fdcf81414a2ef3a6bc2f4e31e1b56a73d60607245d4f553748491806043",
     "home.py": "afd80abf49742198c3c87c1a57aa268e54ccfcdabdb3b66109259b24e1e50a35",
     "home_evidence.py": "bb0e536241158a91c39d965bf5909e14c0a777056cd94b54f054187295feb082",
     "home_export.py": "b3d597b9cfca3e606bccc51fc15f7bc96a02f401fe0fa52956fd8a8c72aaa90b",
-    "home_guest.py": "114272575cfa56fc8b70da58793369927c5e09c700204a419b8911edb6281f4b",
+    "home_guest.py": "d091dcee359db7d92c4f68706c402f0a14f1047cb8c258bfb8c4e4861538a680",
     "home_import.py": "8c4bbb47c1e0890429b374d6bb8e8d90736c4d36432255c65db11dcb3547d118",
     "home_linux.py": "9c8a5635db866e4549eed921416817e0acfb0b0bdecd925e6da6762bd7d15f9a",
     "home_receive.py": "f30ee980e083f438dd5aa397185485834bb95607c1901166b0d761acb84d8c64",
