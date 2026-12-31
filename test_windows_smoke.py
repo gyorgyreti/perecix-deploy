@@ -1,10 +1,13 @@
 import io
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from deploy import windows_smoke
 from deploy.windows_smoke import IMPORTS, PYTHON, REQ, fingerprint, members, smoke
 
 EPOCH = "wheels/winrt_windows_devices_bluetooth-4!10.0.28000.3231-py3-none-any.whl"
@@ -26,6 +29,37 @@ def bundle(entries):
 
 
 class WindowsSmoke(unittest.TestCase):
+    def test_child_cleanup(self):
+        def child(args, *, check):
+            self.assertTrue(check)
+            self.assertEqual(
+                args[:-1],
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(windows_smoke.__file__).resolve()),
+                    "--child",
+                    "runtime",
+                    "pin",
+                ],
+            )
+            root = Path(args[-1])
+            self.assertTrue(root.is_dir())
+            (root / "module.pyd").touch()
+            raise subprocess.CalledProcessError(1, args)
+
+        with patch.object(subprocess, "run", side_effect=child) as invoke:
+            with self.assertRaises(subprocess.CalledProcessError):
+                windows_smoke.run_smoke("runtime", "pin")
+            self.assertFalse(Path(invoke.call_args.args[0][-1]).exists())
+        with (
+            patch.object(subprocess, "run"),
+            patch.object(tempfile, "TemporaryDirectory") as tmp,
+        ):
+            tmp.return_value.__exit__.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                windows_smoke.run_smoke("runtime", "pin")
+
     def test_archives(self):
         for inner in (True, False):
             prefix = "python/" if inner else "wheels/"

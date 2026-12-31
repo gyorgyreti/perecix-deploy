@@ -220,11 +220,31 @@ def smoke(package, pin, root):
     subprocess.run([str(python), "-I", "-c", IMPORTS], check=True, cwd=root)
 
 
+def run_smoke(package, pin):
+    # Windows releases the updater's native modules only when the child exits.
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).resolve()),
+                "--child",
+                package,
+                pin,
+                tmp,
+            ],
+            check=True,
+        )
+
+
 if __name__ == "__main__":
     check(sys.platform == "win32" and sys.version_info[:2] == (3, 11))
     check(
         os.environ.get("PIP_NO_INDEX") == "1"
         and os.environ.get("PIP_CONFIG_FILE") == os.devnull
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        smoke(Path(sys.argv[1]), sys.argv[2], Path(tmp))
+    if len(sys.argv) == 3:
+        run_smoke(*sys.argv[1:])
+    else:
+        check(len(sys.argv) == 5 and sys.argv[1] == "--child")
+        smoke(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
