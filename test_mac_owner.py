@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -9,8 +10,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import build_mac_owner as builder
 import mac_owner as owner
@@ -251,6 +253,121 @@ class Update(unittest.TestCase):
             self.assertRaisesRegex(owner.Blocked, "signature-library"),
         ):
             owner.serve(False)
+
+
+class Rehearse(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.storage = Path(folder.name).resolve()
+        self.archive = self.storage / "release.zip"
+        with zipfile.ZipFile(self.archive, "w") as z:
+            z.writestr("cryptography/__init__.py", "")
+        self.loads, self.shared = True, None
+        for target, name, value in (
+            (owner.worker, "verifies_signatures", self.verifies),
+            (owner.mac, "locked_template", lambda _: nullcontext({})),
+            (owner.mac, "snapshot", lambda _: {}),
+            (owner.mac, "template_pin", lambda *_: "pin"),
+            (owner.mac, "_run_clone", self.clone),
+        ):
+            change = patch.object(target, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+
+    def verifies(self, root):
+        self.assertTrue((root / "cryptography/__init__.py").is_file())
+        return self.loads
+
+    def clone(self, storage, tart, expected, probe):
+        files = (p for p in probe.path.rglob("*") if p.is_file())
+        self.shared = {p.relative_to(probe.path).as_posix() for p in files}
+        receipt = json.loads(probe.request["receipt"])
+        self.assertEqual(self.shared, {*receipt["files"], "manifest.json"})
+        return {"status": "passed", "retry": False, "detail": ""}
+
+    def run_it(self):
+        return owner.rehearse(self.archive, self.storage, "tart", {}, b"", b"")
+
+    def test_share_has_only_the_trial(self):
+        self.assertEqual(self.run_it(), "pin")
+        self.assertTrue(self.shared)
+        self.assertEqual(list(self.storage.iterdir()), [self.archive])
+
+    def test_library_first(self):
+        self.loads = False
+        with self.assertRaisesRegex(owner.Blocked, "signature-library"):
+            self.run_it()
+        self.assertIsNone(self.shared)
+
+    def test_kept_proof_is_for_one_release(self):
+        proof = owner.guest.encode({"release": "a" * 64})
+        pin = owner.guest.digest(proof)
+        with patch.object(owner.cli, "HOME", self.storage):
+            with self.assertRaisesRegex(owner.Blocked, "rehearsal-proof"):
+                owner.rehearsed("a" * 64, pin)
+            for _ in range(2):
+                owner.keep(proof)
+            self.assertEqual(owner.rehearsed("a" * 64, pin), proof)
+            for digest, name in (("b" * 64, pin), ("a" * 64, "c" * 64)):
+                with self.assertRaisesRegex(owner.Blocked, "rehearsal-proof"):
+                    owner.rehearsed(digest, name)
+
+    def test_modes(self):
+        with zipfile.ZipFile(self.archive, "w") as z:
+            z.writestr("deploy/home_bootstrap.py", "x")
+            z.writestr("guest.json", "{}")
+        digest = owner.guest.digest(self.archive.read_bytes())
+        root = self.storage / "worker"
+        root.mkdir()
+        previous = owner.guest.encode({"worker": ["10.0.0.2", True]})
+        (root / "tart-proof.json").write_bytes(previous)
+        (root / "approved.sha256").write_text(owner.guest.digest(previous))
+        proof = owner.guest.encode({"release": digest})
+        pin = owner.guest.digest(proof)
+        flags = Mock(isolated=1, no_site=1, dont_write_bytecode=1)
+        with (
+            patch.object(owner, "sys", Mock(flags=flags)) as system,
+            patch.object(owner.guest, "verified"),
+            patch.object(owner, "BOOTSTRAP", owner.guest.digest(b"x")),
+            patch.dict(os.environ),
+            patch.object(owner.mac, "ROOT", root),
+            patch.object(owner.mac, "preflight", return_value=("/tart", "t", {})),
+            patch.object(owner, "settings", side_effect=lambda x: x),
+            patch.object(owner, "Agent"),
+            patch.object(owner.cli, "HOME", self.storage),
+            patch.object(owner, "prove", return_value=proof) as prove,
+            patch.object(owner.subprocess, "run") as sudo,
+            patch.object(owner, "update") as update,
+        ):
+
+            def run(*args):
+                system.argv = [str(self.archive), *args]
+                owner.main()
+
+            for args in (
+                (),
+                ("0" * 64,),
+                (digest, "--install"),
+                (digest, "--rehearse", pin),
+                (digest, "--install", pin),
+            ):
+                with self.subTest(args), self.assertRaises(owner.Blocked):
+                    run(*args)
+            run(digest, "--rehearse")
+            sudo.assert_not_called()
+            update.assert_not_called()
+            prove.reset_mock()
+            run(digest, "--install", pin)
+            prove.assert_not_called()
+            self.assertEqual(update.call_args.args[2:5], (proof, digest, pin))
+            run(digest)
+            prove.assert_called_once()
+            self.assertEqual(update.call_count, 2)
+
+    def test_shared_folder_starts_empty(self):
+        with self.assertRaisesRegex(owner.Blocked, "rehearsal-folder"):
+            owner.Rehearsal(self.storage, {}, b"", b"")
 
 
 class Wheels(unittest.TestCase):

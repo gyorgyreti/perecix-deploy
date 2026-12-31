@@ -38,6 +38,8 @@ Az izolált Home frissítési próbát futtató Mac Worker a root tulajdonú `/L
 
 A tulajdonos a Mac Termináljában a `python3.13 -I -B -S mac-worker-update.zip SHA256` parancsot futtatja. Ez elindít egy eldobható VM-et, bekéri a rendszergazdai jelszót, leállítja a tétlen Workert, telepíti és ellenőrzi az új változatot, majd újraindítja a Workert. Ha a Workernél feladat van, nem indul el. Ha az új változat ellenőrzése hibázik, az előző magától visszakerül, amennyiben még el tudna indulni, az elutasított pedig `/Library/Perecix/rejected.*` néven megmarad. Különben az új változat VM-próba nélkül szolgálja ki a többi terméket. A lezárult Home-lépés törli a saját munkamappáját, a sikeres build pedig a Docker-kötetét is. A kimenetek a `home-cache` mappában maradnak. A VM-próbához kb. 53 GB szabad hely kell. Az előző változat mindig megmarad `/Library/Perecix/worker.*` néven, a saját igazolásával. Ugyanezt a csomagot kell újra futtatni, ha a Homebrew frissíti a Python 3.13-at vagy a Tartot, mert az igazolás mindkettőt rögzíti.
 
+Ugyanez két részben is megy. A `... SHA256 --rehearse` a jelszóig mindent elvégez, és nem nyúl a Workerhez; a Macen futó bármelyik munkamenet indíthatja, akárhányszor. A végén kiírja az igazolása ellenőrző összegét. A tulajdonos ezután a `... SHA256 --install IGAZOLÁS` parancsot futtatja, ez csak kicseréli a Workert. Más összegű vagy más csomaghoz készült igazolást nem fogad el.
+
 ## Termékprofilok
 
 A deploy/profiles.py tartalmazza a támogatott gépeket, a rögzített parancsokat, a függőségeket és az elvárt csomagokat. A Beállítások és a folyamatábra ugyanazt a profilt használja. Az MCP és a felület nem fogad el tetszőleges parancsot.

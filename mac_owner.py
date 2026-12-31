@@ -238,6 +238,73 @@ def serve(start):
         cli.main()
 
 
+def rehearse(archive, storage, tart, expected, bootstrap, package):
+    """Try the new release before anything changes on this Mac. Returns the template pin."""
+    with tempfile.TemporaryDirectory(dir=storage) as folder:
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(folder)
+        if not worker.verifies_signatures(Path(folder)):
+            raise Blocked("signature-library")
+    print("Aláírás-ellenőrző könyvtárak rendben / Signature libraries OK", flush=True)
+    with mac.locked_template(storage) as sources:
+        template = mac.snapshot(sources)
+    # The guest accepts a share with the files of the trial only.
+    with tempfile.TemporaryDirectory(dir=storage) as folder:
+        probe = Rehearsal(Path(folder), template, bootstrap, package)
+        print("Szintetikus Home-próba a VM-ben / Synthetic Home trial", flush=True)
+        probe.verify(mac._run_clone(storage, tart, expected, probe=probe))
+    with mac.locked_template(storage) as sources:
+        probe.check_template(sources)
+        return mac.template_pin(sources, template)
+
+
+def prove(archive, digest, storage, tart, expected, address):
+    with zipfile.ZipFile(archive) as z:
+        bootstrap = z.read("deploy/home_bootstrap.py")
+        package = z.read("guest.json")
+    version = mac.read_command(tart, "--version").decode().strip()
+    template = rehearse(archive, storage, tart, expected, bootstrap, package)
+    proof = guest.encode(
+        {
+            "storage": str(storage),
+            "template": template,
+            "binary": mac.BINARY,
+            "version": version,
+            "python": mac.interpreter_digest(),
+            "worker": address,
+            "release": digest,
+            "bootstrap": base64.b64encode(bootstrap).decode(),
+            "package": base64.b64encode(package).decode(),
+            "verified": ["NetworkFD", "virtiofs-ro", "agent", "synthetic-boot"],
+        }
+    )
+    guest.check(len(proof) <= 180000)
+    return proof
+
+
+# A rehearsal without the password leaves its proof here. This file alone is no
+# permission: the owner's command names the proof by its hash, for one release.
+def kept():
+    return cli.HOME / "mac-update-proof.json"
+
+
+def keep(proof):
+    fresh = kept().with_suffix(".new")
+    fresh.unlink(missing_ok=True)
+    with os.fdopen(
+        os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+    ) as f:
+        f.write(proof)
+    fresh.replace(kept())
+
+
+def rehearsed(digest, pin):
+    proof = kept().read_bytes() if kept().is_file() else b""
+    if guest.digest(proof) != pin or guest.canonical(proof)["release"] != digest:
+        raise Blocked("rehearsal-proof")
+    return proof
+
+
 def main():
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         raise Blocked("python -I -B -S")
@@ -255,7 +322,12 @@ def main():
     if sys.argv[1:] == ["--check-package"]:
         print("ZIP OK", digest)
         return
-    if sys.argv[1:] != [digest]:
+    given, mode, pin = (*sys.argv[1:], *[""] * 3)[:3]
+    if given != digest or [mode, bool(pin)] not in (
+        ["", False],
+        ["--rehearse", False],
+        ["--install", True],
+    ):
         raise Blocked("ZIP SHA256")
     os.environ["PERECIX_TART_SHA256"] = mac.BINARY
     storage, tart, expected = mac.preflight(boot=True)
@@ -271,39 +343,17 @@ def main():
         agent = Agent()
     else:
         address = settings()
-    version = mac.read_command(tart, "--version").decode().strip()
-    with mac.locked_template(storage) as sources:
-        template = mac.snapshot(sources)
-    with tempfile.TemporaryDirectory(dir=storage) as folder:
-        # Before the long trial, and before anything changes on this Mac.
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(Path(folder) / "release")
-        if not worker.verifies_signatures(Path(folder) / "release"):
-            raise Blocked("signature-library")
-        probe = Rehearsal(Path(folder), template, bootstrap, package)
-        print("Szintetikus Home-próba a VM-ben / Synthetic Home trial", flush=True)
-        probe.verify(mac._run_clone(storage, tart, expected, probe=probe))
-    with mac.locked_template(storage) as sources:
-        probe.check_template(sources)
-        pin_template = mac.template_pin(sources, template)
-    proof = guest.encode(
-        {
-            "storage": str(storage),
-            "template": pin_template,
-            "binary": mac.BINARY,
-            "version": version,
-            "python": mac.interpreter_digest(),
-            "worker": address,
-            "release": digest,
-            "bootstrap": base64.b64encode(bootstrap).decode(),
-            "package": base64.b64encode(package).decode(),
-            "verified": ["NetworkFD", "virtiofs-ro", "agent", "synthetic-boot"],
-        }
-    )
-    guest.check(len(proof) <= 180000)
-    pin = guest.digest(proof)
-    print("VM, agent, hálózat, megosztás, takarítás rendben / Checks passed")
-    print("ZIP", digest, "\nIgazolás / Proof", pin, flush=True)
+    if mode == "--install":
+        proof = rehearsed(digest, pin)
+    else:
+        proof = prove(archive, digest, storage, tart, expected, address)
+        pin = guest.digest(proof)
+        print("VM, agent, hálózat, megosztás, takarítás rendben / Checks passed")
+        print("ZIP", digest, "\nIgazolás / Proof", pin, flush=True)
+    if mode == "--rehearse":
+        keep(proof)
+        print("Semmi nem változott a Workeren / The Worker is unchanged")
+        return
     subprocess.run(["/usr/bin/sudo", "-v"], check=True)
     if agent:
         update(agent, raw, proof, digest, pin, old)

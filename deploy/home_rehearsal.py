@@ -197,6 +197,8 @@ class Rehearsal:
     """The owner's probe of the template, in one disposable clone."""
 
     def __init__(self, path, template, bootstrap, package):
+        if os.listdir(path):
+            raise Blocked("rehearsal-folder")
         self.path, self.template = path, template
         self.blobs = {"bootstrap": bootstrap, "package": package}
         self.request = bundle(path)

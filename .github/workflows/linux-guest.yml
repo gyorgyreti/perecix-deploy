@@ -23,4 +23,6 @@ jobs:
           sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
           sudo apt-get install -yq docker.io
       - name: Guest path
-        run: sudo env PERECIX_DISPOSABLE_LINUX=yes python3 -B check_linux_guest.py
+        run: |
+          sudo python3 -m pip install -q --break-system-packages --only-binary=:all: websockets==15.0.1
+          sudo env PERECIX_DISPOSABLE_LINUX=yes python3 -B check_linux_guest.py
