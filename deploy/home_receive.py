@@ -141,8 +141,16 @@ def entries(path):
 
 
 def inventory(root, files):
+    _inventory(root, (*files, "manifest.json"))
+
+
+def inventory_checkout(root, files):
+    _inventory(root, files.keys() - {"workshop.tar"})
+
+
+def _inventory(root, names):
     tree = {}
-    for name in (*files, "manifest.json"):
+    for name in names:
         branch = tree
         for part in name.split("/"):
             branch = branch.setdefault(part, {})

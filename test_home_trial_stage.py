@@ -324,6 +324,140 @@ def check(args):
 
         return root, target, receipt, importer, run
 
+    def guest_fixture(self):
+        from unittest.mock import Mock
+
+        from deploy import home_guest as entry
+
+        _, target, receipt, importer, _ = self.receiver()
+        boot = "12345678-1234-4234-8234-123456789abc"
+        request = {
+            "run": self.task["run_id"],
+            "task": self.task,
+            "boot": boot,
+            "receipt": receipt,
+            "expected_seal": json.loads(receipt)["manifest_sha256"],
+        }
+        marker = self.home / "marker"
+        for obj, key, value in (
+            (receive.guest, "MARKER", marker),
+            (receive.guest, "current_boot", lambda: boot),
+            (receive, "MOUNT", self.home / "mount"),
+            (entry, "CONTAINER_MARKERS", (self.home / "container",)),
+            (entry, "private", Mock()),
+            (os, "getgid", lambda: 0),
+            (os, "getegid", lambda: 0),
+        ):
+            self.enterContext(patch.object(obj, key, value, create=True))
+        importer.return_value = {
+            "HOME_WORKSHOP_ID": self.task["build"]["workshop"]["id"],
+            "PERECIX_BOOT_TAG": self.argv[4],
+        }
+        process = self.enterContext(patch.object(subprocess, "run"))
+        process.side_effect = [
+            subprocess.CompletedProcess([], 1, b"none\n"),
+            subprocess.CompletedProcess([], 0),
+        ]
+        return entry.run_update, request, marker, target, importer, process
+
+    def test_guest_entry(self):
+        run, request, marker, target, importer, process = self.guest_fixture()
+        self.assertEqual(run(**request), {"status": "passed", "retry": False})
+        self.assertEqual(
+            marker.read_bytes(), (request["boot"] + " " + self.task["id"]).encode()
+        )
+        self.assertEqual(process.call_count, 2)
+        call = process.call_args
+        self.assertEqual(call.args, (self.argv[6:],))
+        self.assertEqual(call.kwargs["cwd"], target / "checkout")
+        self.assertEqual(
+            call.kwargs["env"],
+            dict(importer.return_value, PATH="/usr/bin:/bin", PYTHONNOUSERSITE="1"),
+        )
+        for key in ("stdin", "stdout", "stderr"):
+            self.assertEqual(call.kwargs[key], subprocess.DEVNULL)
+        self.assertEqual(call.kwargs["timeout"], 3600)
+        self.assertEqual(run(**request), {"status": "stopped", "retry": False})
+        importer.assert_called_once()
+        self.assertEqual(process.call_count, 2)
+
+    def test_guest_reject(self):
+        run, request, marker, target, importer, process = self.guest_fixture()
+        stop = {"status": "stopped", "retry": False}
+        for change in (
+            {"run": "0" * 32},
+            {"task": dict(self.task, argv=[])},
+            {"boot": "12345678-1234-4234-8234-123456789abd"},
+            {"receipt": request["receipt"] + b" "},
+            {"expected_seal": "0" * 64},
+        ):
+            self.assertEqual(run(**dict(request, **change)), stop)
+        for path in (
+            target,
+            receive.MOUNT,
+            self.home / "container",
+            self.home / ("perecix-update-" + self.task["id"]),
+            marker,
+        ):
+            path.write_bytes(b"old")
+            self.assertEqual(run(**request), stop)
+            self.assertEqual(path.read_bytes(), b"old")
+            path.unlink()
+        process.assert_not_called()
+        process.side_effect = [subprocess.CompletedProcess([], 0, b"docker\n")]
+        self.assertEqual(run(**request), stop)
+        self.assertFalse(marker.exists())
+        importer.assert_not_called()
+
+    def test_guest_failure(self):
+        run, request, _, _, _, process = self.guest_fixture()
+        process.side_effect = [
+            subprocess.CompletedProcess([], 1, b"none\n"),
+            subprocess.CompletedProcess([], 1, b"secret"),
+        ]
+        self.assertEqual(run(**request), {"status": "failed", "retry": False})
+        self.assertEqual(process.call_count, 2)
+
+    def test_guest_timeout(self):
+        run, request, _, _, _, process = self.guest_fixture()
+        process.side_effect = [
+            subprocess.CompletedProcess([], 1, b"none\n"),
+            subprocess.TimeoutExpired("secret", 1),
+        ]
+        self.assertEqual(run(**request), {"status": "timeout", "retry": False})
+        self.assertEqual(process.call_count, 2)
+
+    def test_guest_source_changed(self):
+        run, request, _, target, importer, process = self.guest_fixture()
+
+        def change(*args, **kwargs):
+            (target / "checkout/tools/boot_env.py").write_bytes(b"changed")
+            return importer.return_value
+
+        importer.side_effect = change
+        self.assertEqual(run(**request), {"status": "stopped", "retry": False})
+        importer.assert_called_once()
+        process.assert_called_once()
+
+    def test_guest_space(self):
+        run, request, _, _, importer, process = self.guest_fixture()
+
+        def fill(*args, **kwargs):
+            stage.shutil.disk_usage.return_value.free = (32 << 30) - 1
+            return importer.return_value
+
+        importer.side_effect = fill
+        self.assertEqual(run(**request), {"status": "stopped", "retry": False})
+        importer.assert_called_once()
+        process.assert_called_once()
+
+    def test_guest_wrong_import(self):
+        run, request, _, _, importer, process = self.guest_fixture()
+        importer.return_value["HOME_WORKSHOP_ID"] = "sha256:" + "9" * 64
+        self.assertEqual(run(**request), {"status": "stopped", "retry": False})
+        importer.assert_called_once()
+        process.assert_called_once()
+
     def test_receive(self):
         root, target, receipt, importer, run = self.receiver()
         checkout, _ = run()
