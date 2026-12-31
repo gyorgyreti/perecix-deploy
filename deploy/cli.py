@@ -67,7 +67,7 @@ def ui_path(path):
     path = path.partition("?")[0]
     return path == "/" or bool(
         re.fullmatch(
-            r"/apps/perecix-(?:app|capture|notes|safe|home)"
+            r"/apps/perecix-(?:app|capture|notes|safe|scripts|home)"
             r"(?:/runs/[a-f0-9]{32})?(?:/(?:timeline|logs|history|settings|plan))?/?",
             path,
         )

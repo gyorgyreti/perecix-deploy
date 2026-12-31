@@ -26,6 +26,7 @@ class Profiles(unittest.TestCase):
             "android",
             "extension",
             "chrome",
+            "scripts",
         ]
         for repo in DEPLOYABLE:
             self.e.data["products"][repo] = dict(
@@ -74,7 +75,11 @@ class Profiles(unittest.TestCase):
             for mode in ["local", "trial"]:
                 with self.subTest(repo=repo, mode=mode):
                     r = self.start(repo, mode=mode)
-                    tasks = {h: self.beat(h)["task"] for h in ["mac", "windows"]}
+                    tasks = {
+                        h: self.beat(h)["task"]
+                        for h in ["mac", "windows"]
+                        if h in spec["stages"]
+                    }
                     for h, t in tasks.items():
                         self.assertEqual((t["sha"], t["step"]), (self.sha, h))
                         self.assertEqual(t, self.beat(h)["task"])
@@ -111,7 +116,7 @@ class Profiles(unittest.TestCase):
                                     else (
                                         "-wme"
                                         if "extension" in spec["stages"]
-                                        else "-wm"
+                                        else ("-wm" if "mac" in spec["stages"] else "-w")
                                     )
                                 )
                             )
@@ -241,6 +246,8 @@ class Profiles(unittest.TestCase):
             t = self.beat(h)["task"]
             self.beat(h, dict(id=t["id"], state="infra", code=-1))
             self.assertEqual(r["steps"][h]["state"], "fallback")
+            if "mac" not in DEPLOYABLE[repo]["stages"]:
+                continue
             t = self.beat("mac")["task"]
             self.beat("mac", dict(id=t["id"], state="failed", code=1))
             advance(r, self.e.workers)

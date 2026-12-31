@@ -29,6 +29,7 @@ CLEAN_OS = {
     "perecix-safe": "credential_upgrade",
     "perecix-notes": "legacy_migration",
     "perecix-capture": "screen_install",
+    "perecix-scripts": "administrator_install",
 }
 
 

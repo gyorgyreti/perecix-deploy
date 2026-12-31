@@ -49,8 +49,8 @@ class Isolation(unittest.TestCase):
 
     @patch.object(isolation, "GUEST_PROTOCOL", 1)
     def test_receipt_requires_complete_ordered_checks_and_correct_source(self):
-        for repo in DEPLOYABLE:
-            for host in isolation.PROVIDERS:
+        for repo, suites in guest.SUITES.items():
+            for host in suites:
                 req, ok = self.data(repo, host)
                 for bad in [
                     dict(status="failed"),
@@ -144,8 +144,8 @@ class Isolation(unittest.TestCase):
             self.assertTrue(isolation.check_handoff(run, []))
 
     def test_remote_evidence(self):
-        for repo in DEPLOYABLE:
-            for host in ["windows", "mac"]:
+        for repo, suites in guest.SUITES.items():
+            for host in suites:
                 req, result = self.data(repo, host)
                 run = dict(
                     repo=repo,

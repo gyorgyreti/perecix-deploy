@@ -19,9 +19,16 @@ from .home import (
 HOSTS = ("windows", "mac")
 
 
-def profile(prefix, folder=".github/scripts", mobile=False, extras=None, capture=False):
+def profile(
+    prefix,
+    folder=".github/scripts",
+    mobile=False,
+    extras=None,
+    capture=False,
+    hosts=HOSTS,
+):
     stages = {}
-    for h in HOSTS:
+    for h in hosts:
         script = (
             "build-here-windows.sh"
             if h == "windows" and not capture
@@ -91,6 +98,8 @@ PRODUCTS = {
         mobile=True,
         extras={"mac": ["keychain-test"], "windows": ["keychain-test.exe"]},
     ),
+    # Windows only: there is no Mac version yet.
+    "perecix-scripts": profile("Perecix-Scripts", hosts=("windows",)),
     "perecix-home": dict(
         version="VERSION",
         local=True,
@@ -197,7 +206,13 @@ PRODUCTS["perecix-safe"]["stages"]["chrome"] = {
 # Registration permits planning only. Execution and repository writes require opt-in.
 DEPLOYABLE = {
     name: PRODUCTS[name]
-    for name in ("perecix-capture", "perecix-app", "perecix-notes", "perecix-safe")
+    for name in (
+        "perecix-capture",
+        "perecix-app",
+        "perecix-notes",
+        "perecix-safe",
+        "perecix-scripts",
+    )
 }
 
 
@@ -227,6 +242,8 @@ def capabilities(host):
     ):
         return caps
     caps += ["git", "build-here", "capture", "app"]
+    if win:
+        caps.append("scripts")
     if chrome_path(host).is_file():
         caps.append("extension")
         if not win:

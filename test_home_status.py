@@ -131,7 +131,7 @@ class HomeStatus(unittest.TestCase):
 
     def test_products(self):
         data = self.engine.call("snapshot", {}, True)
-        self.assertEqual(len(data["products"]), 5)
+        self.assertEqual(len(data["products"]), len(DEPLOYABLE) + 1)
         for repo, profile in DEPLOYABLE.items():
             self.assertEqual(data["profiles"][repo], profile)
             self.assertEqual(data["products"][repo], self.engine.data["products"][repo])
@@ -191,7 +191,7 @@ class HomeStatus(unittest.TestCase):
         data = self.engine.call("snapshot", {}, True)
         self.assertTrue(data["products"][HOME]["guest_ready"])
         lan = self.stream(data)
-        self.assertEqual(len(lan["profiles"]), 5)
+        self.assertEqual(len(lan["profiles"]), len(DEPLOYABLE) + 1)
         self.assertNotIn("eligible_modes", json.dumps(lan))
         self.assertEqual(lan["runs"][rid]["blocker"], run["blocker"])
         status = self.rpc("get_deploy_status", key)["result"]

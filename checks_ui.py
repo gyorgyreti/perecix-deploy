@@ -48,7 +48,7 @@ with sync_playwright() as pw:
         product = data["products"][home] = dict(p, repo=home, read_only=True)
         send()
         card = page.locator('[data-app="perecix-home"]')
-        assert page.locator(".tile").count() == 5 and card.is_visible()
+        assert page.locator(".tile").count() == 6 and card.is_visible()
         assert "Csak olvasás" in card.inner_text()
         card.click()
         assert ui_path("/apps/perecix-home") and page.url.endswith("/apps/" + home)
@@ -143,7 +143,7 @@ with sync_playwright() as pw:
 
     if "--dashboard" not in sys.argv:
         send()
-        assert page.locator(".tile").count() == 5
+        assert page.locator(".tile").count() == 6
         page.click('[data-app="perecix-capture"]')
         assert page.url.endswith("/apps/perecix-capture")
         assert "1.5.1 → 1.5.2" in page.inner_text("#target") and js("rid") == r["id"]
@@ -390,7 +390,7 @@ with sync_playwright() as pw:
     assert page.locator(".tile.running .detail small").count() == 3
     assert js(
         "Array.from(document.querySelectorAll('.tile perecix-logo'),el=>el.variant)"
-    ) == ["mark", "capture", "notes", "safe", "home"]
+    ) == ["mark", "capture", "notes", "safe", "scripts", "home"]
     assert js(
         "Array.from(document.querySelectorAll('.tile perecix-logo')).every(el=>el.shadowRoot.querySelector('svg[data-sized] path.l'))"
     )

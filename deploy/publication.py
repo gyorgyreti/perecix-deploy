@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
-from .base import OWNER, api, run
+from .base import OWNER, PRODUCTS, api, run
 from .network import transient as transient
 
 
@@ -38,7 +38,12 @@ def unpack(archive, root, digest, version, repo):
     if manifest["version"].removeprefix("v") != version:
         raise ValueError("Incorrect update version")
     prefix = f"https://github.com/{OWNER}/{repo}/releases/download/v{version}/"
-    expected = ["-setup.exe", ".app.tar.gz", ".dmg"]
+    desktop = [
+        end
+        for host, end in (("windows", "-setup.exe"), ("mac", ".app.tar.gz"))
+        if host in PRODUCTS[repo]["stages"]
+    ]
+    expected = desktop + ([".dmg"] if "mac" in PRODUCTS[repo]["stages"] else [])
     if repo.endswith(("notes", "safe")):
         expected += [".apk"]
     if repo.endswith("capture"):
@@ -54,7 +59,7 @@ def unpack(archive, root, digest, version, repo):
         if name.lower() not in files:
             raise ValueError("Missing update file")
         urls.add(name)
-    if not all(any(n.endswith(end) for n in urls) for end in expected[:2]):
+    if not all(any(n.endswith(end) for n in urls) for end in desktop):
         raise ValueError("Missing desktop platform")
     return dict(files.values())
 

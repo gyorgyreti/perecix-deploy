@@ -262,6 +262,7 @@ const apps={
  capture:['Capture','capture','40 40 120 120'],
  notes:['Notes','notes','48 44 106 110'],
  safe:['Safe','safe','48 42 114 116'],
+ scripts:['Scripts','scripts','58 42 100 116'],
  home:['Home','home','40 44 120 114']
 }
 function lockup(key,state='idle'){
@@ -543,6 +544,7 @@ function trialReason(k){
  credential_upgrade:T('Rendszerkulcstár és frissítés a korábbi Safe-ről.','OS credential store and legacy Safe upgrade.'),
  legacy_migration:T('Korábbi Post-it adatok átvétele és telepítési próba.','Legacy Post-it migration and installation trial.'),
  screen_install:T('Telepítés vagy fájltársítás, valódi képernyő és vágólap.','Installation or file association, real screen and clipboard.'),
+ administrator_install:T('Rendszergazdai telepítés, jóváhagyott script futása valódi egérrel, frissítés, eltávolítás.','Administrator installation, an approved script with a real mouse, update, removal.'),
  android_sign:T('Ellenőrzött APK aláírása védett kulccsal.','Verified APK signing with a protected key.'),
  linux_native:T('Natív Linux-tesztekhez Linux szükséges.','Native Linux tests require Linux.'),
  guest_missing:T('Nincs beállítva eldobható virtuális gép.','No disposable VM configured.'),

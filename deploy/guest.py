@@ -47,6 +47,9 @@ SUITES = {
             *SCREEN,
         ],
     },
+    "perecix-scripts": {
+        "windows": ["Install, approve and run a script, update, uninstall"],
+    },
 }
 
 

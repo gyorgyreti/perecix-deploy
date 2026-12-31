@@ -28,7 +28,7 @@ On Mac use `{"worker":"MAC_LAN_IP","listen":true,"python":"PYTHON_EXECUTABLE"}`.
 
 ## Operation
 
-The controller scans main about every two minutes. Capture, App, Notes and Safe support local Windows and Mac builds. Notes and Safe add a separate Android step. Only registered profiles in deploy/profiles.py are eligible. Extend the allowlist and fixed worker adapter for new products. No arbitrary commands are accepted from the UI, worker messages or MCP.
+The controller scans main about every two minutes. Capture, App, Notes and Safe support local Windows and Mac builds. Scripts is made for Windows only. Notes and Safe add a separate Android step. Only registered profiles in deploy/profiles.py are eligible. Extend the allowlist and fixed worker adapter for new products. No arbitrary commands are accepted from the UI, worker messages or MCP.
 
 The banner targets current main. History opens older runs, Settings chooses compatible hosts. Graph selection and viewport persist across snapshots. Timers interpolate server timestamps locally every 100 ms.
 
@@ -79,6 +79,7 @@ The controller, settings, graph and worker share a trusted registry in deploy/pr
 | App | NSIS, tests and hub.exe | DMG, archive, tests and hub | — |
 | Notes | NSIS and notes-core | DMG, archive and workspace tests | APK and emulator trials |
 | Safe | NSIS and vault-core | DMG, archive, vault-core and compiled keychain test | APK and emulator trials |
+| Scripts | NSIS, Rust and Python tests | — | — |
 
 App runs the build-here pair under .github. Notes and Safe use .github/scripts with PERECIX_PART set to windows, mac or android. The adapter always invokes these three products with --no-hand. A unique checkout and test home are used per task. The existing per-product build caches and machine lock remain. Only disposable machines may exercise credential stores and installers. Android uses a product-specific emulator directory and a separate ADB server. Only start jobs from trusted source. A separate profile is not an OS sandbox.
 
@@ -103,6 +104,7 @@ Capture tests Chrome in a temporary profile. Windows prepares the package in the
 | Capture | windows, macos | Use verified binaries for installer, real screen, clipboard and recording tests. macOS also needs LaunchServices, the signing certificate, final DMG packaging and a launch check. Sample screens and Chrome stay local. |
 | Notes | windows-trial, macos-trial | Migrate legacy Post-it data, start and check the installed application in a clean profile. |
 | Safe | windows-trial, macos-trial | Exercise the OS credential store, settings, installation and legacy upgrade. The browser bridge is tested locally. |
+| Scripts | windows-trial | Install as administrator, approve and run a script with a real mouse, update, uninstall. |
 | Notes, Safe | android-sign | Sign the verified APK with a protected key. No hosted emulator or second compilation. |
 
 Full trials do not run Release. Authorized publication uses the protected Release job to sign and verify updater files, then the Controller publishes via the Releases API. App list and mobile workflows are independent manual operations. An unavailable platform can add its missing work only. Busy workers wait, failed tests stop. The Controller checks actual job and step evidence against the local handoff before accepting Build. Inspect web or MCP `trial_routes` and Build jobs for observed locations, reasons and timings. Skipped jobs do not represent runner use.

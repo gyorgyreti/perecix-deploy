@@ -146,6 +146,34 @@ class LocalFirst(unittest.TestCase):
                         5,
                     )
 
+    def test_windows_only_archive(self):
+        repo, name = "perecix-scripts", "scripts-setup.exe"
+        url = f"https://github.com/gyorgyreti/{repo}/releases/download/v1.0.1/{name}"
+        for names, good in [([name], True), (["other.dmg"], False)]:
+            f = io.BytesIO()
+            with zipfile.ZipFile(f, "w") as z:
+                for n in names:
+                    z.writestr(n, b"fixture")
+                z.writestr(
+                    "latest.json",
+                    json.dumps(
+                        dict(
+                            version="1.0.1",
+                            platforms=dict(windows=dict(url=url, signature="fixture")),
+                        )
+                    ),
+                )
+            digest = "sha256:" + hashlib.sha256(f.getvalue()).hexdigest()
+            args = (io.BytesIO(f.getvalue()),)
+            with tempfile.TemporaryDirectory() as tmp:
+                if good:
+                    self.assertEqual(
+                        len(unpack(*args, Path(tmp), digest, "1.0.1", repo)), 2
+                    )
+                else:
+                    with self.assertRaises(ValueError):
+                        unpack(*args, Path(tmp), digest, "1.0.1", repo)
+
     def failed_publish(self):
         r = self.start("release")
         for step in r["steps"].values():
