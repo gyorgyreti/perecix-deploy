@@ -21,7 +21,7 @@ from .home import (
     WINDOWS_CHECKS,
     workshop_identity,
 )
-from .packages import digest
+from .file_digest import digest
 from .windows_smoke import IMPORTS, RUNTIME, fingerprint
 
 KINDS = {

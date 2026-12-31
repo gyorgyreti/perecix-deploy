@@ -12,7 +12,7 @@ from .home_evidence import (
     require,
     trial_origin,
 )
-from .packages import digest
+from .file_digest import digest
 
 RUNNER = "/usr/local/libexec/perecix-disposable-arm64"
 

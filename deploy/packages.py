@@ -9,13 +9,9 @@ import shutil
 
 from .base import HOME, OWNER, api, run
 from . import isolation
+from .file_digest import digest
 from .isolation import FLAGS, Unavailable, exercise, verify_receipt
 from .profiles import PRODUCTS, build_root, chrome_path, script
-
-
-def digest(file):
-    with file.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def emulator_evidence(tests):
