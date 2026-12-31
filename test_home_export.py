@@ -25,6 +25,8 @@ def archive(files):
     with tarfile.open(fileobj=out, mode="w") as tar:
         for name, data in files.items():
             item = tarfile.TarInfo(name)
+            if name.endswith("/"):
+                item.type = tarfile.DIRTYPE
             item.size = len(data)
             if name == "link":
                 item.type = tarfile.SYMTYPE
@@ -47,7 +49,7 @@ iid=os.environ["HOME_WORKSHOP_ID"]
 base=Path(__file__).parent
 if args==["image","inspect",iid]:
     print(os.environ["ROW"])
-elif args==["image","save","--platform","linux/arm64",iid]:
+elif args==["image","save",iid]:
     (base/"called").touch()
     sys.stdout.buffer.write((base/"fixture").read_bytes())
     sys.exit(int(os.environ.get("FAIL",0)))
@@ -131,6 +133,41 @@ else:
         ):
             with patch.dict(self.files, change):
                 self.reject()
+
+    def classic(self):
+        layer = "b" * 64
+        config = self.pin["id"][7:] + ".json"
+        name = layer + "/layer.tar"
+        self.row.update(Config=config, Layers=[name], RepoTags=None)
+        self.files = {
+            layer + "/": b"",
+            layer + "/VERSION": b"1.0",
+            layer + "/json": encoded(dict(id=layer, os="linux")),
+            name: self.files[self.layer],
+            config: self.files[export.BLOB + self.pin["id"][7:]],
+            "manifest.json": encoded([self.row]),
+        }
+
+    def test_classic(self):
+        self.classic()
+        self.run_export()
+        self.files["repositories"] = b"{}"
+        self.run_export()
+        layer = self.row["Layers"][0][:64]
+        for change in (
+            {"repositories": encoded({"foreign": {"latest": layer}})},
+            {layer + "/layer.tar": b"other"},
+            {layer + "/VERSION": b"2.0"},
+            {layer + "/json": encoded(dict(id=layer, parent=layer))},
+            {layer + "/json": b" " * (export.BLOCK + 1)},
+            {self.row["Config"]: self.files[self.row["Config"]] + b" "},
+            {"manifest.json": encoded([self.row, self.row])},
+            {"manifest.json": encoded([dict(self.row, RepoTags=["other:tag"])])},
+            {"a" * 64 + "/": b""},
+        ):
+            with self.subTest(key=next(iter(change))), patch.dict(self.files, change):
+                with self.assertRaises(ValueError):
+                    export.verify_archive(io.BytesIO(archive(self.files)), self.pin)
 
     def test_oci(self):
         def desc(name):

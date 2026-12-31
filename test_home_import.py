@@ -16,6 +16,8 @@ class ImportTest(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         self.root = fixture.root
+        if self._testMethodName == "test_classic_import":
+            fixture.classic()
         self.path, data = fixture.run_export()
         self.pin = data["workshop"]
         self.boot = str(uuid4())
@@ -41,7 +43,7 @@ tag=image["RepoTags"][0]
 if cmd=="container ls --all --quiet": pass
 elif cmd=="image ls --all --quiet --no-trunc":
     if state.exists() or (base/"dirty").exists(): print(iid)
-elif cmd=="image load --platform linux/arm64":
+elif cmd=="image load":
     assert sys.stdin.buffer.read()==(base/"fixture").read_bytes()
     state.touch()
 elif cmd=="image inspect "+iid:
@@ -81,6 +83,9 @@ else: sys.exit(3)
             task=self.task,
             boot=self.boot,
         )
+
+    def test_classic_import(self):
+        self.assertEqual(self.invoke()["HOME_WORKSHOP_ID"], self.pin["id"])
 
     def test_import(self):
         with patch.dict(os.environ, DOCKER_HOST="tcp://invalid"):

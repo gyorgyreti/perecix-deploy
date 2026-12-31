@@ -36,6 +36,7 @@ def parse(data):
 def members(stream):
     # Read plain tar headers directly. Reject extension records, links and hidden tails.
     files = {}
+    directories = set()
     seen = set()
     while True:
         header = stream.read(512)
@@ -43,7 +44,7 @@ def members(stream):
             check(stream.read(512) == bytes(512))
             while chunk := stream.read(BLOCK):
                 check(len(chunk) % 512 == 0 and not any(chunk))
-            return files
+            return files, directories
         check(len(header) == 512)
         item = tarfile.TarInfo.frombuf(header, "ascii", "strict")
         name = item.name
@@ -55,7 +56,8 @@ def members(stream):
         )
         seen.add(name)
         if item.isdir():
-            check(name in ("blobs", "blobs/sha256") and item.size == 0)
+            check(item.size == 0)
+            directories.add(name)
             continue
         check(item.type in (b"0", b"\0"))
         files[name] = (stream.tell(), item.size)
@@ -67,10 +69,10 @@ def verify_archive(stream, pin):
     """Accept only tagless, single-image Docker saves with raw layers."""
     check(0 < stream.seek(0, 2) <= LIMIT)
     stream.seek(0)
-    files = members(stream)
+    files, directories = members(stream)
     used = set()
 
-    def read(name, metadata=True):
+    def read(name, metadata=True, *, expected=None):
         check(name in files)
         used.add(name)
         offset, size = files[name]
@@ -89,6 +91,8 @@ def verify_archive(stream, pin):
                 digest.update(part)
         if name.startswith(BLOB):
             check(name == BLOB + digest.hexdigest())
+        if expected is not None:
+            check(digest.hexdigest() == expected)
         if metadata:
             return parse(data)
         return "sha256:" + digest.hexdigest()
@@ -101,9 +105,12 @@ def verify_archive(stream, pin):
         and row.get("RepoTags") in (None, [])
         and row.get("LayerSources") in (None, {})
     )
-    config = BLOB + pin["id"][7:]
-    check(row["Config"] == config)
-    spec = read(config)
+    check(re.fullmatch("sha256:[a-f0-9]{64}", pin["id"]))
+    sha = pin["id"][7:]
+    config = row["Config"]
+    classic = config == sha + ".json"
+    check(classic or config == BLOB + sha)
+    spec = read(config, expected=sha)
     check(len({key.casefold() for key in spec}) == len(spec))
     check(
         spec["os"] == "linux"
@@ -116,7 +123,32 @@ def verify_archive(stream, pin):
         and 0 < len(layers) <= 128
         and len(set(layers)) == len(layers)
     )
-    check(all(re.fullmatch(BLOB + "[a-f0-9]{64}", name) for name in layers))
+    if classic:
+        # Moby 20.10 uses v1 image IDs for directories, not layer digests.
+        parent = ""
+        ids = set()
+        for name in layers:
+            check(re.fullmatch("[a-f0-9]{64}/layer[.]tar", name))
+            layer = name[:64]
+            ids.add(layer)
+            legacy = read(layer + "/json")
+            check(
+                isinstance(legacy, dict)
+                and legacy.get("id") == layer
+                and legacy.get("parent", "") == parent
+            )
+            version = layer + "/VERSION"
+            check(version in files and files[version][1] == 3)
+            stream.seek(files[version][0])
+            check(stream.read(3) == b"1.0")
+            used.add(version)
+            parent = layer
+        check(directories <= ids)
+        if "repositories" in files:
+            check(read("repositories") == {})
+    else:
+        check(directories <= {"blobs", "blobs/sha256"})
+        check(all(re.fullmatch(BLOB + "[a-f0-9]{64}", name) for name in layers))
     root = spec["rootfs"]
     check(
         root["type"] == "layers"
@@ -137,7 +169,7 @@ def verify_archive(stream, pin):
         check(name in files and desc["size"] == files[name][1])
         return name
 
-    if "index.json" in files:
+    if not classic and "index.json" in files:
         check(read("oci-layout") == {"imageLayoutVersion": "1.0.0"})
         index = read("index.json")
         check(
@@ -207,7 +239,7 @@ def export_workshop(parent, *, docker, env, pin, owned=None, stop=None):
         size = 0
         with open(path, "x+b", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
             remember(path, owned, os.fstat(stream.fileno()))
-            cmd = [*docker, "image", "save", "--platform", "linux/arm64", pin["id"]]
+            cmd = [*docker, "image", "save", pin["id"]]
             with subprocess.Popen(
                 cmd,
                 env=env,

@@ -160,7 +160,7 @@ def import_workshop(receipt, *, expected_seal, run, task, boot):
         after = os.fstat(stream.fileno())
         require((before.st_ctime_ns, size) == (after.st_ctime_ns, after.st_size))
         stream.seek(0)
-        docker("image", "load", "--platform", "linux/arm64", stream=stream)
+        docker("image", "load", stream=stream)
     require(docker(*inventory) == iid.encode())
     inspect(iid, iid, (None, []))
     require(not docker(*inventory, tag))
