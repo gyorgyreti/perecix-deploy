@@ -456,16 +456,16 @@ with open(sys.argv[1], "r+") as stream:
         child.wait.side_effect = wait
         self.enterContext(patch.object(subprocess, "Popen", side_effect=start))
 
-        snapshots = 0
+        snapshots = measured = 0
 
         def execute(cmd, **opts):
-            nonlocal snapshots
+            nonlocal snapshots, measured
             if cmd[0] == "/usr/sbin/lsof":
                 self.assertEqual(cmd[-1], str(self.clone_vm / "control.sock"))
                 return subprocess.CompletedProcess(cmd, 1, b"", b"")
             self.assertEqual(cmd[:3], [binary, "exec", self.clone_vm.name])
             self.assertEqual(opts["env"], self.env)
-            self.assertLessEqual(opts["timeout"], 5)
+            self.assertLessEqual(opts["timeout"], 20)
             if fault == "timeout":
                 raise subprocess.TimeoutExpired("exec", 5)
             if "link" in cmd:
@@ -484,6 +484,7 @@ with open(sys.argv[1], "r+") as stream:
                 if (
                     fault in ("docker", "uplink", "fake", "gateway")
                     or (fault == "appears" and snapshots == 2)
+                    or (fault in ("created", "creating") and snapshots > 1)
                     or (fault == "disappears" and snapshots == 1)
                 ):
                     out = (
@@ -494,6 +495,8 @@ with open(sys.argv[1], "r+") as stream:
                         out = out.replace(b'"ifindex"', b'"master":"docker0","ifindex"')
                     if fault == "fake":
                         out = out.replace(b'"bridge"', b'"veth"')
+                    if fault == "creating" and snapshots == 2:
+                        out = out.replace(b"DOWN", b"UNKNOWN")
                 if fault == "extra":
                     out = out[:-1] + b",{}]"
             elif "route" in cmd:
@@ -513,13 +516,25 @@ with open(sys.argv[1], "r+") as stream:
                         "enp0s1",
                         "02:00:00:00:00:01",
                         "2",
-                        "docker0" if fault in ("docker", "disappears") else "-",
+                        "docker0"
+                        if fault in ("docker", "disappears")
+                        or (fault in ("created", "creating") and measured)
+                        else "-",
                     ],
                 )
                 compile(cmd[-5], "<guest>", "exec")
                 self.assertNotIn(
                     fault, ("extra", "route", "root", "gateway", "uplink", "fake")
                 )
+                measured += 1
+                if (fault in ("created", "creating") and measured == 1) or (
+                    fault == "unstable"
+                ):
+                    return subprocess.CompletedProcess(cmd, 0, b"changed\n")
+                if fault == "down" and measured == 1:
+                    return subprocess.CompletedProcess(cmd, 0, b"error-100")
+                if fault == "reply":
+                    return subprocess.CompletedProcess(cmd, 0, b"reply")
                 if fault != "missing":
                     packets.put(
                         bytes([255]) * 6
@@ -543,6 +558,8 @@ with open(sys.argv[1], "r+") as stream:
             return subprocess.CompletedProcess(cmd, 0, out)
 
         self.enterContext(patch.object(subprocess, "run", side_effect=execute))
+        self.enterContext(patch.object(mac, "SETTLE", 0))
+        self.measured = lambda: measured
         if fault == "timeout":
             self.enterContext(
                 patch.object(mac.time, "monotonic", side_effect=[0, 0, 0, 300])
@@ -591,6 +608,18 @@ with open(sys.argv[1], "r+") as stream:
     def test_bridge_appears(self):
         self.assertEqual(self.fake_boot("appears"), 0)
 
+    def test_network_settles(self):
+        for fault in ("created", "creating", "down"):
+            with self.subTest(fault=fault):
+                self.assertEqual(self.fake_boot(fault), 0)
+                self.assertEqual(self.measured(), 2)
+                self.assertEqual(os.listdir(self.home), ["vms"])
+
+    def test_network_never_settles(self):
+        self.assertEqual(self.fake_boot("unstable"), 1)
+        self.assertEqual(self.measured(), 15)
+        self.assertEqual(os.listdir(self.home), ["vms"])
+
     def test_bridge_disappears(self):
         self.assertEqual(self.fake_boot("disappears"), 0)
 
@@ -600,6 +629,7 @@ with open(sys.argv[1], "r+") as stream:
             "extra",
             "route",
             "missing",
+            "reply",
             "bad-stop",
             "name",
             "mac",
@@ -648,6 +678,50 @@ with open(sys.argv[1], "r+") as stream:
     def test_replaced(self):
         self.assertEqual(self.fake_boot("replace"), 1)
         self.assertEqual((self.clone_vm / "disk.img").read_bytes(), b"foreign")
+
+
+class ArpControl(unittest.TestCase):
+    def measure(self, names=("lo", "enp0s1"), bridge="-", sent=42, reply=TimeoutError):
+        import contextlib
+        import io
+
+        address = "02:00:00:00:00:01"
+        net = MagicMock()
+        net.iterdir.return_value = [Mock() for _ in names]
+        for item, name in zip(net.iterdir.return_value, names, strict=True):
+            item.name = name
+        folder = net.__truediv__.return_value
+        folder.iterdir.return_value = []
+        folder.__truediv__.return_value.is_symlink.return_value = False
+        folder.__truediv__.return_value.iterdir.return_value = []
+        fake = MagicMock()
+        fake.if_nametoindex.return_value = 2
+        sock = fake.socket.return_value.__enter__.return_value
+        sock.getsockname.return_value = (0, 0, 0, 0, bytes.fromhex("020000000001"))
+        sock.send.return_value = sent
+        sock.recv.side_effect = [reply]
+        out = io.StringIO()
+        with (
+            patch.dict(
+                sys.modules,
+                {"socket": fake, "pathlib": Mock(Path=Mock(return_value=net))},
+            ),
+            patch.object(sys, "argv", ["-c", "enp0s1", address, "2", bridge]),
+            contextlib.redirect_stdout(out),
+        ):
+            exec(compile(mac.ARP_CONTROL, "<guest>", "exec"), {})  # noqa: S102
+        return out.getvalue().strip(), sock.send.called
+
+    def test_words(self):
+        docker = ("lo", "enp0s1", "docker0")
+        self.assertEqual(self.measure(), ("quiet", True))
+        self.assertEqual(self.measure(docker, "docker0"), ("quiet", True))
+        # The likely boot race: nothing is sent once the interfaces differ.
+        self.assertEqual(self.measure(docker), ("changed", False))
+        self.assertEqual(self.measure(bridge="docker0"), ("changed", False))
+        self.assertEqual(self.measure(sent=1), ("error-send", True))
+        self.assertEqual(self.measure(reply=OSError(100, "")), ("error-100", True))
+        self.assertEqual(self.measure(reply=b"frame"), ("reply", True))
 
 
 class Provider(unittest.TestCase):

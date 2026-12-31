@@ -518,6 +518,8 @@ def stop_child(child, *, vm=False):
         raise Blocked("stop-unconfirmed")
 
 
+# Prints one word. "changed" and "error-*" prove nothing, so only they may be
+# measured again. A received frame is final.
 ARP_CONTROL = """
 import socket, sys
 from pathlib import Path
@@ -527,23 +529,36 @@ net = Path("/sys/class/net")
 mac = bytes.fromhex(address.replace(":", ""))
 target = bytes([192, 0, 2, 1])
 frame = bytes([255])*6 + mac + bytes.fromhex("08060001080006040001") + mac + bytes(10) + target
-with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
-    sock.bind((name, 0x0806))
-    if (socket.if_nametoindex(name) != int(index) or sock.getsockname()[4] != mac
-            or (net/name/"master").is_symlink()
-            or {p.name for p in net.iterdir()} != {"lo", name} | ({bridge} if bridge != "-" else set())
-            or (bridge != "-" and any((net/bridge/"brif").iterdir()))):
-        sys.exit(1)
-    if sock.send(frame) != len(frame):
-        sys.exit(1)
-    sock.settimeout(2)
-    try:
-        sock.recv(65536)
-    except TimeoutError:
-        print("quiet")
-    else:
-        sys.exit(1)
+
+def measure():
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
+        sock.bind((name, 0x0806))
+        if (socket.if_nametoindex(name) != int(index) or sock.getsockname()[4] != mac
+                or (net/name/"master").is_symlink()
+                or {p.name for p in net.iterdir()} != {"lo", name} | ({bridge} if bridge != "-" else set())
+                or (bridge != "-" and any((net/bridge/"brif").iterdir()))):
+            return "changed"
+        if sock.send(frame) != len(frame):
+            return "error-send"
+        sock.settimeout(2)
+        try:
+            sock.recv(65536)
+        except TimeoutError:
+            return "quiet"
+        return "reply"
+
+try:
+    print(measure())
+except OSError as exc:
+    print("error-" + str(exc.errno))
 """
+
+
+SETTLE = 2  # Seconds between two measurements of a changing guest network
+
+
+class Unsettled(Blocked):
+    """The guest network was still changing, so nothing was measured."""
 
 
 ROOT = Path("/Library/Perecix/worker")
@@ -829,7 +844,7 @@ def boot(session, env, tart, expected):
         while True:
             if child.poll() is not None:
                 raise Blocked("early-exit")
-            limit = min(5, remaining())
+            limit = min(5 if retry else 20, remaining())
             try:
                 result = subprocess.run(
                     [tart, "exec", session.name, *args],
@@ -937,7 +952,7 @@ def boot(session, env, tart, expected):
                             or docker.get("link_type") != "ether"
                             or docker.get("operstate") != "DOWN"
                         ):
-                            raise Blocked("bridge")
+                            raise Unsettled("bridge")
                         devices.remove(docker)
                         bridge = "docker0"
                     nic = devices[0]
@@ -985,29 +1000,46 @@ def boot(session, env, tart, expected):
                 if session.probe:
                     phase = "share"
                     session.probe.verify(agent, root)
-                phase = "network"
                 print("Hálózat és ARP / Network and ARP", flush=True)
-                adapter = network()
-                phase = "arp"
-                before = sink.requests
-                report = agent(
-                    *root,
-                    "/usr/bin/python3",
-                    "-I",
-                    "-B",
-                    "-S",
-                    "-c",
-                    ARP_CONTROL,
-                    *adapter,
-                )
-                if report != b"quiet" or sink.requests != before + 1:
-                    raise Blocked("arp-control")
-                phase = "network-recheck"
-                current = network(adapter)
-                # Both snapshots validate the optional idle docker0 independently.
-                for i, field in enumerate(("name", "mac", "ifindex")):
-                    if current[i] != adapter[i]:
-                        raise Blocked(f"guest-changed-{field}")
+
+                def isolated():
+                    nonlocal phase
+                    phase = "network"
+                    adapter = network()
+                    phase = "arp"
+                    before = sink.requests
+                    report = agent(
+                        *root,
+                        "/usr/bin/python3",
+                        "-I",
+                        "-B",
+                        "-S",
+                        "-c",
+                        ARP_CONTROL,
+                        *adapter,
+                    ).decode("ascii", "replace")
+                    if re.fullmatch("changed|error-[a-z0-9]{1,8}", report):
+                        raise Unsettled(f"arp-{report}")
+                    if report != "quiet" or sink.requests != before + 1:
+                        raise Blocked("arp-control")
+                    phase = "network-recheck"
+                    current = network(adapter)
+                    # Both snapshots validate the optional idle docker0 independently.
+                    for i, field in enumerate(("name", "mac", "ifindex")):
+                        if current[i] != adapter[i]:
+                            raise Blocked(f"guest-changed-{field}")
+
+                # Docker may still be creating its idle bridge during boot.
+                # Success always takes one complete, undisturbed measurement.
+                for left in reversed(range(15)):
+                    try:
+                        isolated()
+                        break
+                    except Unsettled as exc:
+                        if not left:
+                            raise
+                        print(f"Újramérés / Measuring again ({exc})", flush=True)
+                        time.sleep(min(SETTLE, remaining()))
                 phase = "boot-id-recheck"
                 if agent(*read_id) != token:
                     raise Blocked("guest-changed-boot-id")
