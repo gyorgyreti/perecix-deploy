@@ -66,7 +66,7 @@ class Rehearsal(unittest.TestCase):
 
     def test_checks_name_their_failure(self):
         env = dict(os.environ, HOME_WORKSHOP_ID="x", PATH="")
-        code = rehearsal.CHECKS.replace(b"'modprobe'", b"sys.executable, '-c', '1'")
+        code = rehearsal.CHECKS.replace(b"'/usr/sbin/modprobe'", b"sys.executable, '-c', '1'")
         code = code.replace(b"'docker'", b"sys.executable, '-c', 'raise SystemExit(3)'")
         result = subprocess.run(
             [sys.executable, "-c", code], env=env, capture_output=True, check=False

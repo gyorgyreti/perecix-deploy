@@ -33,7 +33,7 @@ def run(name, *command):
 
 lib = '/host/usr/lib/aarch64-linux-gnu'
 passed = [
-    run('modules', 'modprobe', '-a', 'loop', 'dm_mod', 'dm_snapshot'),
+    run('modules', '/usr/sbin/modprobe', '-a', 'loop', 'dm_mod', 'dm_snapshot'),
     run('container', 'docker', '--host', 'unix:///var/run/docker.sock', 'run', '--rm',
         '--pull=never', '--network', 'none', '--privileged', '--cgroupns', 'private',
         '-v', '/:/host:ro', os.environ['HOME_WORKSHOP_ID'],
