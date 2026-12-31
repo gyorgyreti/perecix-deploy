@@ -82,7 +82,7 @@ Teljes próbában nincs Release. Jóváhagyott kiadáskor a védett Release fela
 
 ## Mobilnézet csak megfigyelésre
 
-Megbízható helyi hálózaton a vezérlő gépén indítsd a `python -m deploy.monitor CÍM/PREFIX` paranccsal, a gép privát IPv4-címével és az alhálózat előtaghosszával. Telefonon ugyanazon az alhálózaton nyisd meg a `http://CÍM:14640/` címet. Leállítás Ctrl+C-vel. A gép újraindítása után kézzel indítsd újra. Ugyanaz a felület, közvetlen aloldalak és böngészőelőzmények működnek titkosítatlan HTTP-n. Az alhálózaton bárki láthatja az élő SSE-állapotot, az előzményeket, a feladatneveket, a verziókat, az ágakat és a gépválasztást. A Naplók fül a próbálkozások összegzését mutatja. A nyers napló és a vezérlés a PC-n marad. Ne állíts be porttovábbítást.
+Megbízható helyi hálózaton a vezérlő gépén indítsd a `python -m deploy.monitor CÍM/PREFIX` paranccsal, a gép privát IPv4-címével és az alhálózat előtaghosszával. Telefonon ugyanazon az alhálózaton nyisd meg a `http://CÍM:14640/` címet. Leállítás Ctrl+C-vel. A gép újraindítása és minden Deploy-frissítés után kézzel indítsd újra, mert az oldalt és a terméklistát csak induláskor tölti be. A `python.exe`-t használd: a `pythonw.exe`-t a tűzfal letilthatja. Ugyanaz a felület, közvetlen aloldalak és böngészőelőzmények működnek titkosítatlan HTTP-n. Az alhálózaton bárki láthatja az élő SSE-állapotot, az előzményeket, a feladatneveket, a verziókat, az ágakat és a gépválasztást. A Naplók fül a próbálkozások összegzését mutatja. A nyers napló és a vezérlés a PC-n marad. Ne állíts be porttovábbítást.
 
 ## Home a Deployban
 

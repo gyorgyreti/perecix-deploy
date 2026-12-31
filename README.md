@@ -117,7 +117,7 @@ Full trials do not run Release. Authorized publication uses the protected Releas
 
 ## Read-only phone view
 
-On a trusted LAN run `python -m deploy.monitor ADDRESS/PREFIX` on the controller using its private IPv4 address and subnet prefix. Open `http://ADDRESS:14640/` on the same subnet. Stop with Ctrl+C. Restart manually after reboot. The same dashboard, deep links and browser history work over unencrypted HTTP. Anyone on the subnet can see live SSE status, run history, job names, versions, branches and host preferences. Logs show attempt summaries only. Raw logs and controller actions stay on the PC. Do not forward the port.
+On a trusted LAN run `python -m deploy.monitor ADDRESS/PREFIX` on the controller using its private IPv4 address and subnet prefix. Open `http://ADDRESS:14640/` on the same subnet. Stop with Ctrl+C. Restart manually after reboot and after each Deploy update, because it loads the page and the product list only at startup. Use `python.exe`: the firewall may block `pythonw.exe`. The same dashboard, deep links and browser history work over unencrypted HTTP. Anyone on the subnet can see live SSE status, run history, job names, versions, branches and host preferences. Logs show attempt summaries only. Raw logs and controller actions stay on the PC. Do not forward the port.
 
 ## Home in Deploy
 
