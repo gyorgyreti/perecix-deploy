@@ -13,20 +13,20 @@ import zlib
 from pathlib import Path
 from uuid import UUID
 
-REVISION = "7017d204ac16fccefb97feabcbaaf9da5f246827"
-PACKAGE = "cf9194259dcc753a03702534d540bd6b3c0ef1161ea5a435728c109307e88806"
+REVISION = "59b91859315c1871e25351cafe00942e9a96cd33"
+PACKAGE = "8fc20c24f504fd353dd3cb938bde1a7d98fc66818c0ff3ee9625e6b54a0bd983"
 MANIFEST = {
     "__init__.py": "f0be4bfce9a67c9f84baa67661bb8c05da9a860df8dcbe1ad619beb921395318",
     "file_digest.py": "13b12fdcf81414a2ef3a6bc2f4e31e1b56a73d60607245d4f553748491806043",
-    "home.py": "4280d14a9356a4ff1a61dfad46b9aea426767e721d25bd14808c619c98bda4f3",
+    "home.py": "afd80abf49742198c3c87c1a57aa268e54ccfcdabdb3b66109259b24e1e50a35",
     "home_evidence.py": "bb0e536241158a91c39d965bf5909e14c0a777056cd94b54f054187295feb082",
-    "home_export.py": "20c69bc2eba8dbb54accd0dbe89ab179675b6ebf7a065fd989db6d2ac5977c88",
+    "home_export.py": "a340a2d277c906abc48069ba860a2d7d40cb8ef5ca70728a23868906c5383a4c",
     "home_guest.py": "a9144a96a3f8fe7cce4e77f51e3dbdc752cefcfcc3a59c619b62651d6f5b240c",
-    "home_import.py": "a67b925a41bc7fbd8cbed55e7b3eb3d253f44ae41197eb1b427659a84a93ce67",
+    "home_import.py": "c9b8b47d55f99979cfd93cdd0852838fa9c5d92b2a11f82a9e7aba81183fde69",
     "home_linux.py": "9c8a5635db866e4549eed921416817e0acfb0b0bdecd925e6da6762bd7d15f9a",
     "home_receive.py": "f30ee980e083f438dd5aa397185485834bb95607c1901166b0d761acb84d8c64",
     "home_stage_paths.py": "436296f72b90b0b01e1ee82b112860352363164dbf79e1cea5e84fee6b90b5ac",
-    "home_trial_stage.py": "4592d080d0252adf0836517959cf60c653f5f202edddaffebb8fec4cc2c3aa12",
+    "home_trial_stage.py": "5271c5b62e9378d382c2b2bcceb3f05adc87a78bc4f36a5096cb6c92b03668c7",
     "home_vm.py": "d70a6561c0f9eef7bbb9cddfe9ccca094beaf33b1e5782b974a9afac37142830",
     "windows_smoke.py": "375cfe9047535aad4652ed9323817c119ba6222a4d3907d4126949ddd6603710",
 }

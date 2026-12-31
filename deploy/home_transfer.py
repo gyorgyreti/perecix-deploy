@@ -6,7 +6,7 @@ import zlib
 from . import home_bootstrap as guest
 from .home_receive import validate
 
-BOOTSTRAP = "86d030f5c7583dccaff2df39a390eccf76db9680b22d2f2f20a84933d06299bc"
+BOOTSTRAP = "12f7581792d477eb897a3219d95e40c56069c0db3cfa39fc370c26b896a9bab7"
 COMMAND = ("/usr/bin/sudo", "-n", "--", "/usr/bin/python3", "-I", "-B", "-c")
 
 
