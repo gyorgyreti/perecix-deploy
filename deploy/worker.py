@@ -172,8 +172,46 @@ def execute(task, host, stop, report):
                         "log": str(error),
                     }
                 return checkout_job(task, host, stop, report, env, runner)
-            return checkout_job(task, host, stop, report, env)
+            result = None
+            try:
+                result = checkout_job(task, host, stop, report, env)
+                return result
+            finally:
+                discard_home(task, env, result)
     return checkout_job(task, host, stop, report)
+
+
+def discard_home(task, env, result):
+    """Drop what a finished Home step leaves behind. Its outputs are in home-cache."""
+    folder = HOME / "work" / task["id"]
+    if os.name == "nt":
+        # Git marks its objects read-only, which would stop the removal.
+        for path in folder.glob(".git/objects/**/*"):
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+    shutil.rmtree(folder, ignore_errors=True)
+    tag = env.get("PERECIX_BOOT_TAG", "")
+    if (
+        task["step"] == "build"
+        and result
+        and result["state"] == "success"
+        and re.fullmatch(":deploy-[a-f0-9]{32}", tag)
+        and (docker := shutil.which("docker"))
+    ):
+        # Only the payload and the image steps of this run share this volume.
+        try:
+            subprocess.run(
+                [docker, "volume", "rm", "perecix-boot-work" + tag.replace(":", "-")],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def checkout_job(task, host, stop, report, home_env=None, runner=None):

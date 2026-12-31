@@ -323,6 +323,39 @@ class HomeWorker(unittest.TestCase):
             self.assertEqual(self.job()["state"], "success")
         self.assertFalse(Path(self.invoke.call_args.args[2]["HOME"]).exists())
 
+    def test_discard(self):
+        other = self.root / "work" / ("f" * 32)
+        other.mkdir(parents=True)
+        for reply in (None, {"state": "failed", "code": 9}):
+            self.invoke.return_value = reply
+            self.job()
+            self.invoke.assert_called()
+            self.assertEqual(list((self.root / "work").iterdir()), [other])
+
+        tag = ":deploy-" + "a" * 32
+        passed = {"state": "success"}
+        with (
+            patch.object(worker.shutil, "which", return_value="docker"),
+            patch.object(worker.subprocess, "run") as docker,
+        ):
+            for step, used, result in (
+                ("build", tag, {"state": "failed"}),
+                ("build", tag, None),
+                ("arm64", tag, passed),
+                ("build", ":latest", passed),
+            ):
+                task = {"id": "e" * 32, "step": step}
+                worker.discard_home(task, {"PERECIX_BOOT_TAG": used}, result)
+            docker.assert_not_called()
+            task = {"id": "e" * 32, "step": "build"}
+            docker.side_effect = subprocess.TimeoutExpired("docker", 60)
+            worker.discard_home(task, {"PERECIX_BOOT_TAG": tag}, passed)
+            self.assertEqual(
+                docker.call_args.args[0],
+                ["docker", "volume", "rm", "perecix-boot-work-deploy-" + "a" * 32],
+            )
+        self.assertTrue(other.is_dir())
+
     def test_failed_lines_end_the_log(self):
         code = (
             "print('[1s] FAILED the lamp'); print('failed quietly')\n"
@@ -586,6 +619,8 @@ def verify_outputs(folder, *args, **kwargs):
                 self.assertEqual(env["PERECIX_BOOT_TAG"], evidence["PERECIX_BOOT_TAG"])
                 names = ["data/boot/perecix-home.img"]
             else:
+                if command[-1] == "--isolated":
+                    self.assertEqual((path / asset).read_bytes(), b"bundle")
                 return
             for name in names:
                 target = path / name
@@ -768,9 +803,6 @@ def verify_outputs(folder, *args, **kwargs):
                 ["tests/e2e_devtool.py", "--headless", "--isolated"],
             ],
         )
-        self.assertEqual(
-            (self.invoke.call_args.args[1] / asset).read_bytes(), b"bundle"
-        )
         engine.heartbeat("mac", dict(msg, result=dict(result, id=gui["id"])))
         self.assertNotIn("task", engine.heartbeat("mac", msg))
 
@@ -794,6 +826,8 @@ def verify_outputs(folder, *args, **kwargs):
                 "deploy.tart_mac.run_update",
                 return_value={"status": "passed", "retry": False},
             ) as provider,
+            # The checkout is used again below.
+            patch.object(worker, "discard_home"),
         ):
             with patch.object(self, "image_id", "sha256:" + "f" * 64):
                 stale = self.job("mac", **dict(update, id="f" * 32))

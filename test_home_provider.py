@@ -70,6 +70,8 @@ class Provider(unittest.TestCase):
             patch.object(worker, "HOME", trial.home),
             patch.object(worker, "run", local),
             patch.object(worker, "invoke", return_value=None) as invoke,
+            # The checkout is used again below.
+            patch.object(worker, "discard_home") as discard,
             patch.object(home, "home_tools", return_value=(["python"], "npm")),
             patch.object(home, "arm_docker", return_value="docker"),
             patch.object(
@@ -86,6 +88,7 @@ class Provider(unittest.TestCase):
             result = worker.execute(task, "mac", threading.Event(), Mock())
             self.assertTrue(home_evidence.valid_result(task, result), result)
             vm.assert_called_once()
+            discard.assert_called_once()
             self.assertEqual(invoke.call_count, 3)
             self.assertFalse(list(trial.home.glob(".trial-*")))
             self.assertEqual(list(storage.home.iterdir()), [storage.home / "vms"])
