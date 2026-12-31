@@ -1,11 +1,14 @@
 """Fixed Home checks in a disposable user profile and virtual environment."""
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
+from subprocess import check_output as inspect_output
 
 
 def home_environment(root):
@@ -182,6 +185,72 @@ def arm_docker(env):
     return None
 
 
+WORKSHOP = "perecix-boot/workshop"
+
+
+def workshop_identity(tag, image_id):
+    if not re.fullmatch(":deploy-[a-f0-9]{32}", tag) or not re.fullmatch(
+        "sha256:[a-f0-9]{64}", image_id
+    ):
+        raise ValueError("Invalid workshop identity")
+    return {
+        "id": image_id,
+        "tag": WORKSHOP + tag,
+        "os": "linux",
+        "architecture": "arm64",
+    }
+
+
+def invalid_number(value):
+    raise ValueError("Invalid Docker number")
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate Docker field")
+    return result
+
+
+def matches_workshop(docker, env, image_id):
+    try:
+        pin = workshop_identity(env["PERECIX_BOOT_TAG"], image_id)
+        raw = inspect_output(
+            [docker, "image", "inspect", pin["tag"]],
+            env=env,
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+        )
+        if len(raw) > 1024 * 1024:
+            return False
+        rows = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_fields,
+            parse_constant=invalid_number,
+        )
+        if not isinstance(rows, list) or len(rows) != 1:
+            return False
+        item = rows[0]
+        tags = item["RepoTags"]
+        return (
+            item["Id"] == pin["id"]
+            and item["Os"] == pin["os"]
+            and item["Architecture"] == pin["architecture"]
+            and isinstance(tags, list)
+            and all(isinstance(t, str) for t in tags)
+            and tags.count(pin["tag"]) == 1
+        )
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RecursionError,
+    ):
+        return False
+
+
 def pi_commands(path, env, launcher):
     # The verified web handoff must populate this fresh checkout first.
     if not all(
@@ -193,13 +262,22 @@ def pi_commands(path, env, launcher):
         return None
     tag = ":deploy-" + uuid.uuid4().hex
     env["PERECIX_BOOT_TAG"] = tag
-    image = "perecix-boot/workshop" + tag
+    image = WORKSHOP + tag
     return [
-        [docker, "build", "-t", image, "boot/docker"],
+        [
+            docker,
+            "build",
+            "-t",
+            image,
+            "--iidfile",
+            str(Path(env["HOME"]) / "workshop.iid"),
+            "boot/docker",
+        ],
         [
             docker,
             "run",
             "--rm",
+            "--pull=never",
             "--network",
             "none",
             "--read-only",
@@ -231,6 +309,11 @@ def execute_home(step, host, path, env, stop, report, invoke):
             state="infra", not_started=True, code=-1, log="Home tools unavailable"
         )
     launcher, npm = tools
+    failure = {"state": "failed", "code": 1, "log": "Invalid Home workshop"}
+    if step in ("build", "update"):
+        docker = arm_docker(env)
+        if not docker or not matches_workshop(docker, env, env.get("HOME_WORKSHOP_ID")):
+            return failure
     if step == "native":
         env.update(
             PIP_NO_INDEX="1",
@@ -251,13 +334,6 @@ def execute_home(step, host, path, env, stop, report, invoke):
         commands, python = prepare(False, env, launcher)
         commands.extend(trial_commands(step, python, env, npm))
     elif step == "build":
-        if not arm_docker(env):
-            return {
-                "state": "infra",
-                "not_started": True,
-                "code": -1,
-                "log": "Missing ARM64 Docker",
-            }
         commands, python = prepare(False, env, launcher)
         commands.extend(
             [python, "devtool/python/build_runtime.py", "--platform", target]
@@ -283,9 +359,32 @@ def execute_home(step, host, path, env, stop, report, invoke):
     for command in commands:
         if stop.is_set():
             return dict(state="cancelled")
+        if (
+            step in ("arm64", "build", "update")
+            and command is commands[-1]
+            and not matches_workshop(docker, env, env["HOME_WORKSHOP_ID"])
+        ):
+            return failure
         result = invoke(command, path, env, stop, report)
         if result:
             return result
+        if step == "arm64" and command is commands[0]:
+            docker = command[0]
+            try:
+                with (Path(env["HOME"]) / "workshop.iid").open("rb") as stream:
+                    image_id = stream.read(73).decode("ascii").removesuffix("\n")
+            except (OSError, UnicodeError):
+                return failure
+            if not matches_workshop(docker, env, image_id):
+                return failure
+            env["HOME_WORKSHOP_ID"] = image_id
+            # Probe the immutable image even if the tag moves before docker run.
+            probe = commands[1]
+            probe[probe.index(WORKSHOP + env["PERECIX_BOOT_TAG"])] = image_id
+    if step in ("arm64", "build", "update") and not matches_workshop(
+        docker, env, env["HOME_WORKSHOP_ID"]
+    ):
+        return failure
     if step == "arm64" and not all(
         (path / name).is_file() and (path / name).stat().st_size for name in PI_OUTPUTS
     ):

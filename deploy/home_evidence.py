@@ -13,12 +13,13 @@ from .home import (
     BUILD_PARTS,
     FULL,
     IMAGE,
-    PYTHONS,
-    QUICK,
     MIGRATIONS,
     PI_OUTPUTS,
+    PYTHONS,
+    QUICK,
     WEB_INPUTS,
     WINDOWS_CHECKS,
+    workshop_identity,
 )
 from .packages import digest
 from .windows_smoke import IMPORTS, RUNTIME, fingerprint
@@ -84,6 +85,7 @@ def build_origin(task, files):
     require(all(files[name] == payload["files"][name] for name in PI_OUTPUTS))
     return {
         "image_requires_packaging": files[IMAGE]["size"] >= 2**31,
+        "workshop": payload["workshop"],
         "payload_id": task["payload_id"],
         "payload_manifest_sha256": payload["manifest_sha256"],
         "PERECIX_BOOT_TAG": payload["PERECIX_BOOT_TAG"],
@@ -173,6 +175,7 @@ def prepare_trial(home, task, path, env, runner):
             HOME_VM=runner,
             HOME_INPUTS=str(cache / "data/boot"),
             HOME_TRIAL=task["id"],
+            HOME_WORKSHOP_ID=task["build"]["workshop"]["id"],
             PERECIX_BOOT_TAG=task["build"]["PERECIX_BOOT_TAG"],
         )
 
@@ -232,7 +235,7 @@ def validate(task, evidence):
             web = task["web"]
             validate(dict(task, step="mac", id=task["web_id"]), web)
             tag = evidence["PERECIX_BOOT_TAG"]
-            require(re.fullmatch(":deploy-[a-f0-9]{32}", tag))
+            body["workshop"] = workshop_identity(tag, evidence["workshop"]["id"])
             body.update(
                 PERECIX_BOOT_TAG=tag,
                 web_id=task["web_id"],
@@ -336,11 +339,15 @@ def record(home, task, path, env, *, runtime=None):
         names = BUILD_FILES
         verify_checkout(path, task["web"])
         verify_checkout(path, task["payload"])
+        require(env["HOME_WORKSHOP_ID"] == task["payload"]["workshop"]["id"])
         require(env["PERECIX_BOOT_TAG"] == task["payload"]["PERECIX_BOOT_TAG"])
     else:
         web = task["web"]
         verify_checkout(path, web)
         body.update(
+            workshop=workshop_identity(
+                env["PERECIX_BOOT_TAG"], env["HOME_WORKSHOP_ID"]
+            ),
             PERECIX_BOOT_TAG=env["PERECIX_BOOT_TAG"],
             web_id=task["web_id"],
             web_manifest_sha256=web["manifest_sha256"],

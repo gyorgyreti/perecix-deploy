@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -365,9 +366,57 @@ class HomeWorker(unittest.TestCase):
                 )
                 self.assertEqual(probe.call_args.args[0][:2], ["docker", "info"])
 
+    image_id = "sha256:" + "b" * 64
+
+    def inspect_image(self, args, *, env, timeout, stderr):
+        tag = "perecix-boot/workshop" + env["PERECIX_BOOT_TAG"]
+        self.assertEqual(args, ["docker", "image", "inspect", tag])
+        return json.dumps(
+            [dict(Id=self.image_id, Os="linux", Architecture="arm64", RepoTags=[tag])]
+        ).encode()
+
+    def write_iid(self, command):
+        if command[:2] == ["docker", "build"]:
+            Path(command[5]).write_text(self.image_id)
+
+    def test_workshop_output(self):
+        from deploy.home import matches_workshop
+
+        env = {"PERECIX_BOOT_TAG": ":deploy-" + "a" * 32}
+        tag = "perecix-boot/workshop" + env["PERECIX_BOOT_TAG"]
+        row = dict(Id=self.image_id, Os="linux", Architecture="arm64", RepoTags=[tag])
+        with patch("deploy.home.inspect_output") as inspect:
+            for change in (
+                dict(Id=None),
+                dict(Id="sha256:" + "c" * 64),
+                dict(Os="windows"),
+                dict(Architecture="amd64"),
+                dict(RepoTags=[tag + "x"]),
+                dict(RepoTags=tag),
+            ):
+                inspect.return_value = json.dumps([row | change]).encode()
+                self.assertFalse(matches_workshop("docker", env, self.image_id))
+            for raw in (
+                b"secret",
+                b"[]",
+                b"[{}]",
+                b"\xff",
+                json.dumps([row, row]).encode(),
+                json.dumps([row]).replace('{"Id"', '{"Id":"bad","Id"').encode(),
+            ):
+                inspect.return_value = raw
+                self.assertFalse(matches_workshop("docker", env, self.image_id))
+            inspect.side_effect = subprocess.TimeoutExpired("docker", 10)
+            self.assertFalse(matches_workshop("docker", env, self.image_id))
+
     @patch("deploy.home.arm_docker", return_value="docker")
     def test_pi(self, docker):
+        inspect = self.enterContext(
+            patch("deploy.home.inspect_output", side_effect=self.inspect_image)
+        )
+
         def simulate(command, path, env, stop, report):
+            self.write_iid(command)
             if command[-1] == "payload":
                 for name in PI_OUTPUTS:
                     target = path / name
@@ -394,12 +443,34 @@ class HomeWorker(unittest.TestCase):
             tags.add(tag)
             self.assertEqual(
                 build,
-                ["docker", "build", "-t", "perecix-boot/workshop" + tag, "boot/docker"],
+                [
+                    "docker",
+                    "build",
+                    "-t",
+                    "perecix-boot/workshop" + tag,
+                    "--iidfile",
+                    str(Path(self.invoke.call_args.args[2]["HOME"]) / "workshop.iid"),
+                    "boot/docker",
+                ],
             )
-            self.assertIn(build[3], probe)
+            self.assertIn(self.image_id, probe)
+            self.assertIn("--pull=never", probe)
             self.assertIn("aarch64", probe[-1])
             self.assertEqual(payload, ["python", "-m", "tools.boot_env", "payload"])
         self.assertEqual(len(tags), 2)
+        with patch.object(self, "write_iid"):
+            self.invoke.reset_mock()
+            self.assertEqual(
+                self.job("mac", step="arm64", id="d" * 32)["state"], "failed"
+            )
+            self.invoke.assert_called_once()
+        inspect.side_effect = None
+        inspect.return_value = b"secret"
+        self.invoke.reset_mock()
+        failed = self.job("mac", step="arm64", id="c" * 32)
+        self.assertEqual(failed["state"], "failed")
+        self.assertNotIn("secret", str(failed))
+        self.invoke.assert_called_once()
         docker.return_value = None
         self.invoke.reset_mock()
         self.assertEqual(self.job("mac", step="arm64", id="e" * 32)["state"], "infra")
@@ -407,6 +478,9 @@ class HomeWorker(unittest.TestCase):
 
     @patch("deploy.home.arm_docker", return_value="docker")
     def test_controller_handoff(self, docker):
+        self.enterContext(
+            patch("deploy.home.inspect_output", side_effect=self.inspect_image)
+        )
         import json
         from copy import deepcopy
 
@@ -469,6 +543,7 @@ def verify_outputs(folder, *args, **kwargs):
         asset = "edge/frontend/dist/assets/main.js"
 
         def simulate(command, path, env, stop, report):
+            self.write_iid(command)
             if command[-1] == "build":
                 names = (*WEB_INPUTS, asset)
             elif command[-1] == "payload":
@@ -539,6 +614,9 @@ def verify_outputs(folder, *args, **kwargs):
         body = dict(evidence)
         del body["manifest_sha256"]
         for change in (
+            {"workshop": {}},
+            {"workshop": dict(body["workshop"], id="sha256:" + "a" * 63)},
+            {"workshop": dict(body["workshop"], architecture="amd64")},
             {"PERECIX_BOOT_TAG": ":latest"},
             {"web_id": "f" * 32},
             {"files": {PI_OUTPUTS[0]: body["files"][PI_OUTPUTS[0]]}},
@@ -568,6 +646,11 @@ def verify_outputs(folder, *args, **kwargs):
         with self.assertRaises(ValueError):
             self.job("mac", **dict(build, id="d" * 32, payload=wrong_tag))
         self.invoke.assert_not_called()
+        with patch("deploy.home.inspect_output", return_value=b"[]"):
+            self.assertEqual(
+                self.job("mac", **dict(build, id="c" * 32))["state"], "failed"
+            )
+            self.invoke.assert_not_called()
         result = self.job("mac", **build)
         commands = [c.args[0] for c in self.invoke.call_args_list]
         self.assertEqual(
@@ -593,6 +676,7 @@ def verify_outputs(folder, *args, **kwargs):
         unsigned = dict(proof)
         del unsigned["manifest_sha256"]
         for change in (
+            {"workshop": dict(proof["workshop"], id="sha256:" + "c" * 64)},
             {"packages": {}},
             {"payload_id": "a" * 32},
             {"kind": "signed"},
@@ -683,6 +767,10 @@ def verify_outputs(folder, *args, **kwargs):
             self.assertEqual(self.job("mac", **update)["state"], "infra")
         self.invoke.reset_mock()
         with patch("deploy.worker.trial_runner", return_value=RUNNER):
+            with patch.object(self, "image_id", "sha256:" + "f" * 64):
+                stale = self.job("mac", **dict(update, id="f" * 32))
+                self.assertEqual(stale["state"], "failed")
+                self.invoke.assert_not_called()
             result = self.job("mac", **update)
         self.assertTrue(valid_result(update, result))
         command, checkout, env, *_ = self.invoke.call_args.args

@@ -58,7 +58,10 @@ class Handoff(unittest.TestCase):
                     self.home,
                     task,
                     f.root,
-                    {"PERECIX_BOOT_TAG": ":deploy-" + "1" * 32},
+                    {
+                        "HOME_WORKSHOP_ID": "sha256:" + "1" * 64,
+                        "PERECIX_BOOT_TAG": ":deploy-" + "1" * 32,
+                    },
                 )
             else:
                 files = f.manifest["files"]

@@ -368,6 +368,9 @@ class Source(unittest.TestCase):
             body = dict(ev.identity(task), files=files)
             if stage == "arm64":
                 body.update(
+                    workshop=ev.workshop_identity(
+                        ":deploy-" + task["id"], "sha256:" + "1" * 64
+                    ),
                     PERECIX_BOOT_TAG=":deploy-" + task["id"],
                     web_id=task["web_id"],
                     web_manifest_sha256=task["web"]["manifest_sha256"],
