@@ -80,6 +80,21 @@ def invoke(command, path, env, stop, report):
             return dict(state="failed", code=proc.returncode)
 
 
+def counted(call):
+    """Tell the controller how many of the fixed commands are done."""
+    done = 0
+
+    def wrapped(command, path, env, stop, report):
+        nonlocal done
+        result = call(command, path, env, stop, report)
+        if not result:
+            done += 1
+            report(f"PROGRESS commands {done}")
+        return result
+
+    return wrapped
+
+
 def validate_publication(task, host):
     from . import home_stage, home_upload
 
@@ -295,7 +310,14 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
 
             update = Assignment(HOME, task, path, home_env, stop, report)
         result = execute_home(
-            task["step"], host, path, home_env, stop, report, invoke, update=update
+            task["step"],
+            host,
+            path,
+            home_env,
+            stop,
+            report,
+            counted(invoke),
+            update=update,
         )
         if update is not None and stop.is_set():
             return {"state": "cancelled"}

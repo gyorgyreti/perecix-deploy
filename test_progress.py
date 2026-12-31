@@ -1,6 +1,7 @@
 import unittest
 
 from deploy import progress
+from deploy.worker import counted
 
 
 def run(parts, end, state="success", repo="perecix-safe"):
@@ -57,6 +58,15 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(
             progress.from_jobs(jobs), {"done": 3, "total": 5, "percent": 60}
         )
+
+    def test_fixed_commands(self):
+        results = iter([None, None, {"state": "failed"}])
+        call = counted(lambda *args: next(results))
+        lines = []
+        for _ in range(3):
+            last = call([], None, {}, None, lines.append)
+        self.assertEqual(lines, ["PROGRESS commands 1", "PROGRESS commands 2"])
+        self.assertEqual(last, {"state": "failed"})
 
 
 if __name__ == "__main__":
