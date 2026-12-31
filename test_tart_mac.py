@@ -11,6 +11,44 @@ from deploy import tart_mac as mac
 
 
 class Entry(unittest.TestCase):
+    def test_guest_control(self):
+        def run_guest():
+            exec(mac.ARP_CONTROL, {})  # noqa: S102 - fixed guest source with mocked sockets
+
+        address = "02:00:00:00:00:01"
+        with (
+            patch.object(sys, "argv", ["-c", "eth0", address, "2", "docker0"]),
+            patch("pathlib.Path") as path,
+            patch("socket.AF_PACKET", 17, create=True),
+            patch("socket.if_nametoindex", return_value=2, create=True),
+            patch("socket.socket") as factory,
+        ):
+            net = path.return_value
+            net.iterdir.return_value = [Path(n) for n in ("lo", "eth0", "docker0")]
+            leaf = net.__truediv__.return_value.__truediv__.return_value
+            leaf.is_symlink.return_value = False
+            leaf.iterdir.return_value = ["eth0"]
+            sock = factory.return_value.__enter__.return_value
+            sock.getsockname.return_value = (None,) * 4 + (
+                bytes.fromhex(address.replace(":", "")),
+            )
+            sock.send.return_value = 42
+            with self.assertRaises(SystemExit):
+                run_guest()
+            sock.send.assert_not_called()
+            leaf.iterdir.return_value = []
+            sock.recv.side_effect = TimeoutError
+            run_guest()
+            sock.bind.assert_called_with(("eth0", 0x0806))
+            sock.send.assert_called_once_with(
+                bytes.fromhex(
+                    "ffffffffffff 020000000001 08060001080006040001 020000000001 00000000 000000000000 c0000201"
+                )
+            )
+            sock.recv.side_effect = None
+            with self.assertRaises(SystemExit):
+                run_guest()
+
     def test_platform_stop(self):
         with (
             patch.object(sys, "platform", "win32"),
@@ -331,31 +369,62 @@ with open(sys.argv[1], "r+") as stream:
         self.enterContext(patch.object(subprocess, "Popen", side_effect=start))
 
         def execute(cmd, **opts):
-            self.assertEqual(cmd[:4], [binary, "exec", self.clone_vm.name, "--"])
+            self.assertEqual(cmd[:3], [binary, "exec", self.clone_vm.name])
             self.assertEqual(opts["env"], self.env)
             self.assertLessEqual(opts["timeout"], 5)
             if fault == "timeout":
                 raise subprocess.TimeoutExpired("exec", 5)
             if "link" in cmd:
-                out = b'[{"ifname":"lo","link_type":"loopback"},{"ifname":"enp0s1","link_type":"ether","address":"02:00:00:00:00:01"}]'
+                out = b'[{"ifname":"lo","link_type":"loopback"},{"ifname":"enp0s1","ifindex":2,"link_type":"ether","address":"02:00:00:00:00:01"}]'
+                self.assertEqual(
+                    cmd[3:9], ["/usr/bin/sudo", "-n", "--", "/usr/sbin/ip", "-j", "-d"]
+                )
+                if fault in ("docker", "uplink", "fake", "gateway"):
+                    out = (
+                        out[:-1]
+                        + b',{"ifname":"docker0","link_type":"ether","operstate":"DOWN","linkinfo":{"info_kind":"bridge"}}]'
+                    )
+                    if fault == "uplink":
+                        out = out.replace(b'"ifindex"', b'"master":"docker0","ifindex"')
+                    if fault == "fake":
+                        out = out.replace(b'"bridge"', b'"veth"')
                 if fault == "extra":
                     out = out[:-1] + b",{}]"
             elif "route" in cmd:
                 out = (
                     b'[{"dev":"enp0s1","dst":"default"}]' if fault == "route" else b"[]"
                 )
-            elif cmd[-1] == "192.0.2.1":
-                self.assertNotIn(fault, ("extra", "route", "root"))
+                if fault in ("docker", "gateway"):
+                    out = (
+                        b'[{"dev":"docker0","protocol":"kernel","dst":"172.17.0.0/16"}]'
+                    )
+                    if fault == "gateway":
+                        out = out.replace(b"172.17.0.0/16", b"default")
+            elif "/usr/bin/python3" in cmd:
+                self.assertEqual(
+                    cmd[-4:],
+                    [
+                        "enp0s1",
+                        "02:00:00:00:00:01",
+                        "2",
+                        "docker0" if fault == "docker" else "-",
+                    ],
+                )
+                compile(cmd[-5], "<guest>", "exec")
+                self.assertNotIn(
+                    fault, ("extra", "route", "root", "gateway", "uplink", "fake")
+                )
                 if fault != "missing":
                     packets.put(
-                        bytes(6)
+                        bytes([255]) * 6
                         + bytes.fromhex("020000000001")
                         + bytes.fromhex("08060001080006040001")
-                        + bytes(16)
+                        + bytes.fromhex("020000000001")
+                        + bytes(10)
                         + bytes([192, 0, 2, 1])
                     )
                 time.sleep(0.04)
-                out = b"Sent 1 probes (1 broadcast(s))\nReceived 0 response(s)"
+                out = b"quiet"
             elif cmd[-1] == "-m":
                 time.sleep(0.03)
                 out = b"aarch64"
@@ -382,8 +451,20 @@ with open(sys.argv[1], "r+") as stream:
         self.assertEqual(self.fake_boot(), 0)
         self.assertEqual(os.listdir(self.home), ["vms"])
 
+    def test_empty_docker_bridge(self):
+        self.assertEqual(self.fake_boot("docker"), 0)
+
     def test_boot_rejected(self):
-        for fault in ("root", "extra", "route", "missing", "timeout"):
+        for fault in (
+            "root",
+            "extra",
+            "route",
+            "missing",
+            "gateway",
+            "uplink",
+            "fake",
+            "timeout",
+        ):
             with self.subTest(fault=fault):
                 self.assertEqual(self.fake_boot(fault), 1)
                 self.assertEqual(os.listdir(self.home), ["vms"])

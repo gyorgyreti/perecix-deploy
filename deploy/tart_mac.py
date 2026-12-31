@@ -291,6 +291,10 @@ def preflight(*, boot=False):
     tart = shutil.which("tart", path="/opt/homebrew/bin:/usr/local/bin")
     if not tart:
         raise Blocked("missing-tart")
+    # Homebrew installs a shell launcher. Pin and run the actual executable.
+    launcher = Path(tart).resolve()
+    if launcher.parent.name == "bin" and launcher.parent.parent.parent.name == "tart":
+        tart = str(launcher.parents[1] / "libexec/tart.app/Contents/MacOS/tart")
     if boot:
         tart, expected = verified_tart(tart)
     version = read_command(tart, "--version").decode().strip()
@@ -408,6 +412,8 @@ class Sink:
                 if (
                     len(frame) >= 42
                     and frame[12:22] == bytes.fromhex("08060001080006040001")
+                    and frame[:6] == bytes([255]) * 6
+                    and frame[22:38] == self.source + bytes(10)
                     and frame[38:42] == bytes([192, 0, 2, 1])
                 ):
                     self.requests += 1
@@ -425,6 +431,34 @@ def stop_child(child):
             child.wait(timeout=3)
     if child.poll() is None:
         raise Blocked("stop-unconfirmed")
+
+
+ARP_CONTROL = """
+import socket, sys
+from pathlib import Path
+
+name, address, index, bridge = sys.argv[1:]
+net = Path("/sys/class/net")
+mac = bytes.fromhex(address.replace(":", ""))
+target = bytes([192, 0, 2, 1])
+frame = bytes([255])*6 + mac + bytes.fromhex("08060001080006040001") + mac + bytes(10) + target
+with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
+    sock.bind((name, 0x0806))
+    if (socket.if_nametoindex(name) != int(index) or sock.getsockname()[4] != mac
+            or (net/name/"master").is_symlink()
+            or {p.name for p in net.iterdir()} != {"lo", name} | ({bridge} if bridge != "-" else set())
+            or (bridge != "-" and any((net/bridge/"brif").iterdir()))):
+        sys.exit(1)
+    if sock.send(frame) != len(frame):
+        sys.exit(1)
+    sock.settimeout(2)
+    try:
+        sock.recv(65536)
+    except TimeoutError:
+        print("quiet")
+    else:
+        sys.exit(1)
+"""
 
 
 def boot(session, env, tart, expected):
@@ -455,7 +489,7 @@ def boot(session, env, tart, expected):
             limit = min(5, remaining())
             try:
                 result = subprocess.run(
-                    [tart, "exec", session.name, "--", *args],
+                    [tart, "exec", session.name, *args],
                     stdout=subprocess.PIPE,
                     timeout=limit,
                     check=False,
@@ -505,11 +539,13 @@ def boot(session, env, tart, expected):
                 ip = (*root, "/usr/sbin/ip", "-j")
 
                 def network():
-                    links = json.loads(agent(*ip, "link", "show"))
+                    links = json.loads(agent(*ip, "-d", "link", "show"))
                     if (
                         not isinstance(links, list)
-                        or len(links) != 2
-                        or not all(isinstance(x, dict) for x in links)
+                        or len(links) not in (2, 3)
+                        or not all(
+                            isinstance(x, dict) and "master" not in x for x in links
+                        )
                     ):
                         raise Blocked("adapters")
                     if (
@@ -524,10 +560,29 @@ def boot(session, env, tart, expected):
                         != 1
                     ):
                         raise Blocked("loopback")
-                    nic = next((x for x in links if x.get("ifname") != "lo"), {})
+                    devices = [x for x in links if x.get("ifname") != "lo"]
+                    bridge = "-"
+                    if len(devices) == 2:
+                        docker = next(
+                            (x for x in devices if x.get("ifname") == "docker0"), {}
+                        )
+                        info = docker.get("linkinfo")
+                        if (
+                            not isinstance(info, dict)
+                            or info.get("info_kind") != "bridge"
+                            or docker.get("link_type") != "ether"
+                            or docker.get("operstate") != "DOWN"
+                        ):
+                            raise Blocked("bridge")
+                        devices.remove(docker)
+                        bridge = "docker0"
+                    nic = devices[0]
                     name = nic.get("ifname")
                     if (
                         nic.get("link_type") != "ether"
+                        or "linkinfo" in nic
+                        or "link_index" in nic
+                        or type(nic.get("ifindex")) is not int
                         or not isinstance(name, str)
                         or not re.fullmatch("en[a-z0-9]+|eth[0-9]+", name)
                     ):
@@ -539,7 +594,16 @@ def boot(session, env, tart, expected):
                         )
                         if not isinstance(routes, list) or any(
                             not isinstance(r, dict)
-                            or r.get("dev") not in ("lo", name)
+                            or r.get("dev")
+                            not in (
+                                ("lo", name, bridge) if bridge != "-" else ("lo", name)
+                            )
+                            or "via" in r
+                            or "nhid" in r
+                            or (
+                                r.get("dev") == "docker0"
+                                and r.get("protocol") != "kernel"
+                            )
                             or "gateway" in r
                             or r.get("dst") in (None, "default", "0.0.0.0/0", "::/0")
                             or "nexthops" in r
@@ -550,30 +614,23 @@ def boot(session, env, tart, expected):
                     record(session.log, ethernet=1, routes=counts)
                     if not sink.source or nic.get("address") != sink.source.hex(":"):
                         raise Blocked("adapter-control")
-                    return name
+                    return name, nic["address"], str(nic["ifindex"]), bridge
 
-                name = network()
+                adapter = network()
                 before = sink.requests
-                # iputils arping prints a summary even on a no-reply exit.
                 report = agent(
                     *root,
-                    "/usr/bin/arping",
-                    "-D",
+                    "/usr/bin/python3",
                     "-I",
-                    name,
+                    "-B",
+                    "-S",
                     "-c",
-                    "1",
-                    "-w",
-                    "2",
-                    "192.0.2.1",
+                    ARP_CONTROL,
+                    *adapter,
                 )
-                if (
-                    b"Sent 1 probes" not in report
-                    or b"Received 0 response" not in report
-                    or sink.requests <= before
-                ):
+                if report != b"quiet" or sink.requests != before + 1:
                     raise Blocked("arp-control")
-                if network() != name or agent(*read_id) != token:
+                if network() != adapter or agent(*read_id) != token:
                     raise Blocked("guest-changed")
                 remaining()
             finally:
