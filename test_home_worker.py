@@ -414,6 +414,7 @@ class HomeWorker(unittest.TestCase):
         from deploy.engine import advance, new_run
         from deploy.home import BUILD_FILES
         from deploy.home_evidence import restore, valid_result
+        from deploy.home_vm import RUNNER, validate_request
         from deploy.windows_smoke import RUNTIME
         from home_fixture import FixtureEngine as Engine
 
@@ -681,14 +682,14 @@ def verify_outputs(folder, *args, **kwargs):
         with patch("deploy.worker.trial_runner", return_value=None):
             self.assertEqual(self.job("mac", **update)["state"], "infra")
         self.invoke.reset_mock()
-        with patch("deploy.worker.trial_runner", return_value="fixture-vm"):
+        with patch("deploy.worker.trial_runner", return_value=RUNNER):
             result = self.job("mac", **update)
         self.assertTrue(valid_result(update, result))
         command, checkout, env, *_ = self.invoke.call_args.args
         self.assertEqual(
             command,
             [
-                "fixture-vm",
+                RUNNER,
                 "--inputs",
                 env["HOME_INPUTS"],
                 "--workshop",
@@ -705,6 +706,52 @@ def verify_outputs(folder, *args, **kwargs):
             ],
         )
         self.assertFalse((checkout / "data/boot/perecix-home.img").exists())
+        pins = {"home": self.root, "task": update, "checkout_sha": self.task["sha"]}
+        validate_request(command, checkout, **pins)
+        for index in range(len(command)):
+            altered = command.copy()
+            altered[index] += "x"
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                validate_request(altered, checkout, **pins)
+        with self.assertRaises(ValueError):
+            validate_request(command + ["--shell"], checkout, **pins)
+        with self.assertRaises(ValueError):
+            validate_request(command, self.root, **pins)
+        with self.assertRaises(ValueError):
+            validate_request(command, checkout, **dict(pins, checkout_sha="0" * 40))
+        manifest = checkout / "data/boot/trial.json"
+        original = manifest.read_bytes()
+        manifest.write_bytes(b'{"extra":true,' + original[1:])
+        with self.assertRaises(ValueError):
+            validate_request(command, checkout, **pins)
+        manifest.write_bytes(original)
+        extra = Path(command[2]) / "unexpected"
+        extra.touch()
+        with self.assertRaises(ValueError):
+            validate_request(command, checkout, **pins)
+        extra.unlink()
+        alias = self.root / "alias"
+        alias.hardlink_to(manifest)
+        with self.assertRaises(ValueError):
+            validate_request(command, checkout, **pins)
+        alias.unlink()
+        if os.name != "nt":
+            manifest.rename(alias)
+            manifest.symlink_to(alias)
+            with self.assertRaises(ValueError):
+                validate_request(command, checkout, **pins)
+            manifest.unlink()
+            alias.rename(manifest)
+        for name in json.loads(original):
+            artifact = Path(command[2]) / name
+            data = artifact.read_bytes()
+            try:
+                for bad in (data + b"x", bytes([data[0] ^ 1]) + data[1:]):
+                    artifact.write_bytes(bad)
+                    with self.assertRaises(ValueError):
+                        validate_request(command, checkout, **pins)
+            finally:
+                artifact.write_bytes(data)
         self.assertEqual(
             self.invoke.call_args_list[-2].args[0][1:],
             ["-m", "unittest", "tests.test_migration", "tests.test_boot_migration"],
