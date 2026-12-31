@@ -3,6 +3,7 @@
 import argparse
 import base64
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import re
 import secrets
 import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -189,6 +191,44 @@ def check_space(home):
         raise Blocked("free-space")
 
 
+def control_stamp(path, device):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISSOCK(info.st_mode)
+        or info.st_dev != device
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+    ):
+        raise Blocked("private-control-type")
+    return stamp(info)
+
+
+def discard_control(path, device, expected):
+    if expected is None or control_stamp(path, device) != expected:
+        raise Blocked("private-control-changed")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as check:
+        check.settimeout(1)
+        if check.connect_ex(str(path)) != errno.ECONNREFUSED:
+            raise Blocked("private-control-active")
+    owners = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-t", str(path)],
+        check=False,
+        cwd="/",
+        env=ENV,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=5,
+    )
+    if owners.returncode != 1 or owners.stdout or owners.stderr:
+        raise Blocked("private-control-owner")
+    if control_stamp(path, device) != expected:
+        raise Blocked("private-control-changed")
+    path.unlink()
+
+
 @contextmanager
 def private_storage(home, session=None):
     device = home.stat().st_dev
@@ -263,6 +303,17 @@ def private_storage(home, session=None):
             validate()
             if mutable:
                 lock_config(config)
+                entries = set(os.listdir(vm))
+                if (
+                    set(os.listdir(root)) != {"vms", "tmp", "cache"}
+                    or set(os.listdir(vm.parent)) != {vm.name}
+                    or os.listdir(root / "tmp")
+                    or os.listdir(root / "cache")
+                    or entries - set(FILES) - {"control.sock"}
+                ):
+                    raise Blocked("private-layout")
+                if "control.sock" in entries:
+                    discard_control(vm / "control.sock", device, session.control)
             if os.name == "nt":  # Fixture files cannot be removed while open.
                 pins.close()
             validate()
@@ -405,6 +456,7 @@ class Session:
         self.name = "p-" + secrets.token_hex(8)
         self.stopped = True
         self.exec_stopped = True
+        self.control = None
         self.cleaned = False
         self.update = None
 
@@ -449,9 +501,12 @@ class Sink:
             self.failed = True
 
 
-def stop_child(child):
+def stop_child(child, *, vm=False):
     if child.poll() is None:
-        child.terminate()
+        if vm:
+            child.send_signal(signal.SIGINT)
+        else:
+            child.terminate()
         try:
             child.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -904,9 +959,18 @@ def boot(session, env, tart, expected):
                     watch()
                     return _execute_update(tart, session, args, options, watch)
             finally:
-                stop_child(child)
-                session.stopped = True
-                sink.stopped.set()
+                try:
+                    session.validate()
+                    root = Path(env["TART_HOME"])
+                    control = root / "vms" / session.name / "control.sock"
+                    if child.poll() is None:
+                        session.control = control_stamp(control, root.stat().st_dev)
+                finally:
+                    stop_child(child, vm=True)
+                    session.stopped = True
+                    sink.stopped.set()
+                if child.poll() != 0:
+                    raise Blocked("vm-stop-failed")
         finally:
             sink.done.set()
             thread.join(1)

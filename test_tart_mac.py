@@ -426,6 +426,18 @@ with open(sys.argv[1], "r+") as stream:
             self.clone_vm = Path(self.env["TART_HOME"]) / "vms" / cmd[2]
             for name in mac.FILES:
                 (self.clone_vm / name).write_bytes(b"modified")
+            if fault in ("stale", "active", "swapped", "regular"):
+                (self.clone_vm / "control.sock").touch()
+                if fault != "regular":
+                    stamps = [1, 1, 2 if fault == "swapped" else 1]
+                    self.enterContext(
+                        patch.object(mac, "control_stamp", side_effect=stamps)
+                    )
+                    client = self.enterContext(patch.object(mac.socket, "socket"))
+                    check = client.return_value.__enter__.return_value
+                    check.connect_ex.return_value = (
+                        0 if fault == "active" else mac.errno.ECONNREFUSED
+                    )
             if fault == "foreign":
                 (self.clone_vm / "unknown").touch()
             if fault == "replace":
@@ -438,13 +450,16 @@ with open(sys.argv[1], "r+") as stream:
             self.assertTrue(self.clone_vm.exists())
             if fault == "stuck":
                 raise subprocess.TimeoutExpired("run", timeout)
-            child.poll.return_value = -15
-            return -15
+            child.poll.return_value = 1 if fault == "bad-stop" else 0
+            return child.poll.return_value
 
         child.wait.side_effect = wait
         self.enterContext(patch.object(subprocess, "Popen", side_effect=start))
 
         def execute(cmd, **opts):
+            if cmd[0] == "/usr/sbin/lsof":
+                self.assertEqual(cmd[-1], str(self.clone_vm / "control.sock"))
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")
             self.assertEqual(cmd[:3], [binary, "exec", self.clone_vm.name])
             self.assertEqual(opts["env"], self.env)
             self.assertLessEqual(opts["timeout"], 5)
@@ -542,7 +557,7 @@ with open(sys.argv[1], "r+") as stream:
         else:
             result = mac.main(["--vm-probe"])
         if fault != "lost":
-            child.terminate.assert_called_once()
+            child.send_signal.assert_called_once_with(mac.signal.SIGINT)
         peer.send.assert_not_called()
         self.assertEqual(
             (self.vm / "disk.img").read_bytes(), b'{"os":"linux","arch":"arm64"}'
@@ -562,6 +577,7 @@ with open(sys.argv[1], "r+") as stream:
             "extra",
             "route",
             "missing",
+            "bad-stop",
             "gateway",
             "uplink",
             "fake",
@@ -577,9 +593,29 @@ with open(sys.argv[1], "r+") as stream:
         self.assertTrue((self.clone_vm / "disk.img").exists())
         self.assertEqual(mac.main(["--vm-probe"]), 1)
 
+    def test_stale_control(self):
+        self.assertEqual(self.fake_boot("stale"), 0)
+        self.assertEqual(os.listdir(self.home), ["vms"])
+
+    def check_preserved(self, fault):
+        self.assertEqual(self.fake_boot(fault), 1)
+        self.assertTrue((self.home / ".vm-probe.lock").exists())
+        self.assertTrue((self.clone_vm / "control.sock").exists())
+        self.assertTrue((self.clone_vm / "disk.img").exists())
+
+    def test_active_control(self):
+        self.check_preserved("active")
+
+    def test_swapped_control(self):
+        self.check_preserved("swapped")
+
+    def test_regular_control(self):
+        self.check_preserved("regular")
+
     def test_foreign(self):
         self.assertEqual(self.fake_boot("foreign"), 1)
         self.assertTrue((self.clone_vm / "unknown").exists())
+        self.assertTrue((self.clone_vm / "disk.img").exists())
 
     @unittest.skipUnless(os.name == "posix", "rename open file")
     def test_replaced(self):
