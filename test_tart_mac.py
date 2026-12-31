@@ -5,12 +5,58 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from deploy import tart_mac as mac
 
 
 class Entry(unittest.TestCase):
+    def test_probe_shutdown(self):
+        for frames, status, expected in [
+            ([b"synthetic", BlockingIOError()], 0, 0),
+            ([b"synthetic", ConnectionResetError()], 0, 0),
+            ([ConnectionResetError()], 0, 1),
+            ([TimeoutError()], 0, 1),
+            ([b""], 0, 1),
+            ([b"wrong"], 0, 1),
+            ([b"synthetic", b"extra"], 0, 1),
+            ([b"synthetic", b""], 0, 1),
+            ([b"synthetic", OSError()], 0, 1),
+            ([b"synthetic", ConnectionResetError()], 2, 1),
+            ([b"synthetic"], subprocess.TimeoutExpired("sender", 5), 1),
+        ]:
+            peer, endpoint, child = MagicMock(), MagicMock(), Mock()
+            peer.recv.side_effect = frames
+            child.wait.side_effect = [status]
+            child.poll.return_value = 0
+            with (
+                self.subTest(frames=frames, status=status),
+                patch.object(mac, "preflight"),
+                patch.object(mac.socket, "AF_UNIX", 1, create=True),
+                patch.object(mac.socket, "socketpair", return_value=(peer, endpoint)),
+                patch.object(subprocess, "Popen", return_value=child),
+            ):
+                self.assertEqual(mac.main(["--probe"]), expected)
+                if frames[0] == b"synthetic":
+                    child.wait.assert_called_once()
+                    self.assertLessEqual(child.wait.call_args.kwargs["timeout"], 5)
+                    self.assertEqual(peer.recv.call_count, 2 if status == 0 else 1)
+                peer.send.assert_not_called()
+
+    def test_sink_shutdown(self):
+        for stopped, error, failed in [
+            (False, ConnectionResetError(), True),
+            (True, ConnectionResetError(), False),
+            (True, OSError(), True),
+            (True, b"short", True),
+        ]:
+            sink, peer = mac.Sink(), Mock()
+            if stopped:
+                sink.stopped.set()
+            peer.recv.side_effect = [error]
+            sink.drain(peer)
+            self.assertEqual(sink.failed, failed)
+
     def test_guest_control(self):
         def run_guest():
             exec(mac.ARP_CONTROL, {})  # noqa: S102 - fixed guest source with mocked sockets
@@ -104,6 +150,20 @@ class Unix(unittest.TestCase):
     def test_sender_entry(self):
         with patch.object(mac, "preflight"):
             self.assertEqual(mac.main(["--probe"]), 0)
+
+    def test_sender_faults(self):
+        for replacement in [
+            's.send(b"wrong")',
+            's.send(b"synthetic"); s.send(b"extra")',
+            's.send(b"synthetic"); sys.exit(2)',
+        ]:
+            code = mac.SENDER.replace('s.send(b"synthetic")', replacement)
+            with (
+                self.subTest(replacement=replacement),
+                patch.object(mac, "preflight"),
+                patch.object(mac, "SENDER", code),
+            ):
+                self.assertEqual(mac.main(["--probe"]), 1)
 
     def test_timeout_and_failure(self):
         for code, reason in [
@@ -316,7 +376,6 @@ with open(sys.argv[1], "r+") as stream:
     def fake_boot(self, fault="", update=None):
         import queue
         import time
-        from unittest.mock import MagicMock
 
         binary = sys.executable
         self.enterContext(

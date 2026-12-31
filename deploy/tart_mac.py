@@ -354,22 +354,29 @@ def discard_child(command, timeout=5):
             stderr=subprocess.DEVNULL,
         )
         try:
-            endpoint.close()
-            count = 0
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise Blocked("timeout")
-                peer.settimeout(min(left, 0.05))
-                try:
-                    if not peer.recv(65536):
-                        raise Blocked("empty-datagram")
-                    count += 1
-                except TimeoutError:
-                    if child.poll() is not None:
-                        if child.returncode:
-                            raise Blocked("child")
-                        return count
+            # Keep our duplicate open so Darwin cannot reset the peer
+            # while the sender is exiting or mask a queued extra frame.
+            peer.settimeout(max(0.001, deadline - time.monotonic()))
+            try:
+                frame = peer.recv(65536)
+            except TimeoutError:
+                if child.poll() not in (None, 0):
+                    raise Blocked("child") from None
+                raise Blocked("timeout") from None
+            if frame != b"synthetic":
+                raise Blocked("datagram-content")
+            try:
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise Blocked("timeout") from None
+            if status != 0:
+                raise Blocked("child")
+            peer.setblocking(False)
+            try:
+                peer.recv(65536)
+            except (BlockingIOError, ConnectionResetError):
+                return 1
+            raise Blocked("datagram-count")
         finally:
             if child.poll() is None:
                 child.kill()
@@ -405,6 +412,7 @@ class Session:
 class Sink:
     def __init__(self):
         self.done = threading.Event()
+        self.stopped = threading.Event()
         self.source = None
         self.requests = 0
         self.failed = False
@@ -415,6 +423,10 @@ class Sink:
             while not self.done.is_set():
                 try:
                     frame = peer.recv(65536)
+                except ConnectionResetError:
+                    if not self.stopped.is_set():
+                        self.failed = True
+                    return
                 except TimeoutError:
                     continue
                 if len(frame) < 14:
@@ -766,7 +778,8 @@ def boot(session, env, tart, expected):
                 **options,
             )
             try:
-                endpoint.close()
+                # Retain the duplicate through stop_child and drain join.
+                # A reset during active monitoring must still fail closed.
                 record(session.log, pid=child.pid)
                 if agent("/usr/bin/uname", "-m", retry=True) != b"aarch64":
                     raise Blocked("guest-arch")
@@ -893,6 +906,7 @@ def boot(session, env, tart, expected):
             finally:
                 stop_child(child)
                 session.stopped = True
+                sink.stopped.set()
         finally:
             sink.done.set()
             thread.join(1)
