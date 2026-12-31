@@ -19,7 +19,7 @@ SCREEN = [
     "A video of the machine's own screen",
 ]
 SUITES = {
-    "perecix-app": {"windows": APP, "mac": APP},
+    "perecix-app": {"windows": [*APP, "Trial of Scripts"], "mac": APP},
     "perecix-notes": {
         "windows": ["Moving over from the old Post-it program, use, uninstall"],
         "mac": ["Moving over from the old Post-it program and trial start"],
