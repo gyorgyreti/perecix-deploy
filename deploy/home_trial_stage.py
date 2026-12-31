@@ -133,7 +133,7 @@ def write(target, stream, expected, owned):
         require(final == stamp(target.lstat()))
 
 
-def open_input(path):
+def open_input(path, *, folder=False):
     flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
     directory = os.open(path.anchor, flags)
     try:
@@ -141,6 +141,8 @@ def open_input(path):
             child = os.open(part, flags, dir_fd=directory)
             os.close(directory)
             directory = child
+        if folder:
+            return os.open(path.name, flags, dir_fd=directory)
         return os.open(
             path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
         )

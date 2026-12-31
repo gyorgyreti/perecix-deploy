@@ -51,11 +51,15 @@ def current_boot():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-def guest(boot, task):
+def check_marker(boot, task):
     require(str(UUID(boot)) == boot and UUID(boot).version == 4)
     require(current_boot() == boot)
     with open_private(MARKER) as marker:
         require(marker.read(128) == f"{boot} {task}".encode())
+
+
+def guest(boot, task):
+    check_marker(boot, task)
     require(STAGE.resolve(strict=True) == STAGE)
     private(STAGE.lstat(), stat.S_IFDIR | 0o700)
 
@@ -104,8 +108,7 @@ def space():
     require(shutil.disk_usage(ROOT).free >= RESERVE)
 
 
-def import_workshop(receipt, *, expected_seal, run, task, boot):
-    """Caller authenticates the seal and clone independently and holds exclusive access."""
+def validate_archive_record(receipt, *, expected_seal, run, task, boot):
     require(type(receipt) is bytes and len(receipt) <= BLOCK)
     record = parse(receipt)
     pin = record["workshop"]
@@ -129,6 +132,14 @@ def import_workshop(receipt, *, expected_seal, run, task, boot):
         )
     )
     require(record["manifest_sha256"] == expected_seal)
+    return pin, iid, tag, size, digest
+
+
+def import_workshop(receipt, *, expected_seal, run, task, boot):
+    """Caller authenticates the seal and clone independently and holds exclusive access."""
+    pin, iid, tag, size, digest = validate_archive_record(
+        receipt, expected_seal=expected_seal, run=run, task=task, boot=boot
+    )
     guest(boot, task)
     with open_private(STAGE / "workshop.tar") as stream:
         before = os.fstat(stream.fileno())

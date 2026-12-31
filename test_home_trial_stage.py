@@ -1,13 +1,16 @@
+import errno
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
 import test_home_export as fixtures
+from deploy import home_receive as receive
 from deploy import home_trial_stage as stage
 from deploy.home import BUILD_FILES, IMAGE, PI_OUTPUTS, WEB_INPUTS, workshop_identity
 from deploy.home_evidence import build_origin, identity, seal
@@ -292,6 +295,180 @@ def check(args):
             docker=self.fake.cli,
             env=self.fake.env,
         )
+
+    def receiver(self):
+        self.bundle_fixture()
+        root, receipt, expected, _ = self.bundle()
+        guest = receive.guest
+        target = self.home / "perecix-workshop"
+        for key, value in (("ROOT", self.home), ("STAGE", target)):
+            self.enterContext(patch.object(guest, key, value))
+        self.enterContext(patch.object(guest, "check_marker"))
+        self.enterContext(patch.object(guest, "private"))
+        self.enterContext(
+            patch.object(receive, "mounted", return_value=nullcontext(root))
+        )
+        if os.name == "nt":
+            self.enterContext(patch.object(receive, "entries", os.listdir))
+            self.enterContext(patch.object(receive, "stamp", stage.stamp))
+            self.enterContext(patch.object(receive, "open_input", stage.open_input))
+        importer = self.enterContext(patch.object(guest, "import_workshop"))
+
+        def run(data=receipt, seal=expected):
+            return receive.receive_bundle(
+                data,
+                expected_seal=seal,
+                task=self.task,
+                boot="12345678-1234-4234-8234-123456789abc",
+            )
+
+        return root, target, receipt, importer, run
+
+    def test_receive(self):
+        root, target, receipt, importer, run = self.receiver()
+        checkout, _ = run()
+        self.assertEqual(checkout, target / "checkout")
+        record = json.loads(receipt)
+        for name in record["files"]:
+            dest = target if name == "workshop.tar" else checkout
+            self.assertEqual((dest / name).read_bytes(), (root / name).read_bytes())
+        self.assertEqual(list(target.rglob("workshop.tar")), [target / "workshop.tar"])
+        importer.assert_called_once()
+        self.assertEqual(json.loads(importer.call_args.args[0]), record["archive"])
+        self.assertEqual(
+            importer.call_args.kwargs["expected_seal"],
+            record["archive"]["manifest_sha256"],
+        )
+        with self.assertRaises(FileExistsError):
+            run()
+
+    def test_receive_rejection(self):
+        root, target, receipt, importer, run = self.receiver()
+        with self.assertRaises(ValueError):
+            run(seal="0" * 64)
+        with self.assertRaises(ValueError):
+            run(receipt + b" ")
+        record = json.loads(receipt)
+        del record["manifest_sha256"]
+        record["files"]["../escape"] = record["files"].pop(stage.SOURCES[0])
+        forged = seal(record)
+        with self.assertRaises(ValueError):
+            run(receive.encoded(forged), forged["manifest_sha256"])
+        with patch.dict(self.task, sha="0" * 40), self.assertRaises(ValueError):
+            run()
+        self.assertFalse(target.exists())
+        extra = root / "tools/extra"
+        extra.touch()
+        with self.assertRaises(ValueError):
+            run()
+        extra.unlink()
+        target.rmdir()
+        manifest = root / "manifest.json"
+        raw = manifest.read_bytes()
+        manifest.write_bytes(b"!" + raw[1:])
+        with self.assertRaises(ValueError):
+            run()
+        target.rmdir()
+        manifest.write_bytes(raw)
+        link = self.home / "outside"
+        link.hardlink_to(manifest)
+        with self.assertRaises(ValueError):
+            run()
+        link.unlink()
+        target.rmdir()
+        archive = root / "workshop.tar"
+        archive.write_bytes(b"!" + archive.read_bytes()[1:])
+        with self.assertRaises(ValueError):
+            run()
+        importer.assert_not_called()
+
+    def test_receive_space(self):
+        _, _, _, importer, run = self.receiver()
+        disk = stage.shutil.disk_usage
+        from types import SimpleNamespace
+
+        disk.side_effect = [
+            SimpleNamespace(free=64 << 30),
+            SimpleNamespace(free=stage.RESERVE - 1),
+        ]
+        with self.assertRaises(ValueError):
+            run()
+        importer.assert_not_called()
+
+    def test_mount_probe(self):
+        self.enterContext(patch.object(receive, "private"))
+        point = self.home / "mount"
+        share = point / "trial"
+        control = self.home / "control"
+        control.mkdir()
+
+        def command(argv, **kwargs):
+            if argv[0] == "/usr/bin/mount":
+                self.assertEqual(
+                    argv[1:],
+                    [
+                        "-t",
+                        "virtiofs",
+                        "-o",
+                        "ro,nodev,nosuid,noexec",
+                        receive.TAG,
+                        str(point),
+                    ],
+                )
+                share.mkdir()
+            else:
+                self.assertEqual(argv, ["/usr/bin/umount", str(point)])
+                share.rmdir()
+
+        self.enterContext(patch.object(receive, "MOUNT", point))
+        self.enterContext(patch.object(receive.guest, "STAGE", control))
+        self.enterContext(patch.object(receive.subprocess, "run", command))
+        self.enterContext(patch.object(receive, "entries", os.listdir))
+        self.enterContext(patch.object(os, "ST_RDONLY", 1, create=True))
+        self.enterContext(
+            patch.object(os, "statvfs", create=True)
+        ).return_value.f_flag = 1
+        self.enterContext(
+            patch.object(
+                Path,
+                "read_text",
+                return_value=f"1 0 0:1 / {point} ro,nosuid,nodev,noexec - virtiofs {receive.TAG} rw",
+            )
+        )
+        for error in (errno.EROFS, errno.EACCES, None):
+            with patch.object(
+                receive,
+                "probe",
+                side_effect=[
+                    (control / ".write-control").touch(),
+                    OSError(error, "denied") if error else None,
+                ],
+            ) as probe:
+                if error == errno.EROFS:
+                    with receive.mounted() as path:
+                        self.assertEqual(path, share)
+                else:
+                    with self.assertRaises(ValueError), receive.mounted():
+                        self.fail()
+                self.assertEqual(
+                    [c.args[0] for c in probe.call_args_list], [control, share]
+                )
+                self.assertFalse(point.exists())
+
+    def test_mount_evidence(self):
+        line = f"1 0 0:1 / {receive.MOUNT} ro,nosuid,nodev,noexec - virtiofs {receive.TAG} rw"
+        receive.check_mount([line])
+        for bad in (
+            [],
+            [line, line],
+            [line.replace("ro,", "rw,")],
+            [line.replace("virtiofs", "ext4")],
+            [line.replace(receive.TAG, "trial")],
+            [line.replace("nodev,", "")],
+            [line, line.replace(str(receive.MOUNT), str(receive.MOUNT) + "/trial")],
+        ):
+            with self.assertRaises(ValueError):
+                receive.check_mount(bad)
 
     def test_bundle(self):
         self.bundle_fixture()
