@@ -1,0 +1,26 @@
+# The guest path of a Home update on a real ARM64 Ubuntu with systemd and Ubuntu's own Docker.
+# Neither owner machine has one outside the protected Mac VM, so this runs here, only on its own branches.
+name: Linux guest
+on:
+  push:
+    branches: ["linux-guest/**"]
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Ubuntu's Docker, empty
+        run: |
+          sudo systemctl stop docker.service docker.socket containerd.service || true
+          sudo apt-get update -q
+          sudo apt-get purge -yq 'docker*' 'containerd*' 'moby*' || true
+          sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
+          sudo apt-get install -yq docker.io
+      - name: Guest path
+        run: sudo env PERECIX_DISPOSABLE_LINUX=yes python3 -B check_linux_guest.py

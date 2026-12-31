@@ -72,7 +72,9 @@ class Rehearsal(unittest.TestCase):
             [sys.executable, "-c", code], env=env, capture_output=True, check=False
         )
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout.split(), [b"modules", b"OK", b"container", b"FAILED"])
+        self.assertEqual(
+            result.stdout.split(), [b"modules", b"OK", b"container", b"FAILED"]
+        )
 
 
 if __name__ == "__main__":

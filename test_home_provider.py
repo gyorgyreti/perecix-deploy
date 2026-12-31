@@ -113,7 +113,8 @@ class Provider(unittest.TestCase):
                     failed = call(trial.argv, "docker")
                     self.assertEqual(failed["state"], "failed")
                     self.assertRegex(
-                        failed["log"], "STOP: (reply|guest-failed|guest-stopped|vm-timeout)$"
+                        failed["log"],
+                        "STOP: (reply|guest-failed|guest-stopped|vm-timeout)$",
                     )
                     # Only an answer of a discarded guest is a certain outcome.
                     answered = "STOP: guest-" in failed["log"]
