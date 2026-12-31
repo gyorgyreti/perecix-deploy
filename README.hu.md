@@ -32,6 +32,12 @@ A verify_candidate(repo, branch, commit_sha, configuration) a saját tárolóba 
 
 Üresjáratban mindkét gépen a main ágon git pull --ff-only, majd Windowson a Controller újraindítása a meglévő környezettel, MCP újracsatlakoztatása és a böngésző frissítése. Az új csomagátadás előtt a Windows és a Mac Workert is indítsd újra a korábbi argumentumokkal. A tanúsítványok maradjanak meg. Csomagból telepítve ismételd meg a telepítést, majd indítsd újra az érintett szolgáltatásokat. Az állapotkönyvtár maradjon meg. Ha egy külső hivatkozás 403-at ad, a vezérlő gépén új lap címsorába írd be közvetlenül a http://127.0.0.1:14640/ címet. A böngészős próba Playwright és Edge mellett a python checks_ui.py paranccsal futtatható.
 
+### Védett Mac Worker
+
+Az izolált Home frissítési próbát futtató Mac Worker a root tulajdonú `/Library/Perecix/worker` mappában van, és a tulajdonos LaunchAgentje indítja. A git pull nem frissíti. A csomagot ellenőrzött main változatból a `python build_mac_owner.py mac-worker-update.zip` készíti (`websockets==15.0.1` kell hozzá), a `python -I -B -S mac-worker-update.zip --check-package` pedig ellenőrzi és kiírja az SHA-256 értékét.
+
+A tulajdonos a Mac Termináljában a `python3.13 -I -B -S mac-worker-update.zip SHA256` parancsot futtatja. Ez elindít egy eldobható VM-et, bekéri a rendszergazdai jelszót, leállítja a tétlen Workert, telepíti és ellenőrzi az új változatot, majd újraindítja a Workert. Ha a Workernél feladat van, nem indul el. Ha az új változat ellenőrzése hibázik, az előző magától visszakerül, amennyiben még el tudna indulni, az elutasított pedig `/Library/Perecix/rejected.*` néven megmarad. Különben az új változat VM-próba nélkül szolgálja ki a többi terméket. Az előző változat mindig megmarad `/Library/Perecix/worker.*` néven, a saját igazolásával. Ugyanezt a csomagot kell újra futtatni, ha a Homebrew frissíti a Python 3.13-at vagy a Tartot, mert az igazolás mindkettőt rögzíti.
+
 ## Termékprofilok
 
 A deploy/profiles.py tartalmazza a támogatott gépeket, a rögzített parancsokat, a függőségeket és az elvárt csomagokat. A Beállítások és a folyamatábra ugyanazt a profilt használja. Az MCP és a felület nem fogad el tetszőleges parancsot.

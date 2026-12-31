@@ -69,6 +69,12 @@ Use verify_candidate(repo, branch, commit_sha, configuration) for trusted code p
 
 Run git pull --ff-only on main on both machines when idle. Restart the Windows controller with its existing environment, reconnect MCP clients and refresh the browser. Upgrade both workers before enabling package handoff. Restart the Windows worker and the listening Mac worker with their existing arguments. Keep the existing certificates and SQLite state. For installed packages repeat installation and restart updated services. Keep the private state directory. For a blocked external link open a new tab on the controller and type http://127.0.0.1:14640/ directly. Run python -m unittest -v and optionally python checks_ui.py with Playwright and Edge. The browser check intercepts all requests.
 
+### Protected Mac Worker
+
+The Mac Worker with the isolated Home update trial lives in the root-owned `/Library/Perecix/worker` and starts from the owner's LaunchAgent. It is not updated by git pull. Build the offline package with `python build_mac_owner.py mac-worker-update.zip` from a reviewed main (needs `websockets==15.0.1`), and check it with `python -I -B -S mac-worker-update.zip --check-package`, which prints its SHA-256.
+
+The owner runs `python3.13 -I -B -S mac-worker-update.zip SHA256` in Terminal on the Mac. It boots one disposable VM, asks for the administrator password, stops the idle Worker, installs the new release, checks it and starts the Worker again. It refuses to run while the Worker holds a task. If the check of the new release fails, the previous one comes back by itself when it could still start, and the refused one stays as `/Library/Perecix/rejected.*`. Otherwise the new one serves the other products without VM trials. The previous release always stays as `/Library/Perecix/worker.*` with its own proof. Run the same package again after a Homebrew update of Python 3.13 or Tart, since the proof pins both.
+
 ## Product profiles and handoff
 
 The controller, settings, graph and worker share a trusted registry in deploy/profiles.py. No API accepts a command. Each step declares compatible hosts, dependencies, expected files and hosted outputs. The platform script performs compilation and tests together. The Build workflow validates its inputs and covers missing isolated trials. Only the existing Release workflow publishes.

@@ -1,12 +1,14 @@
-"""Offline Mac owner setup and isolated Worker entry."""
+"""Offline Mac owner setup, update and isolated Worker entry."""
 
 import base64
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -63,6 +65,7 @@ def snapshot(sources):
 
 
 # Only system utilities run as root. No user Python, repo or guest code.
+# An update names the installed release by its approved pin and keeps it whole.
 INSTALL = r"""
 set -eu
 umask 077
@@ -70,7 +73,15 @@ cd /Library
 if [ ! -e Perecix ]; then mkdir -m 755 Perecix; fi
 [ ! -L Perecix ] && [ "$(stat -f '%u:%Lp' Perecix)" = 0:755 ] || exit 1
 cd Perecix
-[ ! -e worker ] && [ ! -L worker ] || exit 1
+old=
+if [ -n "$4" ]; then
+  [ ! -L worker ] && [ "$(stat -f '%u:%Lp' worker)" = 0:755 ] || exit 1
+  [ "$(cat worker/approved.sha256)" = "$4" ] || exit 1
+  old=worker.$(printf %.12s "$4")
+  [ ! -e "$old" ] && [ ! -L "$old" ] || exit 1
+else
+  [ ! -e worker ] && [ ! -L worker ] || exit 1
+fi
 d=$(mktemp -d /Library/Perecix/.owner.XXXXXXXX)
 trap 'rm -rf -- "$d"' EXIT
 cat > "$d/input"
@@ -85,9 +96,129 @@ chmod -R u=rwX,go=rX .
 chmod 444 approved.sha256 tart-proof.json
 chmod 755 .
 cd ..
-mv "$d" worker
+if [ -n "$old" ]; then mv worker "$old"; fi
+if ! mv "$d" worker; then
+  if [ -n "$old" ]; then mv "$old" worker; fi
+  exit 1
+fi
 trap - EXIT
 """
+
+# Put the kept release back. The rejected one stays for inspection.
+RESTORE = r"""
+set -eu
+cd /Library/Perecix
+old=worker.$(printf %.12s "$1")
+bad=rejected.$(printf %.12s "$2")
+[ "$(cat "$old/approved.sha256")" = "$1" ] || exit 1
+[ "$(cat worker/approved.sha256)" = "$2" ] || exit 1
+[ ! -e "$bad" ] && [ ! -L "$bad" ] || exit 1
+mv worker "$bad"
+mv "$old" worker
+"""
+
+LABEL = "com.perecix.deploy.worker"
+
+
+class Agent:
+    """The owner's LaunchAgent. Stopped only while no Deploy task is kept."""
+
+    def __init__(self):
+        self.domain = f"gui/{os.getuid()}"
+        self.plist = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
+        if not self.plist.is_file() or not self.loaded():
+            raise Blocked("launch-agent")
+        self.idle()
+
+    def call(self, *args):
+        return subprocess.run(
+            ["/bin/launchctl", *args], check=False, capture_output=True, text=True
+        )
+
+    def loaded(self):
+        return self.call("print", f"{self.domain}/{LABEL}").returncode == 0
+
+    def running(self):
+        state = self.call("print", f"{self.domain}/{LABEL}")
+        found = re.search(r"(?m)^\s*pid = ([0-9]+)$", state.stdout or "")
+        return found and found[1]
+
+    def idle(self):
+        # The Worker keeps a task here until the Controller confirms its result.
+        if any((cli.HOME / "spool").glob("*.json")):
+            raise Blocked("worker-busy")
+
+    def stop(self):
+        self.idle()
+        self.call("bootout", f"{self.domain}/{LABEL}")
+        for _ in range(60):
+            if not self.loaded():
+                return
+            time.sleep(0.5)
+        raise Blocked("launch-agent-stop")
+
+    def start(self):
+        previous, stable = None, 0
+        for _ in range(40):
+            if not self.loaded():
+                self.call("bootstrap", self.domain, str(self.plist))
+            # The same process has to stay up, not only the registration.
+            pid = self.running()
+            stable = stable + 1 if pid and pid == previous else 0
+            if stable == 10:
+                return
+            previous = pid
+            time.sleep(1)
+        raise Blocked("launch-agent-start")
+
+
+def sudo_script(script, *args, data=None):
+    subprocess.run(
+        [
+            "/usr/bin/sudo",
+            "-n",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "/bin/sh",
+            "-c",
+            script,
+            "install",
+            *args,
+        ],
+        input=data,
+        check=True,
+    )
+
+
+def ready(**options):
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-S", str(mac.ROOT), "--ready"],
+        check=True,
+        **options,
+    )
+
+
+def update(agent, raw, proof, digest, pin, old):
+    try:
+        ready(capture_output=True)
+        restorable = True
+    except subprocess.CalledProcessError:
+        restorable = False  # Its proof is stale, so it could not start again.
+    agent.stop()
+    try:
+        sudo_script(INSTALL, str(len(raw)), digest, pin, old, data=raw + proof)
+        try:
+            ready()
+        except BaseException:
+            if restorable:
+                sudo_script(RESTORE, old, pin)
+                print("Visszaállítva az előző Worker / Previous Worker restored")
+            raise
+    finally:
+        agent.start()
+    print("Az új Worker elindítva / New Worker started")
+    print("Előző változat / Previous release", f"{mac.ROOT}.{old[:12]}")
 
 
 def settings(fallback=None):
@@ -130,25 +261,32 @@ def settings(fallback=None):
     return [data["worker"], bool(data.get("listen"))]
 
 
+def serve(start):
+    proof = guest.canonical((mac.ROOT / "tart-proof.json").read_bytes())
+    ok = mac.installed()
+    if not ok and not start:
+        raise Blocked("provider")
+    address, listen = settings(proof["worker"])
+    if "home-disposable-arm64" in worker.worker_capabilities("mac"):
+        pin = (mac.ROOT / "approved.sha256").read_text()
+        print("Kész / Ready: home-disposable-arm64", pin, flush=True)
+    elif start:
+        # A stale proof blocks only the VM trial, never the other products.
+        print("VM-próba nélkül / Without VM trials", flush=True)
+    else:
+        raise Blocked("worker-capabilities")
+    if start:
+        sys.argv = ["deploy", "start", "--mode", "worker", "--address", address] + (
+            ["--listen"] if listen else []
+        )
+        cli.main()
+
+
 def main():
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
         raise Blocked("python -I -B -S")
     if sys.argv[1:] in (["--ready"], ["--start"]):
-        if not mac.installed():
-            raise Blocked("provider")
-        proof = guest.canonical((mac.ROOT / "tart-proof.json").read_bytes())
-        address, listen = settings(proof["worker"])
-        if "home-disposable-arm64" not in worker.worker_capabilities("mac"):
-            raise Blocked("worker-capabilities")
-        print(
-            "Kész / Ready: home-disposable-arm64",
-            (mac.ROOT / "approved.sha256").read_text(),
-        )
-        if sys.argv[1] == "--start":
-            sys.argv = ["deploy", "start", "--mode", "worker", "--address", address] + (
-                ["--listen"] if listen else []
-            )
-            cli.main()
+        serve(sys.argv[1] == "--start")
         return
     archive = Path(sys.argv[0])
     raw = archive.read_bytes()
@@ -167,9 +305,16 @@ def main():
     storage, tart, expected = mac.preflight(boot=True)
     if any(c in str(storage) for c in ":,\r\n"):
         raise Blocked("share-path")
-    address = settings()
+    old, agent = "", None
     if mac.ROOT.exists():
-        raise Blocked("already-installed")
+        old = (mac.ROOT / "approved.sha256").read_text("ascii")
+        previous = (mac.ROOT / "tart-proof.json").read_bytes()
+        if guest.digest(previous) != old:
+            raise Blocked("installed-proof")
+        address = settings(guest.canonical(previous)["worker"])
+        agent = Agent()
+    else:
+        address = settings()
     version = mac.read_command(tart, "--version").decode().strip()
     with mac.locked_template(storage) as sources:
         template = snapshot(sources)
@@ -203,37 +348,24 @@ def main():
     print("VM, agent, hálózat, megosztás, takarítás rendben / Checks passed")
     print("ZIP", digest, "\nIgazolás / Proof", pin, flush=True)
     subprocess.run(["/usr/bin/sudo", "-v"], check=True)
-    subprocess.run(
-        [
-            "/usr/bin/sudo",
-            "-n",
-            "/usr/bin/env",
-            "-i",
-            "PATH=/usr/bin:/bin",
-            "/bin/sh",
-            "-c",
-            INSTALL,
-            "install",
-            str(len(raw)),
-            digest,
-            pin,
-        ],
-        input=raw + proof,
-        check=True,
-    )
-    subprocess.run(
-        [sys.executable, "-I", "-B", "-S", str(mac.ROOT), "--ready"], check=True
-    )
+    if agent:
+        update(agent, raw, proof, digest, pin, old)
+        return
+    sudo_script(INSTALL, str(len(raw)), digest, pin, "", data=raw + proof)
+    ready()
     print("A régi Worker tovább fut / Existing Worker unchanged")
 
 
-try:
-    main()
-except (
-    OSError,
-    ValueError,
-    Blocked,
-    subprocess.SubprocessError,
-    zipfile.BadZipFile,
-) as exc:
-    sys.exit("STOP " + (str(exc) if isinstance(exc, Blocked) else type(exc).__name__))
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        ValueError,
+        Blocked,
+        subprocess.SubprocessError,
+        zipfile.BadZipFile,
+    ) as exc:
+        sys.exit(
+            "STOP " + (str(exc) if isinstance(exc, Blocked) else type(exc).__name__)
+        )
