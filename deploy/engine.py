@@ -252,6 +252,65 @@ def advance_home(r, workers):
             return home_block(r, sign, "invalid_release_mode")
 
 
+TRIAL_CONSUMERS = ("native", "integration", "update")
+
+
+def failed_trial(run):
+    return (
+        run["repo"] == HOME
+        and run.get("mode") == "trial"
+        and run["dry"] is True
+        and run["state"] == "failed"
+    )
+
+
+def retry_trial_consumers(run):
+    # Validate the entire fork before replacing any attempt. Producers stay pinned.
+    steps = run["steps"]
+    specs = plan_specs(HOME, False)
+    replacements = {}
+    for name, old in steps.items():
+        if old["state"] in ("success", "waiting"):
+            continue
+        if (
+            name not in TRIAL_CONSUMERS
+            or old["step"] != name
+            or old["where"] not in specs[name]["hosts"]
+            or old["needs"] != list(specs[name]["needs"])
+            or old["state"] != "failed"
+            or old["attempt"] >= int(os.getenv("DEPLOY_ATTEMPTS", "3"))
+            or old.get("uncertain")
+            or old.get("guest_failed")
+            or old.get("verifying")
+            or old.get("publication_blocked")
+            or old.keys() & {"intent", "remote", "evidence", "workflow", "artifact"}
+            or any(steps[k]["state"] != "success" for k in old["needs"])
+        ):
+            raise ValueError("Unsafe retry")
+        previous = {k: v for k, v in old.items() if k != "history"}
+        fresh = step(name, old["where"], old["needs"], script(HOME, name, old["where"]))
+        fresh.update(
+            required=specs[name]["required"],
+            attempt=old["attempt"] + 1,
+            history=old["history"] + [previous],
+        )
+        replacements[name] = fresh
+    # Recheck all local and hosted evidence without dispatching or changing the run.
+    now = time.time()
+    candidate = dict(
+        run,
+        state="running",
+        reconnected=now,
+        steps={k: dict(v) for k, v in (steps | replacements).items()},
+    )
+    advance_home(candidate, {})
+    if candidate["state"] != "running":
+        raise ValueError("Unsafe retry")
+    steps.update(replacements)
+    run.pop("end", None)
+    run.update(state="running", start_retry=now, reconnected=now)
+
+
 def home_infra(r, s, h, result, workers):
     if (
         result.get("not_started") is not True
@@ -1079,8 +1138,23 @@ class Engine:
                             self.save()
                             return {"ack": result["id"]}
                 elif state == "success" and r["repo"] == "perecix-home":
+                    # A dispatched sibling may finish after a trial failure. Its
+                    # result cannot reopen the run or authorize further work.
+                    late = (
+                        failed_trial(r)
+                        and s["step"] in TRIAL_CONSUMERS
+                        and h in PRODUCTS[HOME]["stages"][s["step"]]["hosts"]
+                        and r["steps"][s["step"]] is s
+                        and not s.get("intent")
+                        and "evidence" not in s
+                        and any(
+                            r["steps"][name]["state"] == "failed"
+                            for name in TRIAL_CONSUMERS
+                        )
+                        and all(r["steps"][k]["state"] == "success" for k in s["needs"])
+                    )
                     if (
-                        r["state"] == "running"
+                        (r["state"] == "running" or late)
                         and not s.get("uncertain")
                         and not result.get("guest_failed")
                         and not {"proof", "remote", "workflow"} & result.keys()
@@ -1696,6 +1770,10 @@ class Engine:
                     for x in runs.values()
                 ):
                     raise ValueError("Conflicting run")
+                if failed_trial(r) and s["step"] in TRIAL_CONSUMERS:
+                    retry_trial_consumers(r)
+                    self.notify()
+                    return self.summary(r)
                 if network.interrupted_handoff(s):
                     pinned = s.get("cache_sha") or a.get("manifest_sha256", "")
                     if not re.fullmatch("[a-f0-9]{64}", pinned):

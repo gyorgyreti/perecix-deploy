@@ -897,6 +897,7 @@ def verify_outputs(folder, *args, **kwargs):
                     }
                 },
             )
+        self.exercise_trial_retry(run, msg)
         for mode in ("trial", "release", "local"):
             candidate = deepcopy(run)
             candidate.update(
@@ -1229,6 +1230,75 @@ def verify_outputs(folder, *args, **kwargs):
                 rt.receive(unused, self.root, task, stop)
                 unused.assert_not_called()
                 self.assertEqual(incoming.read_bytes(), content)
+
+    def exercise_trial_retry(self, original, msg):
+        from copy import deepcopy
+
+        from deploy.eligibility import HOME, HomeGrant
+        from deploy.engine import Engine
+
+        sha, version = original["sha"], original["version"]
+        grant = HomeGrant(sha, sha, version, "trial", time.time() + 300)
+        for valid in (True, False):
+            db = self.root / f"retry-{valid}.db"
+            engine = Engine(db, home_grant=grant)
+            engine.data["products"][HOME] = {
+                "repo": HOME,
+                "sha": sha,
+                "version": version,
+            }
+            run = deepcopy(original)
+            run.update(mode="trial", branch="main", approved=False, local_only=False)
+            engine.data["runs"][run["id"]] = run
+            retry = {"run_id": run["id"], "step_id": "native"}
+            for name in ("native", "integration", "update"):
+                item = run["steps"][name]
+                item.pop("evidence")
+                item.update(state="waiting")
+            native = engine.heartbeat("windows", msg)["task"]
+            gui = engine.heartbeat("mac", msg)["task"]
+            self.assertEqual(gui["step"], "integration")
+            engine.heartbeat(
+                "windows",
+                msg | {"result": {"id": native["id"], "state": "failed", "code": 1}},
+            )
+            with self.assertRaises(ValueError):
+                engine.call("retry_step", retry)
+            engine.db.close()
+            engine = Engine(db, home_grant=grant)
+            self.addCleanup(engine.db.close)
+            run = engine.data["runs"][run["id"]]
+            steps = run["steps"]
+            late = deepcopy(original["steps"]["integration"])
+            if not valid:
+                late["evidence"]["build_manifest_sha256"] = "0" * 64
+            engine.heartbeat("mac", msg | {"result": late})
+            self.assertEqual(run["state"], "failed")
+            self.assertNotIn("task", engine.heartbeat("mac", msg))
+            sibling = steps["integration"]
+            self.assertEqual(sibling["state"], "success" if valid else "failed")
+            if not valid:
+                sibling["uncertain"] = True
+                with self.assertRaises(ValueError):
+                    engine.call("retry_step", retry)
+                self.assertEqual(steps["native"]["id"], native["id"])
+                sibling.pop("uncertain")
+            self.assertEqual(engine.call("retry_step", retry)["state"], "running")
+            with patch.object(engine, "schedule_remote") as remote:
+                engine.tick()
+                remote.assert_not_called()
+            for name in ("python311", "python313", "windows", "mac", "arm64", "build"):
+                self.assertEqual(steps[name], original["steps"][name])
+            again = engine.heartbeat("windows", msg)["task"]
+            self.assertEqual(again["step"], "native")
+            self.assertNotEqual(again["id"], native["id"])
+            self.assertEqual(steps["native"]["history"][-1]["id"], native["id"])
+            self.assertEqual(again["build"], native["build"])
+            mac = engine.heartbeat("mac", msg)["task"]
+            self.assertEqual(mac["step"], "update" if valid else "integration")
+            if not valid:
+                self.assertNotEqual(mac["id"], gui["id"])
+                self.assertEqual(steps["integration"]["history"][-1]["id"], gui["id"])
 
     def test_cache_integrity(self):
         from deploy.home_evidence import restore, seal
