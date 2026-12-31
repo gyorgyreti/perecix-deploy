@@ -201,7 +201,9 @@ class GitHubSource:
 
         inputs, ref, _ = contract(run, step)
         sha = self.grant.main
-        require(inputs["sha"] == sha and inputs["version"] == self.grant.version)
+        historical = run.get("mode") == "trial" and engine._source_readback(run, step)
+        if not historical:
+            require(inputs["sha"] == sha and inputs["version"] == self.grant.version)
         reads = {
             "",
             "git/ref/heads/main",
@@ -216,7 +218,7 @@ class GitHubSource:
                 "git/refs": ("creating_ref", {"ref": "refs/heads/" + ref, "sha": sha}),
                 WORKFLOW + "/dispatches": ("sending", {"ref": ref, "inputs": inputs}),
             }
-            if not step.get("intent")
+            if not historical and not step.get("intent")
             else {}
         )
 

@@ -136,9 +136,9 @@ def _controller_engine(path, grant):
     if grant is None:
         return Engine(path)
     active = grant if grant.expires > time.time() else None
-    if grant.mode == "local" or (active is None and grant.mode == "trial"):
+    if grant.mode == "local":
         return Engine(path, home_grant=active)
-    # Expired release credentials can only reconcile durable uncertain intents.
+    # Expired credentials can only reconcile durable uncertain intents.
     release = grant.mode == "release"
     return Engine(
         path,

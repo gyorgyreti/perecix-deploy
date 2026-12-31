@@ -550,11 +550,37 @@ class Engine:
 
     def _source_readback(self, run, step):
         from .home_github import GitHubSource
+        from .home_source import contract, positive
 
-        return (
+        if not (
             type(self.source_api) is GitHubSource
             and run["repo"] == HOME
-            and run.get("mode") == "release"
+            and self.data["runs"].get(run["id"]) is run
+            and run["steps"].get(step["step"]) is step
+            and step["state"] == "running"
+            and step["where"] == "github"
+            and step.get("intent")
+        ):
+            return False
+        if run.get("mode") == "trial":
+            try:
+                return (
+                    run["state"] in ("failed", "cancelled")
+                    and run.get("dry") is True
+                    and run.get("approved") is False
+                    and run.get("local_only") is False
+                    and run.get("branch") == "main"
+                    and step.get("workflow") == "source"
+                    and step.get("operation") == step["id"]
+                    and step.get("dispatch_phase") == "confirmed"
+                    and positive(step.get("remote"))
+                    and positive(step.get("workflow_id"))
+                    and step["intent"] == contract(run, step)[1]
+                )
+            except (KeyError, TypeError, ValueError):
+                return False
+        return (
+            run.get("mode") == "release"
             and self.source_api.grant.mode == "release"
             and self.source_api.grant.owner_approved is True
             and self.source_api.grant.candidate
@@ -562,11 +588,6 @@ class Engine:
             == run["sha"]
             and self.source_api.grant.version == run["version"]
             and run["state"] == "cancelled"
-            and self.data["runs"].get(run["id"]) is run
-            and run["steps"].get(step["step"]) is step
-            and step["state"] == "running"
-            and step["where"] == "github"
-            and step.get("intent")
             and step.get("dispatch_phase") in ("sending", "accepted", "confirmed")
         )
 
@@ -2033,7 +2054,9 @@ class Engine:
             before = json.dumps(self.data)
             for run_id, r in self.data["runs"].items():
                 if r["repo"] == "perecix-home":
-                    if not self._eligible(r):
+                    if not self._eligible(r) or (
+                        r.get("mode") == "trial" and r["state"] in ("failed", "cancelled")
+                    ):
                         self._stop_home(r)
                         if r["state"] == "cancelled" and r.get("mode") == "release":
                             pub = r["steps"]["publish"]
@@ -2045,11 +2068,9 @@ class Engine:
                             ):
                                 pub["readback"] = self._observe_home(r)
                                 pub["next_read"] = time.time() + 30
-                            for k, step in r["steps"].items():
-                                if k in SOURCE_CHECKS and self._source_readback(
-                                    r, step
-                                ):
-                                    self.schedule_remote(r, step)
+                        for k, step in r["steps"].items():
+                            if k in SOURCE_CHECKS and self._source_readback(r, step):
+                                self.schedule_remote(r, step)
                         continue
                     if self._home_managed(r) and r["state"] == "cancelled":
                         continue
@@ -2163,7 +2184,9 @@ class Engine:
                 ):
                     return
                 if self._home_managed(r) and (
-                    not self._eligible(r) or r["state"] == "cancelled"
+                    not self._eligible(r)
+                    or r["state"] == "cancelled"
+                    or (r.get("mode") == "trial" and r["state"] == "failed")
                 ):
                     self._stop_home(r)
                     return

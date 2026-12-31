@@ -191,6 +191,122 @@ class BoundSource(unittest.TestCase):
         self.process.assert_not_called()
 
 
+class TrialReadback(unittest.TestCase):
+    setUp = BoundSource.setUp
+    open = BoundSource.open
+    select = BoundSource.select
+    tick = BoundSource.tick
+    fake = BoundSource.fake
+    mode = "trial"
+
+    def api(self, repo, path, method="GET", **fields):
+        return test_home_source.Source.api(
+            self,
+            repo,
+            path.replace("actions/runs/43", "actions/runs/42"),
+            method,
+            **fields,
+        )
+
+    def pending_source(self, key, remote):
+        self.s = self.r["steps"][key]
+        self.s["excluded"] = ["mac", "windows"]
+        self.rows = []
+
+        def pending(row, jobs):
+            row.update(id=remote, status="in_progress", conclusion=None)
+            for job in jobs:
+                job["run_id"] = remote
+                if job["name"] == "Source " + key:
+                    job["conclusion"] = "failure"
+
+        self.change = pending
+        self.tick()
+        self.assertEqual(self.s["remote"], remote)
+        self.s["next"] = 10**12
+        return self.rows, self.jobs
+
+    def test_failed_after_restart(self):
+        from dataclasses import replace
+
+        first = self.pending_source("python311", 42)
+        second = self.pending_source("python313", 43)
+        self.r["steps"]["build"].update(state="failed", log="build failed")
+        self.engine.tick()
+        self.assertEqual(self.r["state"], "failed")
+        end = self.r["end"]
+        sha = "c" * 40
+        self.grant = replace(self.grant, main=sha, candidate=sha, version="1.2.4")
+        self.engine.data["products"][HOME].update(sha=sha, version="1.2.4")
+        self.engine.save()
+        self.engine.db.close()
+        self.open()
+        self.select()
+        self.process.reset_mock()
+        args = {
+            "repo": HOME,
+            "commit_sha": sha,
+            "configuration": {"mode": "trial", "version": "1.2.4"},
+        }
+
+        for key, (self.rows, self.jobs) in zip(
+            ("python311", "python313"), (first, second)
+        ):
+            self.s = self.r["steps"][key]
+            self.tick()
+            self.assertEqual(self.s["state"], "running")
+            with self.assertRaisesRegex(ValueError, "Already active"):
+                self.engine.call("start_deploy", args)
+            self.rows[0].update(status="completed", conclusion="failure")
+            self.tick()
+            self.assertEqual(self.s["remote_conclusion"], "failure")
+            self.assertEqual(self.s["state"], "cancelled")
+            self.assertNotIn("proof", self.s)
+        self.assertEqual(self.r["state"], "failed")
+        self.assertEqual(self.r["end"], end)
+        self.assertEqual(self.r["steps"]["build"]["log"], "build failed")
+        self.assertEqual(len(self.engine.data["runs"]), 1)
+        self.assertTrue(
+            all(call.args[0][6] == "GET" for call in self.process.call_args_list)
+        )
+        self.assertNotEqual(self.engine.call("start_deploy", args), self.key)
+
+    def test_uncertain_result_keeps_lock(self):
+        self.pending_source("python311", 42)
+        self.r["state"] = "failed"
+        row = self.rows[0]
+        row.update(status="completed", conclusion="failure")
+        for obj, field, value in (
+            (row, "conclusion", "unknown"),
+            (row, "head_sha", "a" * 40),
+            (row, "head_branch", "main"),
+            (row, "workflow_id", 9),
+            (self.jobs[0], "run_id", 99),
+            (self.s, "intent", "wrong"),
+            (self.s, "remote", None),
+        ):
+            with self.subTest(field=field), patch.dict(obj, {field: value}):
+                self.tick()
+                self.assertEqual(self.s["state"], "running")
+                self.assertNotIn("remote_conclusion", self.s)
+
+    def test_cancelled_expired_grant(self):
+        from dataclasses import replace
+
+        from deploy.cli import _controller_engine
+
+        self.pending_source("python311", 42)
+        self.engine.call("cancel_deploy", self.key)
+        self.engine.db.close()
+        self.engine = _controller_engine(self.db, replace(self.grant, expires=1))
+        self.select()
+        self.rows[0].update(status="completed", conclusion="failure")
+        self.tick()
+        self.assertEqual(self.s["remote_conclusion"], "failure")
+        self.assertEqual(self.r["state"], "cancelled")
+        self.assertEqual(len(self.posts), 2)
+
+
 class ReleaseSource(BoundSource):
     mode = "release"
 

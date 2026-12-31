@@ -96,16 +96,7 @@ def contract(r, s):
     return inputs, ref, title
 
 
-def proof(r, s, jobs):
-    inputs, ref, title = contract(r, s)
-    require(
-        s["intent"] == ref
-        and s["operation"] == s["id"]
-        and s["dispatch_phase"] == "confirmed"
-    )
-    require(
-        positive(s["remote"]) and positive(s["workflow_id"]) and positive(s["attempt"])
-    )
+def selected_job(r, s, jobs):
     require(len(jobs) == len(SOURCE_CHECKS) == len({j["id"] for j in jobs}))
     require({j["name"] for j in jobs} == {"Source " + k for k in SOURCE_CHECKS})
     for j in jobs:
@@ -119,16 +110,28 @@ def proof(r, s, jobs):
         if j["name"] != "Source " + s["step"]:
             require(j["conclusion"] == "skipped" and not j.get("steps"))
             continue
-        require(j["conclusion"] == "success")
-        steps = j["steps"]
-        required = required_steps(s["step"])
-        require([x["name"] for x in steps if x["name"] in required] == required)
-        require(
-            all(
-                x["status"] == "completed" and x["conclusion"] == "success"
-                for x in steps
-            )
-        )
+        selected = j
+    return selected
+
+
+def proof(r, s, jobs):
+    inputs, ref, title = contract(r, s)
+    require(
+        s["intent"] == ref
+        and s["operation"] == s["id"]
+        and s["dispatch_phase"] == "confirmed"
+    )
+    require(
+        positive(s["remote"]) and positive(s["workflow_id"]) and positive(s["attempt"])
+    )
+    j = selected_job(r, s, jobs)
+    require(j["conclusion"] == "success")
+    steps = j["steps"]
+    required = required_steps(s["step"])
+    require([x["name"] for x in steps if x["name"] in required] == required)
+    require(
+        all(x["status"] == "completed" and x["conclusion"] == "success" for x in steps)
+    )
     return seal(
         {
             "inputs": inputs,
@@ -190,7 +193,13 @@ def reconcile(engine, r, s, record, submit):
     inputs, ref, title = contract(r, s)
     full = "refs/heads/" + ref
     sha = r["sha"]
-    api = access.authorize(repo, sha)
+    historical = restricted and r.get("mode") == "trial" and r["state"] != "running"
+    if historical:
+        require(engine._source_readback(r, s))
+        api = access.request
+        require(api(repo, "")["full_name"] == OWNER + "/" + repo)
+    else:
+        api = access.authorize(repo, sha)
 
     def get(path):
         return api(repo, path)
@@ -320,6 +329,34 @@ def reconcile(engine, r, s, record, submit):
             require(not expired)
         return
     if not active():
+        if restricted and r.get("mode") == "trial":
+            # Never turn a discarded result into reusable source evidence.
+            conclusion = data["conclusion"]
+            require(
+                data["status"] == "completed"
+                and conclusion in ("success", "failure", "cancelled", "timed_out")
+                and row["status"] == "completed"
+                and row["conclusion"] == conclusion
+            )
+            result = get(path + "/attempts/1/jobs?per_page=100")
+            require(result["total_count"] == len(result["jobs"]))
+            job = selected_job(r, s, result["jobs"])
+            require(job["conclusion"] == conclusion)
+            with engine.lock:
+                require(
+                    engine.source_api is capability and engine._source_readback(r, s)
+                )
+                require(s["remote"] == data["id"] and s["intent"] == ref)
+                finish(
+                    s,
+                    "cancelled",
+                    remote_conclusion=conclusion,
+                    remote_job=job["id"],
+                    uncertain=False,
+                    reason="result_discarded",
+                )
+                engine.save()
+            return
         with engine.lock:
             if restricted and r.get("mode") == "release":
                 require(data["status"] == "completed")

@@ -80,7 +80,11 @@ class Startup(unittest.TestCase):
 
     def test_expired(self):
         with patch("time.time", return_value=self.expiry):
-            self.assertIsNone(self.start(self.trial).source_api)
+            trial = self.start(self.trial)
+            self.assertIsNone(trial.home_grant)
+            self.assertIsInstance(trial.source_api, home_github.GitHubSource)
+            self.assertIsNone(trial.metadata_api)
+            self.assertIsNone(trial.publication_api)
             engine = self.start(self.release)
             self.assertIsNone(engine.home_grant)
             self.assertIsInstance(engine.source_api, home_github.GitHubSource)
