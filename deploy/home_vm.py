@@ -17,7 +17,7 @@ from .packages import digest
 RUNNER = "/usr/local/libexec/perecix-disposable-arm64"
 
 
-def validate_request(argv, cwd, *, home, task, checkout_sha):
+def request_layout(argv, cwd, *, home, task, checkout_sha):
     """Check a snapshot only. Never execute argv or export the working tree."""
     require(task["step"] == "update")
     identity(task)
@@ -64,9 +64,16 @@ def validate_request(argv, cwd, *, home, task, checkout_sha):
     require(files[Path(IMAGE).name]["size"] <= 7 << 30)
     # Match prepare_trial's exact encoding, including duplicate-key rejection.
     expected = json.dumps(files).encode("ascii")
+    require({p.name for p in inputs.iterdir()} == set(files))
+    return inputs, manifest, expected, files
+
+
+def validate_request(argv, cwd, *, home, task, checkout_sha):
+    inputs, manifest, expected, files = request_layout(
+        argv, cwd, home=home, task=task, checkout_sha=checkout_sha
+    )
     with manifest.open("rb") as stream:
         require(stream.read(len(expected) + 1) == expected)
-    require({p.name for p in inputs.iterdir()} == set(files))
     for name, item in files.items():
         path = checked(inputs / name, False)
         require(path.stat().st_size == item["size"])
