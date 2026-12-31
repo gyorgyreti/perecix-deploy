@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import test_home_export as fixtures
 from deploy import home_trial_stage as stage
 from deploy.home import BUILD_FILES, IMAGE, PI_OUTPUTS, WEB_INPUTS, workshop_identity
 from deploy.home_evidence import build_origin, identity, seal
@@ -97,7 +98,7 @@ def check(args):
             "Fixture",
         )
 
-    def authorize(self):
+    def authorize(self, iid="sha256:" + "0" * 64):
         repo, t = self.repo, self.task
         t["sha"] = stage.head(repo)
 
@@ -119,7 +120,7 @@ def check(args):
             web_id=t["web_id"],
             web_manifest_sha256=t["web"]["manifest_sha256"],
             PERECIX_BOOT_TAG=tag,
-            workshop=workshop_identity(tag, "sha256:" + "0" * 64),
+            workshop=workshop_identity(tag, iid),
         )
         files = {n: stage.metadata(n.encode()) for n in BUILD_FILES}
         t["build"] = proof(
@@ -265,3 +266,106 @@ def check(args):
         with patch.object(stage, "write", inject), self.assertRaises(ValueError):
             self.stage()
         self.assertEqual(len(list(self.home.glob(".trial-*/unknown"))), 1)
+
+    def bundle_fixture(self):
+        fake = fixtures.ExportTest()
+        fake.setUp()
+        self.addCleanup(fake.doCleanups)
+        self.authorize(fake.pin["id"])
+        pin = self.task["build"]["workshop"]
+        fake.image["RepoTags"] = [pin["tag"]]
+        fake.env.update(
+            ROW=json.dumps([fake.image]),
+            PERECIX_BOOT_TAG=self.argv[4],
+            TOKEN="never-stage-this",
+        )
+        (fake.root / "fixture").write_bytes(fixtures.archive(fake.files))
+        self.fake = fake
+
+    def bundle(self):
+        return stage.stage_bundle(
+            self.home,
+            self.argv,
+            self.repo,
+            home=self.home,
+            task=self.task,
+            docker=self.fake.cli,
+            env=self.fake.env,
+        )
+
+    def test_bundle(self):
+        self.bundle_fixture()
+        root, receipt, expected, owned = self.bundle()
+        raw = (root / "manifest.json").read_bytes()
+        body = json.loads(raw)
+        self.assertEqual(stage.metadata(raw)["sha256"], expected)
+        self.assertEqual(seal(body), json.loads(receipt))
+        self.assertNotIn(b"never-stage-this", receipt)
+        self.assertEqual(body["sha"], self.task["sha"])
+        self.assertEqual(body["build_id"], self.task["build_id"])
+        self.assertEqual(
+            body["archive"],
+            seal(
+                dict(
+                    body["files"]["workshop.tar"],
+                    workshop=self.task["build"]["workshop"],
+                    run_id=self.task["run_id"],
+                    task_id=self.task["id"],
+                )
+            ),
+        )
+        actual = {
+            p.relative_to(root).as_posix(): stage.metadata(p.read_bytes())
+            for p in root.rglob("*")
+            if p.is_file()
+        }
+        actual.pop("manifest.json")
+        self.assertEqual(actual, body["files"])
+        self.assertEqual(len(actual), 25)
+        stage.cleanup(owned)
+        self.assertFalse(root.exists())
+
+    def test_bundle_rejection(self):
+        self.bundle_fixture()
+        fake = self.fake
+        with patch.object(
+            stage, "sources", return_value={n: b"" for n in stage.SOURCES}
+        ):
+            stage.shutil.disk_usage.return_value.free = stage.RESERVE + stage.LIMIT
+            with self.assertRaises(ValueError):
+                self.bundle()
+            self.assertFalse((fake.root / "called").exists())
+            stage.shutil.disk_usage.return_value.free = 64 << 30
+            fake.env["FAIL"] = "1"
+            with self.assertRaises(ValueError):
+                self.bundle()
+            self.assertFalse(list(self.home.glob(".trial-*")))
+            del fake.env["FAIL"]
+            original = stage.export_workshop
+
+            def corrupt(*args, **kwargs):
+                path, record = original(*args, **kwargs)
+                path.write_bytes(b"x" * record["size"])
+                return path, record
+
+            with (
+                patch.object(stage, "export_workshop", side_effect=corrupt) as save,
+                self.assertRaises(ValueError),
+            ):
+                self.bundle()
+            save.assert_called_once()
+            self.assertFalse(list(self.home.glob(".trial-*")))
+
+            def missing(*args, **kwargs):
+                path, record = original(*args, **kwargs)
+                path.unlink()
+                return path, record
+
+            with (
+                patch.object(stage, "export_workshop", side_effect=missing) as save,
+                self.assertRaises(FileNotFoundError),
+            ):
+                self.bundle()
+            save.assert_called_once()
+            # Missing owned entries stop cleanup, leaving the private root unshared.
+            self.assertEqual(len(list(self.home.glob(".trial-*"))), 1)

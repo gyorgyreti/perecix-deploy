@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 
 from .home import invalid_number, unique_fields, workshop_identity
+from .home_stage_paths import cleanup, remember, verify_owned
 
 LIMIT = 16 << 30
 RESERVE = 32 << 30
@@ -157,7 +158,7 @@ def verify_archive(stream, pin):
     check(used == files.keys())
 
 
-def export_workshop(parent, *, docker, env, pin):
+def export_workshop(parent, *, docker, env, pin, owned=None):
     """Pass the original CLI argv prefix, environment and verified build pin."""
     check(pin == workshop_identity(env["PERECIX_BOOT_TAG"], env["HOME_WORKSHOP_ID"]))
     parent = Path(parent)
@@ -190,12 +191,22 @@ def export_workshop(parent, *, docker, env, pin):
         and all(isinstance(tag, str) for tag in tags)
         and tags.count(pin["tag"]) == 1
     )
-    stage = Path(tempfile.mkdtemp(dir=parent, prefix=".workshop-"))
+    standalone = owned is None
+    if standalone:
+        stage = Path(tempfile.mkdtemp(dir=parent, prefix=".workshop-"))
+        owned = {}
+        remember(stage, owned)
+        check(stage.stat().st_dev == parent.stat().st_dev)
+    else:
+        check(next(iter(owned)) == parent)
+        verify_owned(owned)
+        stage = parent
     path = stage / "workshop.tar"
     try:
         digest = hashlib.sha256()
         size = 0
         with open(path, "x+b", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
+            remember(path, owned, os.fstat(stream.fileno()))
             cmd = [*docker, "image", "save", "--platform", "linux/arm64", pin["id"]]
             with subprocess.Popen(
                 cmd,
@@ -219,7 +230,9 @@ def export_workshop(parent, *, docker, env, pin):
                         proc.kill()
             verify_archive(stream, pin)
             check(shutil.disk_usage(stage).free >= RESERVE)
+        verify_owned(owned)
         return path, {"workshop": dict(pin), "size": size, "sha256": digest.hexdigest()}
     except BaseException:
-        shutil.rmtree(stage)
+        if standalone:
+            cleanup(owned)
         raise

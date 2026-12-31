@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import shutil
 import stat
@@ -10,6 +11,8 @@ import tempfile
 from pathlib import Path
 
 from .home_evidence import checked, identity, require, seal
+from .home_export import LIMIT, RESERVE, export_workshop
+from .home_stage_paths import cleanup, remember, verify_owned
 from .home_vm import request_layout
 
 # Review imports and shell references again whenever a dependency changes.
@@ -93,21 +96,6 @@ def stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def remember(path, owned):
-    info = path.lstat()
-    owned[path] = (info.st_dev, info.st_ino, info.st_mode)
-
-
-def verify_owned(owned):
-    for path, key in owned.items():
-        info = path.lstat()
-        require((info.st_dev, info.st_ino, info.st_mode) == key)
-        directory = stat.S_ISDIR(info.st_mode)
-        checked(path, directory)
-        if directory:
-            require(all(child in owned for child in path.iterdir()))
-
-
 def write(target, stream, expected, owned):
     missing = []
     for parent in target.parents:
@@ -121,7 +109,7 @@ def write(target, stream, expected, owned):
         remember(parent, owned)
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
     with os.fdopen(os.open(target, flags, 0o600), "w+b") as out:
-        remember(target, owned)
+        remember(target, owned, os.fstat(out.fileno()))
         left = expected["size"]
         digest = hashlib.sha256()
         while left:
@@ -178,6 +166,19 @@ def private(path, root=False):
 
 
 def stage_trial(parent, argv, cwd, *, home, task):
+    return _stage(parent, argv, cwd, home, task, None)
+
+
+def stage_bundle(parent, argv, cwd, *, home, task, docker, env):
+    """Share only the returned root read-only. Authenticate receipt and seal separately.
+
+    Keep exclusive control through unmount. Call cleanup with the host-only
+    ownership map afterwards. Never retry an uncertain export automatically.
+    """
+    return _stage(parent, argv, cwd, home, task, (docker, env))
+
+
+def _stage(parent, argv, cwd, home, task, export):
     """Caller owns the private parent and exclusive checkout/cache until return."""
     require(parent.is_absolute() and parent.resolve(strict=True) == parent)
     private(parent)
@@ -193,7 +194,8 @@ def stage_trial(parent, argv, cwd, *, home, task):
     pending[trial] = metadata(raw)
     require(
         shutil.disk_usage(parent).free
-        >= (32 << 30)
+        >= RESERVE
+        + (LIMIT + 39000 if export else 0)
         + sum(x["size"] for x in pending.values())
         + sum(map(len, data.values()))
     )
@@ -202,6 +204,7 @@ def stage_trial(parent, argv, cwd, *, home, task):
     owned = {}
     remember(root, owned)
     try:
+        require(root.stat().st_dev == parent.stat().st_dev)
         inventory = {}
         for name, blob in data.items():
             inventory[name] = metadata(blob)
@@ -214,21 +217,52 @@ def stage_trial(parent, argv, cwd, *, home, task):
         require(head(repo) == task["sha"])
         require(all(stamp(p.lstat()) == s for p, s in stamps.items()))
         verify_owned(owned)
-        return root, seal(
-            dict(
-                identity(task),
-                files=inventory,
-                build_id=task["build_id"],
-                build_manifest_sha256=task["build"]["manifest_sha256"],
-                workshop=task["build"]["workshop"],
-            )
+        body = dict(
+            identity(task),
+            files=inventory,
+            build_id=task["build_id"],
+            build_manifest_sha256=task["build"]["manifest_sha256"],
+            workshop=task["build"]["workshop"],
+        )
+        if export is None:
+            return root, seal(body)
+
+        docker, env = export
+        path, record = export_workshop(
+            root, docker=docker, env=env, pin=body["workshop"], owned=owned
+        )
+        require(
+            path == root / "workshop.tar" and record["workshop"] == body["workshop"]
+        )
+        inventory[path.name] = {k: record[k] for k in ("size", "sha256")}
+        body["archive"] = seal(dict(record, run_id=task["run_id"], task_id=task["id"]))
+        receipt = seal(body)
+        raw = json.dumps(body, sort_keys=True).encode()
+        write(root / "manifest.json", io.BytesIO(raw), metadata(raw), owned)
+        verify_owned(owned)
+        expected = dict(inventory, **{"manifest.json": metadata(raw)})
+        require(
+            {p.relative_to(root).as_posix() for p in owned if p.is_file()}
+            == expected.keys()
+        )
+        for name, item in expected.items():
+            target = root / name
+            with os.fdopen(open_input(target), "rb") as stream:
+                before = stamp(os.fstat(stream.fileno()))
+                require(before[2] == item["size"])
+                require(
+                    hashlib.file_digest(stream, "sha256").hexdigest() == item["sha256"]
+                )
+                require(before == stamp(target.lstat()))
+        require(head(repo) == task["sha"] and shutil.disk_usage(root).free >= RESERVE)
+        verify_owned(owned)
+        return (
+            root,
+            json.dumps(receipt, sort_keys=True).encode(),
+            receipt["manifest_sha256"],
+            owned,
         )
     except BaseException:
         private(root, True)
-        verify_owned(owned)
-        for path, (_, _, mode) in reversed(owned.items()):
-            if stat.S_ISDIR(mode):
-                path.rmdir()
-            else:
-                path.unlink()
+        cleanup(owned)
         raise
