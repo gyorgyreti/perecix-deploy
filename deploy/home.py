@@ -97,12 +97,11 @@ MIGRATIONS = ("tests.test_migration", "tests.test_boot_migration")
 
 
 def trial_runner():
-    # Only a provisioned disposable VM provider may implement this interface.
-    runner = Path("/usr/local/libexec/perecix-disposable-arm64")
-    if runner.is_file() and not runner.is_symlink() and os.access(runner, os.X_OK):
-        info = runner.stat()
-        if info.st_uid == 0 and not info.st_mode & 0o022:
-            return str(runner)
+    from . import tart_mac
+    from .home_vm import RUNNER
+
+    if tart_mac.installed():
+        return RUNNER
 
 
 def trial_commands(step, python, env, npm):
@@ -290,7 +289,7 @@ def pi_commands(path, env, launcher):
     ]
 
 
-def execute_home(step, host, path, env, stop, report, invoke):
+def execute_home(step, host, path, env, stop, report, invoke, *, update=None):
     if (step, host) in (
         ("api", "mac"),
         ("windows", "windows"),
@@ -365,7 +364,12 @@ def execute_home(step, host, path, env, stop, report, invoke):
             and not matches_workshop(docker, env, env["HOME_WORKSHOP_ID"])
         ):
             return failure
-        result = invoke(command, path, env, stop, report)
+        if step == "update" and command is commands[-1]:
+            if update is None:
+                return failure
+            result = update(command, docker)
+        else:
+            result = invoke(command, path, env, stop, report)
         if result:
             return result
         if step == "arm64" and command is commands[0]:

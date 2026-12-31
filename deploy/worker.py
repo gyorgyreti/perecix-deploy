@@ -244,7 +244,16 @@ def checkout_job(task, host, stop, report, home_env=None, runner=None):
             home_evidence.restore(HOME, producer, task["payload"], path)
             home_env["HOME_WORKSHOP_ID"] = task["payload"]["workshop"]["id"]
             home_env["PERECIX_BOOT_TAG"] = task["payload"]["PERECIX_BOOT_TAG"]
-        result = execute_home(task["step"], host, path, home_env, stop, report, invoke)
+        update = None
+        if task["step"] == "update":
+            from .home_provider import Assignment
+
+            update = Assignment(HOME, task, path, home_env, stop)
+        result = execute_home(
+            task["step"], host, path, home_env, stop, report, invoke, update=update
+        )
+        if update is not None and stop.is_set():
+            return {"state": "cancelled"}
         if result["state"] == "success":
             result["evidence"] = home_evidence.record(HOME, task, path, home_env)
         return result

@@ -481,6 +481,54 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
 HOST_PIN = None
 
 
+def installed():
+    """Only the isolated, system-installed Worker may advertise this provider."""
+    if HOST_PIN is None or sys.platform != "darwin":
+        return False
+    try:
+        root = Path("/Library/Perecix/worker")
+        if (
+            os.getuid() == 0
+            or os.getuid() != os.geteuid()
+            or platform.machine() != "arm64"
+            or not sys.flags.isolated
+            or not sys.flags.dont_write_bytecode
+            or Path(sys.executable) != root / "bin/python3"
+            or Path(__file__) != root / "deploy/tart_mac.py"
+        ):
+            return False
+        pending = [root]
+        paths = list(root.parents)
+        while paths or pending:
+            descend = not paths
+            path = pending.pop() if descend else paths.pop()
+            info = path.lstat()
+            if (
+                info.st_uid
+                or info.st_mode & 0o022
+                or not (
+                    stat.S_ISDIR(info.st_mode)
+                    or stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                )
+            ):
+                return False
+            if descend and stat.S_ISDIR(info.st_mode):
+                pending.extend(path.iterdir())
+        for name, module in tuple(sys.modules.items()):
+            if (name == "deploy" or name.startswith("deploy.")) and not Path(
+                module.__file__
+            ).resolve(strict=True).is_relative_to(root / "deploy"):
+                return False
+        proof = _host_proof()
+        preflight(boot=True, proof=proof)
+        with locked_template(proof.storage) as sources:
+            proof.check_template(sources)
+        return True
+    except Exception:  # noqa: BLE001 - incomplete installations cannot advertise
+        return False
+
+
 @dataclass(frozen=True)
 class _HostProof:
     storage: Path
@@ -551,8 +599,11 @@ class _Update:
     task: dict
     run: str
     snapshot: dict
+    stop: object = None
 
     def verify(self):
+        if self.stop is not None and self.stop.is_set():
+            raise Blocked("cancelled")
         stage.verify_owned(self.owned)
         if any(stamp(p.lstat()) != key for p, key in self.snapshot.items()):
             raise Blocked("stage-changed")
@@ -569,7 +620,9 @@ class _Update:
         )
 
 
-def run_update(*, parent, argv, cwd, home, task, run, docker, env, expected_seal):
+def run_update(
+    *, parent, argv, cwd, home, task, run, docker, env, expected_seal, stop=None
+):
     """Internal entry for an authenticated assignment and independently supplied seal."""
     try:
         proof = _host_proof()
@@ -580,10 +633,14 @@ def run_update(*, parent, argv, cwd, home, task, run, docker, env, expected_seal
         ):
             raise Blocked("assignment")
         storage, tart, expected = preflight(boot=True, proof=proof)
+        if stop is not None and stop.is_set():
+            raise Blocked("cancelled")
         root, receipt, seal, owned = stage.stage_bundle(
-            parent, argv, cwd, home=home, task=task, docker=docker, env=env
+            parent, argv, cwd, home=home, task=task, docker=docker, env=env, stop=stop
         )
         try:
+            if callable(expected_seal):
+                expected_seal = expected_seal(receipt)
             if seal != expected_seal or any(
                 c in str(root.relative_to(root.anchor)) for c in ":,\r\n"
             ):
@@ -597,7 +654,9 @@ def run_update(*, parent, argv, cwd, home, task, run, docker, env, expected_seal
                 task,
                 run,
                 {p: stamp(p.lstat()) for p in owned},
+                stop,
             )
+            update.verify()
         except BaseException:
             stage.cleanup(owned)
             raise
@@ -854,7 +913,10 @@ def _run_clone(home, tart, expected, update=None):
     try:
         session.update = update
         with session.log, private_storage(home, session) as env:
-            return boot(session, env, tart, expected)
+            result = boot(session, env, tart, expected)
+        if not (session.cleaned and session.stopped and session.exec_stopped):
+            raise Blocked("cleanup-unconfirmed")
+        return result
     finally:
         if session.cleaned:
             if identity(journal.lstat()) != key:

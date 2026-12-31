@@ -158,7 +158,7 @@ def verify_archive(stream, pin):
     check(used == files.keys())
 
 
-def export_workshop(parent, *, docker, env, pin, owned=None):
+def export_workshop(parent, *, docker, env, pin, owned=None, stop=None):
     """Pass the original CLI argv prefix, environment and verified build pin."""
     check(pin == workshop_identity(env["PERECIX_BOOT_TAG"], env["HOME_WORKSHOP_ID"]))
     parent = Path(parent)
@@ -215,7 +215,17 @@ def export_workshop(parent, *, docker, env, pin, owned=None):
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
             ) as proc:
-                timer = threading.Timer(600, proc.kill)
+
+                def watchdog():
+                    for _ in range(2400):
+                        if finished.wait(0.25):
+                            return
+                        if stop is not None and stop.is_set():
+                            break
+                    proc.kill()
+
+                finished = threading.Event()
+                timer = threading.Thread(target=watchdog)
                 timer.start()
                 try:
                     while part := proc.stdout.read(BLOCK):
@@ -223,9 +233,10 @@ def export_workshop(parent, *, docker, env, pin, owned=None):
                         check(size <= LIMIT)
                         digest.update(part)
                         stream.write(part)
-                    check(proc.wait() == 0)
+                    check(proc.wait() == 0 and (stop is None or not stop.is_set()))
                 finally:
-                    timer.cancel()
+                    finished.set()
+                    timer.join()
                     if proc.poll() is None:
                         proc.kill()
             verify_archive(stream, pin)

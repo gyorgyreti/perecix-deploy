@@ -766,14 +766,23 @@ def verify_outputs(folder, *args, **kwargs):
         with patch("deploy.worker.trial_runner", return_value=None):
             self.assertEqual(self.job("mac", **update)["state"], "infra")
         self.invoke.reset_mock()
-        with patch("deploy.worker.trial_runner", return_value=RUNNER):
+        with (
+            patch("deploy.worker.trial_runner", return_value=RUNNER),
+            patch("deploy.tart_mac.installed", return_value=True),
+            patch(
+                "deploy.tart_mac.run_update",
+                return_value={"status": "passed", "retry": False},
+            ) as provider,
+        ):
             with patch.object(self, "image_id", "sha256:" + "f" * 64):
                 stale = self.job("mac", **dict(update, id="f" * 32))
                 self.assertEqual(stale["state"], "failed")
                 self.invoke.assert_not_called()
             result = self.job("mac", **update)
         self.assertTrue(valid_result(update, result))
-        command, checkout, env, *_ = self.invoke.call_args.args
+        command, checkout, env = (
+            provider.call_args.kwargs[k] for k in ("argv", "cwd", "env")
+        )
         self.assertEqual(
             command,
             [
@@ -841,7 +850,7 @@ def verify_outputs(folder, *args, **kwargs):
             finally:
                 artifact.write_bytes(data)
         self.assertEqual(
-            self.invoke.call_args_list[-2].args[0][1:],
+            self.invoke.call_args_list[-1].args[0][1:],
             ["-m", "unittest", "tests.test_migration", "tests.test_boot_migration"],
         )
         self.assertFalse(valid_result(dict(update, sha="0" * 40), result))

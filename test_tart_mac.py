@@ -463,6 +463,8 @@ with open(sys.argv[1], "r+") as stream:
                     self.enterContext(
                         patch.object(mac.time, "monotonic", return_value=float("inf"))
                     )
+                elif fault == "cancel":
+                    update["inputs"]["stop"].set()
                 elif fault == "lost":
                     child.poll.return_value = 1
                 elif fault == "sink":
@@ -572,7 +574,7 @@ class Provider(unittest.TestCase):
             (b"unknown", ""),
             *(
                 (mac.transfer.guest.encode(passed), reason)
-                for reason in ("stuck", "deadline", "lost", "sink")
+                for reason in ("stuck", "deadline", "lost", "sink", "cancel")
             ),
         ):
             with (
@@ -584,6 +586,7 @@ class Provider(unittest.TestCase):
                 staged = trial.bundle()
                 root, receipt, seal, _ = staged
                 inputs["expected_seal"] = seal
+                inputs["stop"] = mac.threading.Event()
                 bundle.reset_mock()
                 bundle.return_value = staged
                 fixture = Storage()
@@ -627,6 +630,7 @@ class Provider(unittest.TestCase):
                         task=trial.task,
                         docker=trial.fake.cli,
                         env=trial.fake.env,
+                        stop=inputs["stop"],
                     )
                     self.assertEqual(
                         result,

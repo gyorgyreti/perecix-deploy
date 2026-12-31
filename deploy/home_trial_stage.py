@@ -171,13 +171,13 @@ def stage_trial(parent, argv, cwd, *, home, task):
     return _stage(parent, argv, cwd, home, task, None)
 
 
-def stage_bundle(parent, argv, cwd, *, home, task, docker, env):
+def stage_bundle(parent, argv, cwd, *, home, task, docker, env, stop=None):
     """Share only the returned root read-only. Authenticate receipt and seal separately.
 
     Keep exclusive control through unmount. Call cleanup with the host-only
     ownership map afterwards. Never retry an uncertain export automatically.
     """
-    return _stage(parent, argv, cwd, home, task, (docker, env))
+    return _stage(parent, argv, cwd, home, task, (docker, env, stop))
 
 
 def _stage(parent, argv, cwd, home, task, export):
@@ -229,9 +229,10 @@ def _stage(parent, argv, cwd, home, task, export):
         if export is None:
             return root, seal(body)
 
-        docker, env = export
+        docker, env, stop = export
+        require(stop is None or not stop.is_set())
         path, record = export_workshop(
-            root, docker=docker, env=env, pin=body["workshop"], owned=owned
+            root, docker=docker, env=env, pin=body["workshop"], owned=owned, stop=stop
         )
         require(
             path == root / "workshop.tar" and record["workshop"] == body["workshop"]
@@ -248,6 +249,7 @@ def _stage(parent, argv, cwd, home, task, export):
             == expected.keys()
         )
         for name, item in expected.items():
+            require(stop is None or not stop.is_set())
             target = root / name
             with os.fdopen(open_input(target), "rb") as stream:
                 before = stamp(os.fstat(stream.fileno()))
