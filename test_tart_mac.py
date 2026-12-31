@@ -16,7 +16,7 @@ class Entry(unittest.TestCase):
             patch.object(sys, "platform", "win32"),
             patch.object(subprocess, "Popen") as start,
         ):
-            for args in ([], ["--probe"], ["--storage-only"]):
+            for args in ([], ["--probe"], ["--storage-only"], ["--vm-probe"]):
                 self.assertEqual(mac.main(args), 1)
             start.assert_not_called()
 
@@ -270,3 +270,135 @@ with open(sys.argv[1], "r+") as stream:
             os.link(disk, self.home / "alias")
         self.assertEqual(mac.main(["--storage-only"]), 1)
         self.space.assert_not_called()
+
+    def fake_boot(self, fault=""):
+        import queue
+        import time
+        from unittest.mock import MagicMock
+
+        binary = sys.executable
+        self.enterContext(
+            patch.object(
+                mac,
+                "preflight",
+                return_value=(self.home, binary, mac.stamp(os.stat(binary))),
+            )
+        )
+        self.enterContext(patch.object(mac.socket, "AF_UNIX", 1, create=True))
+        peer, end = MagicMock(), MagicMock()
+        end.fileno.return_value = 19
+        packets = queue.Queue()
+
+        def receive(size):
+            try:
+                return packets.get(timeout=0.01)
+            except queue.Empty:
+                raise TimeoutError from None
+
+        peer.recv.side_effect = receive
+        self.enterContext(
+            patch.object(mac.socket, "socketpair", return_value=(peer, end))
+        )
+        child = Mock(pid=77)
+        child.poll.return_value = None
+
+        def start(cmd, **opts):
+            self.assertEqual(
+                cmd, [binary, "run", cmd[2], "--no-graphics", "--net-fd=19"]
+            )
+            self.assertNotEqual(cmd[2], mac.TEMPLATE)
+            self.assertEqual(opts["pass_fds"], (19,))
+            self.env = opts["env"]
+            self.clone_vm = Path(self.env["TART_HOME"]) / "vms" / cmd[2]
+            for name in mac.FILES:
+                (self.clone_vm / name).write_bytes(b"modified")
+            if fault == "foreign":
+                (self.clone_vm / "unknown").touch()
+            if fault == "replace":
+                (self.clone_vm / "disk.img").rename(self.clone_vm / "old")
+                (self.clone_vm / "disk.img").write_bytes(b"foreign")
+            packets.put(bytes(6) + bytes.fromhex("020000000001") + bytes(48))
+            return child
+
+        def wait(timeout):
+            self.assertTrue(self.clone_vm.exists())
+            if fault == "stuck":
+                raise subprocess.TimeoutExpired("run", timeout)
+            child.poll.return_value = -15
+            return -15
+
+        child.wait.side_effect = wait
+        self.enterContext(patch.object(subprocess, "Popen", side_effect=start))
+
+        def execute(cmd, **opts):
+            self.assertEqual(cmd[:4], [binary, "exec", self.clone_vm.name, "--"])
+            self.assertEqual(opts["env"], self.env)
+            self.assertLessEqual(opts["timeout"], 5)
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired("exec", 5)
+            if "link" in cmd:
+                out = b'[{"ifname":"lo","link_type":"loopback"},{"ifname":"enp0s1","link_type":"ether","address":"02:00:00:00:00:01"}]'
+                if fault == "extra":
+                    out = out[:-1] + b",{}]"
+            elif "route" in cmd:
+                out = (
+                    b'[{"dev":"enp0s1","dst":"default"}]' if fault == "route" else b"[]"
+                )
+            elif cmd[-1] == "192.0.2.1":
+                self.assertNotIn(fault, ("extra", "route", "root"))
+                if fault != "missing":
+                    packets.put(
+                        bytes(6)
+                        + bytes.fromhex("020000000001")
+                        + bytes.fromhex("08060001080006040001")
+                        + bytes(16)
+                        + bytes([192, 0, 2, 1])
+                    )
+                time.sleep(0.04)
+                out = b"Sent 1 probes (1 broadcast(s))\nReceived 0 response(s)"
+            elif cmd[-1] == "-m":
+                time.sleep(0.03)
+                out = b"aarch64"
+            elif cmd[-1] == "-u":
+                out = b"1" if fault == "root" else b"0"
+            else:
+                out = b"00000000-1111-4222-8333-000000000000"
+            return subprocess.CompletedProcess(cmd, 0, out)
+
+        self.enterContext(patch.object(subprocess, "run", side_effect=execute))
+        if fault == "timeout":
+            self.enterContext(
+                patch.object(mac.time, "monotonic", side_effect=[0, 0, 0, 120])
+            )
+        result = mac.main(["--vm-probe"])
+        child.terminate.assert_called_once()
+        peer.send.assert_not_called()
+        self.assertEqual(
+            (self.vm / "disk.img").read_bytes(), b'{"os":"linux","arch":"arm64"}'
+        )
+        return result
+
+    def test_boot(self):
+        self.assertEqual(self.fake_boot(), 0)
+        self.assertEqual(os.listdir(self.home), ["vms"])
+
+    def test_boot_rejected(self):
+        for fault in ("root", "extra", "route", "missing", "timeout"):
+            with self.subTest(fault=fault):
+                self.assertEqual(self.fake_boot(fault), 1)
+                self.assertEqual(os.listdir(self.home), ["vms"])
+
+    def test_unconfirmed_stop(self):
+        self.assertEqual(self.fake_boot("stuck"), 1)
+        self.assertTrue((self.home / ".vm-probe.lock").exists())
+        self.assertTrue((self.clone_vm / "disk.img").exists())
+        self.assertEqual(mac.main(["--vm-probe"]), 1)
+
+    def test_foreign(self):
+        self.assertEqual(self.fake_boot("foreign"), 1)
+        self.assertTrue((self.clone_vm / "unknown").exists())
+
+    @unittest.skipUnless(os.name == "posix", "rename open file")
+    def test_replaced(self):
+        self.assertEqual(self.fake_boot("replace"), 1)
+        self.assertEqual((self.clone_vm / "disk.img").read_bytes(), b"foreign")

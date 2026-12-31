@@ -1,7 +1,8 @@
-"""Owner macOS checks, no VM / Tulajdonosi macOS-próba VM nélkül."""
+"""Owner macOS checks / Tulajdonosi macOS-próba."""
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import platform
@@ -13,11 +14,12 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .tart_probe import TEMPLATE, Blocked
+from .tart_probe import TEMPLATE, Blocked, record
 
 # Even a CLI that unexpectedly initializes storage must fail before creating it.
 ENV = {
@@ -183,10 +185,13 @@ def check_space(home):
 
 
 @contextmanager
-def private_storage(home):
+def private_storage(home, session=None):
     device = home.stat().st_dev
-    root = home / (".probe-" + secrets.token_hex(16))
-    vm = root / "vms" / TEMPLATE
+    root = home / (".probe-" + secrets.token_hex(8 if session else 16))
+    name = TEMPLATE if session is None else session.name
+    vm = root / "vms" / name
+    mutable = False
+    pins = ExitStack()
     folders = {}
     copies = {}
 
@@ -195,13 +200,18 @@ def private_storage(home):
             if check_folder(path, device, private=True) != key:
                 raise Blocked("private-folder-changed")
         for path, expected in copies.items():
-            if file_stamp(path, device) != expected:
+            actual = file_stamp(path, device)
+            if actual[0] != expected[0] or (not mutable and actual != expected):
                 raise Blocked("private-file-changed")
 
     try:
         with locked_template(home) as sources:
             check_space(home)
-            for path in (root, vm.parent, vm):
+            layout = [root, vm.parent, vm]
+            if session:
+                layout.extend([root / "tmp", root / "cache"])
+                record(session.log, root=root.name, name=name)
+            for path in layout:
                 path.mkdir(mode=0o700)
                 folders[path] = check_folder(path, device, private=True)
             originals = {identity(os.fstat(s.fileno())) for s in sources.values()}
@@ -216,24 +226,63 @@ def private_storage(home):
                 verify_copy(source, path, expected)
             validate()
             for path, names in (
-                (root, {"vms"}),
-                (vm.parent, {TEMPLATE}),
+                (root, {"vms", "tmp", "cache"} if session else {"vms"}),
+                (vm.parent, {vm.name}),
                 (vm, set(FILES)),
             ):
                 if set(os.listdir(path)) != names:
                     raise Blocked("private-layout")
             check_space(root)
+        if session:
+            for path, expected in copies.items():
+                pinned = pins.enter_context(open_checked(path, expected))
+                if path.name == "config.json":
+                    config = pinned
+            record(
+                session.log,
+                folders=[(str(p.relative_to(root)), k) for p, k in folders.items()],
+                files={p.name: v[0] for p, v in copies.items()},
+            )
+            validate()
+            mutable = True
         yield dict(ENV, TART_HOME=str(root))
-    finally:
-        # Never recurse or remove a name we did not create and identify.
         validate()
-        for path in copies:
-            path.unlink()
-        for path in reversed(folders):
-            path.rmdir()
+    finally:
+        with pins:
+            if session and not session.stopped:
+                raise Blocked("stop-unconfirmed")
+            # Never recurse or remove a name we did not create and identify.
+            validate()
+            if mutable:
+                lock_config(config)
+            if os.name == "nt":  # Fixture files cannot be removed while open.
+                pins.close()
+            validate()
+            for path in copies:
+                path.unlink()
+            for path in reversed(folders):
+                path.rmdir()
+            if session:
+                session.cleaned = True
 
 
-def preflight():
+def verified_tart(path):
+    binary = Path(path).resolve(strict=True)
+    info = binary.stat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid not in (0, os.geteuid())
+        or info.st_mode & 0o6022
+    ):
+        raise Blocked("binary-permissions")
+    with open_checked(binary, stamp(info)) as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != os.environ.get("PERECIX_TART_SHA256"):
+        raise Blocked("binary-pin")
+    return str(binary), stamp(info)
+
+
+def preflight(*, boot=False):
     if sys.platform != "darwin" or platform.machine() != "arm64" or os.geteuid() == 0:
         raise Blocked("requires-unprivileged-apple-silicon")
     home = Path(os.environ.get("TART_HOME", Path.home() / ".tart"))
@@ -242,6 +291,8 @@ def preflight():
     tart = shutil.which("tart", path="/opt/homebrew/bin:/usr/local/bin")
     if not tart:
         raise Blocked("missing-tart")
+    if boot:
+        tart, expected = verified_tart(tart)
     version = read_command(tart, "--version").decode().strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .()+_-]{0,79}", version):
         raise Blocked("version")
@@ -266,7 +317,7 @@ def preflight():
         raise Blocked("volume")
     if Path(disk["MountPoint"]).stat().st_dev != home.stat().st_dev:
         raise Blocked("volume")
-    return home
+    return (home, tart, expected) if boot else home
 
 
 def discard_child(command, timeout=5):
@@ -323,6 +374,236 @@ sys.exit(1)
 """
 
 
+class Session:
+    def __init__(self, log):
+        self.log = log
+        self.name = "p-" + secrets.token_hex(8)
+        self.stopped = True
+        self.cleaned = False
+
+
+class Sink:
+    def __init__(self):
+        self.done = threading.Event()
+        self.source = None
+        self.requests = 0
+        self.failed = False
+
+    def drain(self, peer):
+        try:
+            peer.settimeout(0.05)
+            while not self.done.is_set():
+                try:
+                    frame = peer.recv(65536)
+                except TimeoutError:
+                    continue
+                if len(frame) < 14:
+                    self.failed = True
+                    return
+                if self.source is None:
+                    self.source = frame[6:12]
+                elif self.source != frame[6:12]:
+                    self.failed = True
+                    return
+                if (
+                    len(frame) >= 42
+                    and frame[12:22] == bytes.fromhex("08060001080006040001")
+                    and frame[38:42] == bytes([192, 0, 2, 1])
+                ):
+                    self.requests += 1
+        except OSError:
+            self.failed = True
+
+
+def stop_child(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=3)
+    if child.poll() is None:
+        raise Blocked("stop-unconfirmed")
+
+
+def boot(session, env, tart, expected):
+    deadline = time.monotonic() + 120
+    sink = Sink()
+    peer, endpoint = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    options = {
+        "cwd": "/",
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Blocked("boot-timeout")
+        if sink.failed or not thread.is_alive():
+            raise Blocked("discard-failed")
+        if stamp(os.stat(tart)) != expected:
+            raise Blocked("binary-changed")
+        return left
+
+    def agent(*args, retry=False):
+        while True:
+            if child.poll() is not None:
+                raise Blocked("early-exit")
+            limit = min(5, remaining())
+            try:
+                result = subprocess.run(
+                    [tart, "exec", session.name, "--", *args],
+                    stdout=subprocess.PIPE,
+                    timeout=limit,
+                    check=False,
+                    **options,
+                )
+            except subprocess.TimeoutExpired:
+                if not retry:
+                    raise
+            else:
+                remaining()
+                if child.poll() is not None:
+                    raise Blocked("early-exit")
+                if result.returncode == 0:
+                    return result.stdout.strip()
+                if not retry:
+                    raise Blocked("agent")
+            time.sleep(min(0.5, remaining()))
+
+    with peer, endpoint:
+        thread = threading.Thread(target=sink.drain, args=(peer,), daemon=True)
+        thread.start()
+        try:
+            fd = endpoint.fileno()
+            remaining()
+            session.stopped = False
+            child = subprocess.Popen(
+                [tart, "run", session.name, "--no-graphics", f"--net-fd={fd}"],
+                pass_fds=(fd,),
+                stdout=subprocess.DEVNULL,
+                **options,
+            )
+            try:
+                endpoint.close()
+                record(session.log, pid=child.pid)
+                if agent("/usr/bin/uname", "-m", retry=True) != b"aarch64":
+                    raise Blocked("guest-arch")
+                read_id = ("/usr/bin/cat", "/proc/sys/kernel/random/boot_id")
+                token = agent(*read_id)
+                if not re.fullmatch(
+                    rb"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", token
+                ):
+                    raise Blocked("boot-id")
+                record(session.log, boot=token.decode())
+                root = ("/usr/bin/sudo", "-n", "--")
+                if agent(*root, "/usr/bin/id", "-u") != b"0":
+                    raise Blocked("guest-root")
+                ip = (*root, "/usr/sbin/ip", "-j")
+
+                def network():
+                    links = json.loads(agent(*ip, "link", "show"))
+                    if (
+                        not isinstance(links, list)
+                        or len(links) != 2
+                        or not all(isinstance(x, dict) for x in links)
+                    ):
+                        raise Blocked("adapters")
+                    if (
+                        len(
+                            [
+                                x
+                                for x in links
+                                if x.get("ifname") == "lo"
+                                and x.get("link_type") == "loopback"
+                            ]
+                        )
+                        != 1
+                    ):
+                        raise Blocked("loopback")
+                    nic = next((x for x in links if x.get("ifname") != "lo"), {})
+                    name = nic.get("ifname")
+                    if (
+                        nic.get("link_type") != "ether"
+                        or not isinstance(name, str)
+                        or not re.fullmatch("en[a-z0-9]+|eth[0-9]+", name)
+                    ):
+                        raise Blocked("ethernet")
+                    counts = []
+                    for family in ("-4", "-6"):
+                        routes = json.loads(
+                            agent(*ip, family, "route", "show", "table", "all")
+                        )
+                        if not isinstance(routes, list) or any(
+                            not isinstance(r, dict)
+                            or r.get("dev") not in ("lo", name)
+                            or "gateway" in r
+                            or r.get("dst") in (None, "default", "0.0.0.0/0", "::/0")
+                            or "nexthops" in r
+                            for r in routes
+                        ):
+                            raise Blocked("routes")
+                        counts.append(len(routes))
+                    record(session.log, ethernet=1, routes=counts)
+                    if not sink.source or nic.get("address") != sink.source.hex(":"):
+                        raise Blocked("adapter-control")
+                    return name
+
+                name = network()
+                before = sink.requests
+                # iputils arping prints a summary even on a no-reply exit.
+                report = agent(
+                    *root,
+                    "/usr/bin/arping",
+                    "-D",
+                    "-I",
+                    name,
+                    "-c",
+                    "1",
+                    "-w",
+                    "2",
+                    "192.0.2.1",
+                )
+                if (
+                    b"Sent 1 probes" not in report
+                    or b"Received 0 response" not in report
+                    or sink.requests <= before
+                ):
+                    raise Blocked("arp-control")
+                if network() != name or agent(*read_id) != token:
+                    raise Blocked("guest-changed")
+                remaining()
+            finally:
+                stop_child(child)
+                session.stopped = True
+        finally:
+            sink.done.set()
+            thread.join(1)
+            if thread.is_alive() or sink.failed:
+                raise Blocked("discard-failed")
+
+
+def vm_probe(home, tart, expected):
+    journal = home / ".vm-probe.lock"
+    fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    key = identity(os.fstat(fd))
+    session = Session(os.fdopen(fd, "w", encoding="ascii"))
+    try:
+        with session.log, private_storage(home, session) as env:
+            boot(session, env, tart, expected)
+    finally:
+        if session.cleaned:
+            if identity(journal.lstat()) != key:
+                raise Blocked("journal-changed")
+            journal.unlink()
+    print(
+        "One Ethernet adapter, no default route, ARP discarded / Egy Ethernet-adapter, nincs alapútvonal, ARP eldobva"
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
@@ -336,8 +617,19 @@ def main(argv=None):
         action="store_true",
         help="Synthetic socket test only / Csak szintetikus foglalatpróba",
     )
+    modes.add_argument(
+        "--vm-probe",
+        action="store_true",
+        help="Synthetic VM only / Csak szintetikus VM",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.vm_probe:
+            vm_probe(*preflight(boot=True))
+            print(
+                "Synthetic boot and agent passed / Szintetikus indulás és agent rendben"
+            )
+            return 0
         home = preflight()
         print("Preflight passed / Előellenőrzés rendben")
         if args.storage_only:
