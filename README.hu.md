@@ -48,7 +48,7 @@ A deploy/profiles.py tartalmazza a támogatott gépeket, a rögzített parancsok
 | App | NSIS, tesztek és hub.exe | DMG, archívum, tesztek és hub | — |
 | Notes | NSIS és notes-core | DMG, archívum és helyi tesztek | APK és emulátorpróbák |
 | Safe | NSIS és vault-core | DMG, archívum, vault-core és a kulcskarika tesztprogramja | APK és emulátorpróbák |
-| Scripts | NSIS, Rust- és Python-tesztek | — | — |
+| Scripts | NSIS, Rust- és Python-tesztek | DMG, archívum, Rust- és Python-tesztek (python3.13 kell hozzá) | — |
 
 A Notes és Safe esetén a {"mode":"trial","windows":"windows","mac":"mac","android":"auto"} egyetlen Android-lépést indít. Az automatikus sorrend Mac, Windows, majd GitHub. A kiválasztott gép elsőbbséget kap. A korábbi github beállítás mellett is a kompatibilis helyi gép az első. A helyi próba minden szükséges platformhoz saját gépet igényel. A list_workers mutatja a képességeket, a get_release_plan a kiosztást. Az Androidhoz szükséges a meglévő JDK, SDK, NDK, a megfelelő API 35 emulátorkép és a termék buildhez használt klienskonfigurációja.
 
@@ -75,7 +75,7 @@ A Worker nem hoz létre és nem indít virtuális gépet. A [kísérleti megold�
 | Capture | windows, macos | Az ellenőrzött binárisokkal telepítés, valódi képernyő, vágólap és felvétel. Macen fájltársítás, tanúsítvány, végleges DMG és indítási próba is kell. A mintaképes és Chrome-tesztek helyiek. |
 | Notes | windows-trial, macos-trial | Post-it adatok átvétele és a telepített alkalmazás próbája tiszta profillal. |
 | Safe | windows-trial, macos-trial | Rendszerkulcstár, beállítások, telepítés és korábbi változat frissítése. A böngészőkapcsolat próbája helyi. |
-| Scripts | windows-trial | Rendszergazdai telepítés, egy script jóváhagyása és futtatása valódi egérrel, frissítés, eltávolítás. |
+| Scripts | windows-trial, macos-trial | Telepítés, egy script jóváhagyása és futtatása, frissítés; Windowson rendszergazdaként, valódi egérrel, a végén eltávolítással. |
 | Notes, Safe | android-sign | Az igazolt APK aláírása védett kulccsal. Nincs újrafordítás vagy felhős emulátor. |
 
 Teljes próbában nincs Release. Jóváhagyott kiadáskor a védett Release feladat aláírja és ellenőrzi a frissítőfájlokat. A Controller a Releases API-val publikál. Az App lista- és mobilfolyamata külön kézi művelet. Kieséskor csak a hiányzó platform munkája kerülhet át. Foglalt gépre várunk, teszthibánál megállunk. A Controller a helyi átadás alapján ellenőrzi a GitHub-feladatok tényleges lépéseit. A webes felület és az MCP `trial_routes` mezője, valamint a Build feladatlistája mutatja a helyeket, indokokat és időket. A kihagyott feladat nem jelent géphasználatot.

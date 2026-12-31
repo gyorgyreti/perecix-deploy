@@ -147,7 +147,12 @@ class LocalFirst(unittest.TestCase):
                     )
 
     def test_windows_only_archive(self):
+        from deploy import publication
+        from deploy.profiles import profile
+
         repo, name = "perecix-scripts", "scripts-setup.exe"
+        only = {repo: profile("Perecix-Scripts", hosts=("windows",))}
+        self.enterContext(patch.dict(publication.PRODUCTS, only))
         url = f"https://github.com/gyorgyreti/{repo}/releases/download/v1.0.1/{name}"
         for names, good in [([name], True), (["other.dmg"], False)]:
             f = io.BytesIO()

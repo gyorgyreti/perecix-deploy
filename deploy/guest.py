@@ -49,6 +49,7 @@ SUITES = {
     },
     "perecix-scripts": {
         "windows": ["Install, approve and run a script, update, uninstall"],
+        "mac": ["Start, approve and run a script, update"],
     },
 }
 

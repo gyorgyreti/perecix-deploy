@@ -98,8 +98,7 @@ PRODUCTS = {
         mobile=True,
         extras={"mac": ["keychain-test"], "windows": ["keychain-test.exe"]},
     ),
-    # Windows only: there is no Mac version yet.
-    "perecix-scripts": profile("Perecix-Scripts", hosts=("windows",)),
+    "perecix-scripts": profile("Perecix-Scripts"),
     "perecix-home": dict(
         version="VERSION",
         local=True,
@@ -242,7 +241,8 @@ def capabilities(host):
     ):
         return caps
     caps += ["git", "build-here", "capture", "app"]
-    if win:
+    # Its tests run scripts with the Python they are made for.
+    if win or shutil.which("python3.13"):
         caps.append("scripts")
     if chrome_path(host).is_file():
         caps.append("extension")
