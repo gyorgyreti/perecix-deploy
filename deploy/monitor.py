@@ -52,12 +52,12 @@ def snapshot(data):
         run["steps"] = {}
         for name, s in r["steps"].items():
             step = pick(
-                s, "step where needs state attempt start end queued remote code reason"
+                s, "step where needs state attempt start end queued remote code reason progress"
             )
             if r["repo"] == HOME:
                 step = pick(
                     s,
-                    "step where needs state attempt start end queued blocker reason execution_host seconds wait proof_status guest_state uncertain",
+                    "step where needs state attempt start end queued blocker reason execution_host seconds wait proof_status guest_state uncertain progress",
                 )
                 step.update(
                     log="",

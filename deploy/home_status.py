@@ -22,7 +22,7 @@ def public_run(run):
             continue
         view = fields(
             step,
-            "step where state attempt queued start end reason blocker uncertain required",
+            "step where state attempt queued start end reason blocker uncertain required progress",
         )
         view["needs"] = list(PRODUCTS[HOME]["stages"][name]["needs"])
         view.update(

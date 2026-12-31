@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from . import home_signing, home_source, isolation, network
+from . import home_signing, home_source, isolation, network, progress
 from .base import HOSTS, PRODUCTS, VERSION_FILES, api, clean, discover
 from .eligibility import HOME, READ_ONLY, HomeGrant, eligible_profiles
 from .home_evidence import SOURCE_CHECKS, valid_result
@@ -1079,6 +1079,7 @@ class Engine:
                     if result.get("uncertain"):
                         s["uncertain"] = True
                 s["log"] = clean(result.get("log", ""))
+                progress.read(s, s["log"], self.data["runs"].values(), r["repo"])
                 s["network_wait"] = result.get("network_wait", 0)
                 if result.get("cache_sha"):
                     s["cache_sha"] = result["cache_sha"]
@@ -1122,6 +1123,7 @@ class Engine:
                             attempt=s["attempt"] + 1,
                         )
                         s.pop("start", None)
+                        progress.clear(s)
                         self.save()
                         return {"ack": result["id"]}
                     s["reason"] = "fetch"
@@ -1808,6 +1810,7 @@ class Engine:
                     "api_error",
                     "network_wait",
                     "guest_reason",
+                    *progress.KEYS,
                 ):
                     s.pop(key, None)
                 s.update(id=uid(), attempt=s["attempt"] + 1, state="waiting", log="")
@@ -1884,6 +1887,7 @@ class Engine:
                     if s.get("queued")
                     else None,
                     jobs=s.get("jobs", []),
+                    progress=s.get("progress"),
                     trial=s.get("artifact", {}).get("trial"),
                     guest_reason=s.get("guest_reason"),
                     guest_failed=s.get("guest_failed", False),

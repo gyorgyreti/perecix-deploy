@@ -1,6 +1,7 @@
 import re
 import time
 
+from . import progress
 from .base import OWNER, api, clean, run, version
 from .engine import finish
 from .profiles import PRODUCTS, build_ref
@@ -435,6 +436,8 @@ def reconcile(engine, r, s):
             )
             for j in jobs
         ]
+        if shown := progress.from_jobs(s["jobs"]):
+            s["progress"] = shown
         s["log"] = "\n".join(
             f"{j['name']} {j['status']} {j['phase']}" for j in s["jobs"]
         )

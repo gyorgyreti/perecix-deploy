@@ -371,7 +371,8 @@ def execute_home(step, host, path, env, stop, report, invoke, *, update=None):
             }
     else:
         commands = check_commands(step, env, launcher, npm)
-    for command in commands:
+    for number, command in enumerate(commands):
+        report(f"PROGRESS commands {number} {len(commands)}")
         if stop.is_set():
             return dict(state="cancelled")
         if (

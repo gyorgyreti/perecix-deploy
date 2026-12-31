@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from . import progress
 from .base import OWNER
 from .home_evidence import SOURCE_CHECKS, identity, require, seal
 
@@ -69,6 +70,26 @@ def required_steps(key):
     if key == "windows":
         return names + ["Run python -m unittest " + " ".join(SOURCE_CHECKS["windows"])]
     return names + ["Run python -m ruff check .", "Run python tests/full.py"]
+
+
+def job_progress(get, path):
+    """For the display only. A failed read never affects the run."""
+    try:
+        jobs = get(path + "/attempts/1/jobs?per_page=100")["jobs"]
+        return progress.from_jobs(
+            [
+                {
+                    "status": j["conclusion"] or j["status"],
+                    "checks": [
+                        {"status": c["conclusion"] or c["status"]}
+                        for c in j.get("steps") or []
+                    ],
+                }
+                for j in jobs
+            ]
+        )
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return None
 
 
 def positive(value):
@@ -327,6 +348,8 @@ def reconcile(engine, r, s, record, submit):
                 record(cancel_sent=True)
                 api(repo, path + "/cancel", "POST")
             require(not expired)
+        elif shown := job_progress(get, path):
+            record(progress=shown)
         return
     if not active():
         if restricted and r.get("mode") == "trial":

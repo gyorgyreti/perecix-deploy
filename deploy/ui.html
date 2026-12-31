@@ -9,7 +9,7 @@ nav{gap:4px}nav button{border:0;font-size:13px;color:var(--muted)}nav .on{backgr
 .track{height:5px;background:var(--bg);border-radius:8px;overflow:hidden}.track div{height:5px;background:var(--accent);border-radius:8px}.band{padding:15px 20px;border-top:1px solid var(--line)}.timeline{display:grid;grid-template-columns:155px 1fr 72px;gap:10px;align-items:center;padding:11px 0}.rail{background:var(--bg);height:22px;border-radius:6px;position:relative}.rail button{position:absolute;height:100%;border:0;padding:0;min-width:3px}.panel{padding:22px;overflow:auto}dialog{color:inherit;padding:22px;width:min(560px,96%);max-height:86vh}dialog::backdrop{background:#0b202e77;backdrop-filter:blur(3px)}pre{font:12px/1.6 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:33vh;overflow:auto;background:#10212c;color:#dbeced;padding:15px;border-radius:10px}a{color:var(--accent)}.entry{width:100%;padding:14px 4px;border:0;border-bottom:1px solid var(--line);border-radius:0;text-align:left}.note{font-size:12px;margin:14px 0;color:var(--muted)}#error{color:var(--red)}.hidden{display:none!important}.mono{font:12px Consolas,monospace}footer{margin-top:19px}#search{width:100%}
 @media(max-width:780px){.hosts{grid-template-columns:1fr;gap:6px}.host{padding:10px}.host small{margin-top:4px}.ico{width:23px;height:23px}header>div{padding-block:10px}.timeline{grid-template-columns:95px 1fr 58px}.hero{padding:15px 0}main{padding-inline:10px}.panel{padding:12px}.tools{padding:9px}.brand{font-size:18px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
-[data-worker=mac] .ico{color:#9555da}[data-worker=github] .ico{color:var(--accent)}.node{overflow:hidden}.node.running:after{content:'';position:absolute;bottom:0;left:0;height:3px;background:var(--sky);width:60%;animation:slide 2.3s infinite linear}@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(180%)}}.node:hover{box-shadow:0 6px 18px #20496226}.node b{font-size:15px}.node .dim{font-size:12px}.node em{font-size:12px}.node.skipped{opacity:.73}.hosts{margin-bottom:20px}
+[data-worker=mac] .ico{color:#9555da}[data-worker=github] .ico{color:var(--accent)}.node{overflow:hidden}.node.running:after{content:'';position:absolute;bottom:0;left:0;height:3px;background:var(--sky);width:60%;animation:slide 2.3s infinite linear}.node.running.counted:after{width:var(--done);animation:none;transition:width .5s}@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(180%)}}.node:hover{box-shadow:0 6px 18px #20496226}.node b{font-size:15px}.node .dim{font-size:12px}.node em{font-size:12px}.node.skipped{opacity:.73}.hosts{margin-bottom:20px}
 
 #banner{padding:16px 22px;border:1px solid var(--line);border-radius:16px;background:var(--paper);margin-bottom:24px}
 #banner{display:grid;grid-template-columns:minmax(0,1fr) auto;min-height:168px;--tone:var(--accent);border-color:var(--tone);background:color-mix(in srgb,var(--tone) 9%,var(--paper))}
@@ -151,6 +151,12 @@ setInterval(()=>{
   if(el.textContent!==value)el.textContent=value
  }
 },100)
+// Finished sub-steps of all. The first run of a test cannot know the total yet.
+function progressText(s){
+ const p=s?.state==='running'&&!disconnected(s)&&s.progress
+ if(!p)return ''
+ return p.percent==null?p.done+' '+T('kész','done'):p.percent+'% ('+p.done+' / '+p.total+')'
+}
 const modeName=r=>r.mode==='ci'?'CI':r.local_only?T('Helyi próba','Local trial'):r.dry?T('Teljes próba','Full trial'):T('Éles kiadás','Production release')
 function table(headers,rows,times=[]){
  const cells=(row,tag)=>'<tr>'+row.map((v,i)=>'<'+tag+(times.includes(i)?' class="num"':'')+'>'+(v||'—')+'</'+tag+'>').join('')+'</tr>'
@@ -343,7 +349,7 @@ function liveDetails(run){
  const queued=steps.filter(s=>s.state==='waiting'&&s.needs.every(k=>done(run.steps[k])))
  const title=s=>run.repo===HOME?homeTitles[s.step]||s.step:stepTitle(s)
  const waiting=!tasks.length||tasks.every(disconnected)
- const lines=tasks.map(s=>title(s)+' · '+locationName(s)+(disconnected(s)?' ('+status.offline+')':''))
+ const lines=tasks.map(s=>title(s)+' · '+locationName(s)+(disconnected(s)?' ('+status.offline+')':'')+(progressText(s)?' · '+progressText(s):''))
  if(run.state==='approval')lines.push(status.approval)
  else if(run.reuse_pending)lines.push(T('Csomagok ellenőrzése','Checking artifacts'))
  else for(const s of queued)lines.push(title(s)+' · '+T('Vár: ','Awaiting ')+names[s.where])
@@ -512,16 +518,18 @@ function draw(){
    }
   }
   node.classList.toggle('selected',step===k)
+  node.classList.toggle('counted',!!progressText(s)&&s.progress.percent!=null)
+  node.style.setProperty('--done',(s.progress?.percent||0)+'%')
   const clock=node.querySelector('small'),key=[s.start,s.end,s.end&&s.seconds].join('/')
   if(clock.dataset.key!==key){clock.dataset.key=key;patch(clock,timer(s))}
   if(isHome()&&k!=='source'){
-   label('info-'+k,[locationName(s),homeReason(s)].filter(Boolean).join(' · '))
+   label('info-'+k,[locationName(s),progressText(s),homeReason(s)].filter(Boolean).join(' · '))
    node.title=homeSummary(s)
    continue
   }
   const short=state==='not_run'?status.not_run:s.state==='waiting'&&D.workers[s.where]?.busy&&s.where!=='github'?T('Gépre vár','Waiting for worker'):s.reason==='offline'?T('Nincs helyi gép','No local host'):s.reason==='other_local'?T('Másik helyi gép','Alternate host'):current()?.reused&&k!=='source'&&k!=='publish'?T('Átvett eredmény','Reused result'):s.artifact?'SHA-256 '+s.artifact.sha256.slice(0,8):s.state=='skipped'?T('Próba','Trial'):s.state=='fallback'?T('Átirányítva','Fallback'):k=='source'?(current()?.sha||prod().sha||'—').slice(0,10):s.jobs?.find(j=>j.phase)?.phase||s.log?.trim().split('\n').at(-1)||s.command
   const host=locationName(s)
-  label('info-'+k,(k=='source'?'':host+' · ')+(networkText(s,true)||short||''))
+  label('info-'+k,(k=='source'?'':host+' · ')+(networkText(s,true)||progressText(s)||short||''))
   node.title=networkText(s)?host+' · '+networkText(s):''
  }
  const scale=zoom||Math.max(isHome() ? .55 : .73,Math.min(1,($('view').clientWidth-8)/$('canvas').firstElementChild.offsetWidth))
@@ -601,7 +609,7 @@ function inspect(k,refresh=false){
  $('save').onclick=async()=>{if(profile().stages[k])await api('configure',{repo,commit_sha:prod().sha,configuration:{[k]:$('where').value}});$('modal').close()}
  }else{
  let log=[...s.history,s].map(x=>'#'+x.attempt+' · '+x.state+' · '+(x.code??'—')+'\n'+logText(x)).join('\n')
- patch($('detail'),'<p>'+E(locationName(s))+' · '+status[displayState(s)]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state==='failed'?retryButton(r,s):'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
+ patch($('detail'),'<p>'+E(locationName(s))+' · '+status[displayState(s)]+'</p>'+(reason(s)?'<p class="route">'+reason(s)+'</p>':'')+(s.queued?'<p>'+T('Várakozás','Wait')+' · '+seconds(Math.max(0,(s.start||s.end||Date.now()/1000)-s.queued))+'</p>':'')+(disconnected(s)?'<p class="route">'+T('A gép nem elérhető. Újracsatlakozáskor jelenti az eredményt. A feladatot más gépen nem indítjuk újra.','Worker offline. It will report on reconnection. This task will not be started on another machine.')+'</p>':'')+'<p>'+stamp(s.start)+' · '+timer(s)+(progressText(s)?' · '+progressText(s):'')+' · ETA '+estimate(s)+'</p><small>'+E(s.command)+' · '+E(r.sha)+' · '+E(r.id)+' · '+T('Kísérlet ','Attempt ')+s.attempt+'</small><pre>'+E(log)+'</pre>'+evidence(s)+'<div class="flex"><button id="copy">'+T('Diagnosztika másolása','Copy diagnostics')+'</button>'+(s.state==='failed'?retryButton(r,s):'')+(s.remote?'<a target="_blank" rel="noopener" href="https://github.com/gyorgyreti/'+repo+'/actions/runs/'+Number(s.remote)+'">GitHub ↗</a>':'')+'</div>')
  $('copy').onclick=()=>navigator.clipboard.writeText([repo,r.sha,r.id,k,s.where,s.reason||'',s.remote||'',s.command,log,JSON.stringify(s.artifact||s.artifacts||'')].join('\n'))
  }
  if(!refresh)$('modal').showModal()

@@ -105,6 +105,12 @@ Run fast checks on the development machine and review the diff before merging. O
 
 Capture tests Chrome in a temporary profile. Windows prepares the package in the isolated build shell and runs the browser checks directly with native pipe handles. The package is accepted only after the checks pass. Notes and Safe run one Android task, including emulator tests. The Worker does not provision or start VMs. The [experimental drivers](GUESTS.md) are disabled in production, including when a guest configuration exists. Local mode never dispatches, and cannot certify a clean installation.
 
+### Progress inside a step
+
+A running step shows the finished share of its sub-steps: tests and checks on a worker, job steps on GitHub. Test runners print `PROGRESS <part> <done> [<total>]` on a line of its own, the controller reads these from the live log. A runner that cannot tell its total is measured by the last successful run of the same step, so its first run shows only a count. Nothing is estimated from time. Steps without such lines only show that they are running.
+
+A futó lépés a kész al-lépések arányát mutatja: a gépeken a tesztekét és ellenőrzésekét, a GitHubon a feladat lépéseiét. A tesztfuttató `PROGRESS <rész> <kész> [<összes>]` sort ír ki. Ha az összeset nem tudja, az azonos lépés utolsó sikeres futása a mérce, ezért az első futás csak darabszámot mutat. Időből semmit nem becslünk.
+
 ### Hosted work with all workers available
 
 | Product | Build jobs | Why they remain |
