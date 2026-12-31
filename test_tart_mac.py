@@ -651,6 +651,42 @@ with open(sys.argv[1], "r+") as stream:
 
 
 class Provider(unittest.TestCase):
+    def test_template_pin(self):
+        encode = mac.transfer.guest.encode
+        with tempfile.TemporaryFile() as config:
+            config.write(b'{"x":1}')
+            config.flush()
+            sources = dict.fromkeys(mac.FILES, config)
+            stamps = {name: ((1, i), 7, 10, 20) for i, name in enumerate(mac.FILES)}
+
+            def check(template, **changes):
+                current = {**stamps, **changes}
+                proof = mac._HostProof(Path(), "", "", encode(template), b"", b"")
+                with patch.object(mac, "stamp", side_effect=current.values()):
+                    proof.check_template(sources)
+
+            pinned = mac.template_pin(sources, stamps)
+            touched = {"config.json": ((1, 0), 7, 10, 21)}
+            check(stamps)
+            check(pinned, **touched)
+            with self.assertRaisesRegex(mac.Blocked, "template-pin"):
+                check(stamps, **touched)
+            for name, changed in (
+                ("config.json", ((1, 9), 7, 10, 20)),
+                ("config.json", ((1, 0), 7, 11, 20)),
+                ("disk.img", ((1, 2), 7, 10, 21)),
+                ("nvram.bin", ((1, 1), 7, 10, 21)),
+            ):
+                with (
+                    self.subTest(name=name),
+                    self.assertRaisesRegex(mac.Blocked, "template-pin"),
+                ):
+                    check(pinned, **{name: changed})
+            config.seek(0)
+            config.write(b'{"x":2}')
+            with self.assertRaisesRegex(mac.Blocked, "template-pin"):
+                check(pinned)
+
     def test_closed(self):
         inputs = dict.fromkeys(
             [
@@ -714,9 +750,13 @@ class Provider(unittest.TestCase):
                 fixture = Storage()
                 try:
                     fixture.setUp()
-                    template = mac.transfer.guest.encode(
-                        {k: mac.stamp((fixture.vm / k).lstat()) for k in mac.FILES}
-                    )
+                    with mac.locked_template(fixture.home) as sources:
+                        stamps = {
+                            k: mac.stamp((fixture.vm / k).lstat()) for k in mac.FILES
+                        }
+                        template = mac.transfer.guest.encode(
+                            mac.template_pin(sources, stamps)
+                        )
                     proof = mac._HostProof(
                         fixture.home,
                         "a" * 64,

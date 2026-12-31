@@ -603,6 +603,17 @@ def installed():
         return False
 
 
+def template_pin(sources, snapshot):
+    # Tart may touch config ctime during a status query. Reuse the locked fd.
+    config = sources["config.json"]
+    config.seek(0)
+    digest = hashlib.sha256(config.read(1024**2 + 1)).hexdigest()
+    return {
+        **snapshot,
+        "config.json": {"stamp": snapshot["config.json"][:3], "sha256": digest},
+    }
+
+
 @dataclass(frozen=True)
 class _HostProof:
     storage: Path
@@ -614,7 +625,9 @@ class _HostProof:
 
     def check_template(self, sources):
         snapshot = {k: stamp(os.fstat(v.fileno())) for k, v in sources.items()}
-        if transfer.guest.encode(snapshot) != self.template:
+        if transfer.guest.encode(snapshot) == self.template:
+            return  # Legacy proofs require exact stamps, including ctime.
+        if transfer.guest.encode(template_pin(sources, snapshot)) != self.template:
             raise Blocked("template-pin")
 
 

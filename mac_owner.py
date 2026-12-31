@@ -183,10 +183,11 @@ def main():
             raise Blocked("share-changed")
     with mac.locked_template(storage) as sources:
         probe.check_template(sources)
+        pin_template = mac.template_pin(sources, template)
     proof = guest.encode(
         {
             "storage": str(storage),
-            "template": template,
+            "template": pin_template,
             "binary": mac.BINARY,
             "version": version,
             "python": mac.interpreter_digest(),
