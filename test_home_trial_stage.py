@@ -137,7 +137,9 @@ def check(args):
         self.trial = repo / "data/boot/trial.json"
         self.trial.parent.mkdir(parents=True, exist_ok=True)
         self.trial.write_bytes(
-            json.dumps({Path(n).name: files[n] for n in (IMAGE, *PI_OUTPUTS)}).encode()
+            json.dumps(
+                {Path(n).name: files[n] for n in (IMAGE, *PI_OUTPUTS)}, sort_keys=True
+            ).encode()
         )
         self.argv = [
             RUNNER,

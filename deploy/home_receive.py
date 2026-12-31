@@ -58,7 +58,7 @@ def validate(receipt, expected_seal, task, boot):
         require(type(item["size"]) is int and item["size"] > 0)
         files[name] = inputs[Path(name).name] = item
     require(files[IMAGE]["size"] <= 7 << 30)
-    files["data/boot/trial.json"] = metadata(json.dumps(inputs).encode("ascii"))
+    files["data/boot/trial.json"] = metadata(json.dumps(inputs, sort_keys=True).encode("ascii"))
     files["workshop.tar"] = {key: archive[key] for key in ("size", "sha256")}
     body = dict(
         identity(task),

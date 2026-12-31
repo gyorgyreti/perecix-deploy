@@ -63,7 +63,7 @@ def request_layout(argv, cwd, *, home, task, checkout_sha):
         files[Path(name).name] = item
     require(files[Path(IMAGE).name]["size"] <= 7 << 30)
     # Match prepare_trial's exact encoding, including duplicate-key rejection.
-    expected = json.dumps(files).encode("ascii")
+    expected = json.dumps(files, sort_keys=True).encode("ascii")
     require({p.name for p in inputs.iterdir()} == set(files))
     return inputs, manifest, expected, files
 

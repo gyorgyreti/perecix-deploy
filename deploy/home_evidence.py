@@ -170,7 +170,7 @@ def prepare_trial(home, task, path, env, runner):
         boot = directory(path, ("data", "boot"), True)
         files = {Path(n).name: task["build"]["files"][n] for n in (IMAGE, *PI_OUTPUTS)}
         with (boot / "trial.json").open("x") as stream:
-            json.dump(files, stream)
+            json.dump(files, stream, sort_keys=True)
         env.update(
             HOME_VM=runner,
             HOME_INPUTS=str(cache / "data/boot"),
